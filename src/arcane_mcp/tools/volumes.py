@@ -18,16 +18,12 @@ Every route here was checked against the v3.1 ``/api/openapi.json`` spec:
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-import httpx
 from fastmcp import FastMCP
 
-from ..client import _build_headers, env_path, paginate_all, parse_stream_response, require_client
-from ..safety import ToolClass, compute_operation_hash, get_token_store
-
-logger = logging.getLogger(__name__)
+from ..client import agent_path, api_request, handle_api_errors, paginate_all
+from ..safety import ToolClass, propose_operation
 
 _WORKSPACE_WRITE_REASON = (
     "Arcane v3 removed the volume file-browser write routes. Creating, uploading and "
@@ -67,19 +63,13 @@ def _unsupported_workspace_write(action: str, target: str, alternative: str) -> 
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
+    @handle_api_errors
     async def list_volumes(env_id: str = "0", agent_token: str | None = None) -> Any:
         """List all volumes in the given environment (every page, not just the first 20)."""
-        url = await env_path(env_id, "/volumes")
-        try:
-            return await paginate_all(url, agent_token=agent_token)
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", e.response.status_code, url, e.response.text)
-            return {"error": str(e), "status_code": e.response.status_code, "detail": e.response.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await paginate_all(agent_path(env_id, "volumes"), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def create_volume(
         name: str,
         driver: str = "local",
@@ -88,40 +78,20 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Create a new volume. ``labels`` is a comma-separated ``key=value`` list."""
-        client = require_client()
-        url = await env_path(env_id, "/volumes")
         body: dict[str, Any] = {"name": name, "driver": driver}
         parsed_labels = _labels_to_dict(labels)
         if parsed_labels:
             body["labels"] = parsed_labels
-        try:
-            resp = await client.post(url, json=body, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("POST", agent_path(env_id, "volumes"), json=body, agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def inspect_volume(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Inspect a volume by name."""
-        client = require_client()
-        url = await env_path(env_id, f"/volumes/{name}")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "volumes", name), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def remove_volume(
         name: str,
         force: bool = False,
@@ -129,28 +99,18 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Remove a volume by name. Destructive; requires confirmation token."""
-        params = {"force": str(force).lower()}
-        token = get_token_store().create(
+        return await propose_operation(
             action="remove_volume",
             target=f"volume:{name}",
-            endpoint=await env_path(env_id, f"/volumes/{name}"),
+            endpoint=agent_path(env_id, "volumes", name),
             method="DELETE",
-            params=params,
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            params={"force": str(force).lower()},
             env_id=env_id,
             agent_token=agent_token,
         )
-        op_hash = compute_operation_hash("remove_volume", f"volume:{name}", None, params)
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "operation_hash": op_hash,
-            "target": f"volume:{name}",
-            "action": "remove_volume",
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-        }
 
     @mcp.tool()
+    @handle_api_errors
     async def prune_volumes(env_id: str = "0", agent_token: str | None = None, dry_run: bool = True) -> Any:
         """Prune unused Docker volumes. Destructive; use dry_run=False and confirm to execute."""
         if dry_run:
@@ -160,107 +120,51 @@ def register(mcp: FastMCP) -> None:
                 "action": "prune_volumes",
                 "target": "all",
             }
-        token = get_token_store().create(
+        return await propose_operation(
             action="prune_volumes",
             target="all",
-            endpoint=await env_path(env_id, "/volumes/prune"),
+            endpoint=agent_path(env_id, "volumes", "prune"),
             method="POST",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
             env_id=env_id,
             agent_token=agent_token,
         )
-        op_hash = compute_operation_hash("prune_volumes", "all", None, None)
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "operation_hash": op_hash,
-            "target": "all",
-            "action": "prune_volumes",
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-        }
 
     # ── Volume counts & sizes ──────────────────────────────────────────────
 
     @mcp.tool()
+    @handle_api_errors
     async def get_volume_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get volume counts (in use vs total) for the given environment."""
-        client = require_client()
-        url = await env_path(env_id, "/volumes/counts")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "volumes", "counts"), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def get_volume_sizes(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get volume sizes for the given environment."""
-        client = require_client()
-        url = await env_path(env_id, "/volumes/sizes")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "volumes", "sizes"), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def get_volume_usage(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get disk usage for a specific volume."""
-        client = require_client()
-        url = await env_path(env_id, f"/volumes/{name}/usage")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "volumes", name, "usage"), agent_token=agent_token)
 
     # ── Volume backups ─────────────────────────────────────────────────────
 
     @mcp.tool()
+    @handle_api_errors
     async def list_volume_backups(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """List all backups for a volume (every page, not just the first 20)."""
-        url = await env_path(env_id, f"/volumes/{name}/backups")
-        try:
-            return await paginate_all(url, agent_token=agent_token)
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", e.response.status_code, url, e.response.text)
-            return {"error": str(e), "status_code": e.response.status_code, "detail": e.response.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await paginate_all(agent_path(env_id, "volumes", name, "backups"), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def create_volume_backup(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Create a new backup of a volume. Streams progress; returns the collected log."""
-        client = require_client()
-        url = await env_path(env_id, f"/volumes/{name}/backups")
-        try:
-            resp = await client.post(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return parse_stream_response(resp)
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("POST", agent_path(env_id, "volumes", name, "backups"), stream=True, agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def restore_volume_backup(
         volume_name: str,
         backup_id: str,
@@ -268,72 +172,43 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Restore a volume backup. Destructive; requires confirmation token."""
-        params = {"action": "restore"}
-        token = get_token_store().create(
+        return await propose_operation(
             action="restore_volume_backup",
             target=f"volume:{volume_name}/backup:{backup_id}",
-            endpoint=await env_path(env_id, f"/volumes/{volume_name}/backups/{backup_id}"),
+            endpoint=agent_path(env_id, "volumes", volume_name, "backups", backup_id),
             method="POST",
-            params=params,
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            params={"action": "restore"},
             env_id=env_id,
             agent_token=agent_token,
         )
-        op_hash = compute_operation_hash("restore_volume_backup", f"volume:{volume_name}/backup:{backup_id}", None, params)
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "operation_hash": op_hash,
-            "target": f"volume:{volume_name}/backup:{backup_id}",
-            "action": "restore_volume_backup",
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-        }
 
     @mcp.tool()
+    @handle_api_errors
     async def delete_volume_backup(
         backup_id: str,
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
         """Delete a volume backup. Destructive; requires confirmation token."""
-        token = get_token_store().create(
+        return await propose_operation(
             action="delete_volume_backup",
             target=f"backup:{backup_id}",
-            endpoint=await env_path(env_id, f"/volumes/backups/{backup_id}"),
+            endpoint=agent_path(env_id, "volumes", "backups", backup_id),
             method="DELETE",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
             env_id=env_id,
             agent_token=agent_token,
         )
-        op_hash = compute_operation_hash("delete_volume_backup", f"backup:{backup_id}", None, None)
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "operation_hash": op_hash,
-            "target": f"backup:{backup_id}",
-            "action": "delete_volume_backup",
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-        }
 
     @mcp.tool()
+    @handle_api_errors
     async def download_volume_backup(backup_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Download a volume backup."""
-        client = require_client()
-        url = await env_path(env_id, f"/volumes/backups/{backup_id}/download")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "volumes", "backups", backup_id, "download"), agent_token=agent_token)
 
     # ── Volume workspace (read side of the v2 file browser) ────────────────
 
     @mcp.tool()
+    @handle_api_errors
     async def browse_volume(
         name: str,
         path: str = "/",
@@ -341,21 +216,15 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """List files and directories at a path inside a volume (v3 workspace tree)."""
-        client = require_client()
-        url = await env_path(env_id, f"/volumes/{name}/workspace")
-        params = {"path": path}
-        try:
-            resp = await client.get(url, params=params, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request(
+            "GET",
+            agent_path(env_id, "volumes", name, "workspace"),
+            params={"path": path},
+            agent_token=agent_token,
+        )
 
     @mcp.tool()
+    @handle_api_errors
     async def read_volume_file(
         name: str,
         path: str,
@@ -363,24 +232,17 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Read the contents of a file inside a volume (v3 workspace file)."""
-        client = require_client()
-        url = await env_path(env_id, f"/volumes/{name}/workspace/file")
-        params = {"relativePath": path}
-        try:
-            resp = await client.get(url, params=params, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            result = resp.json()
-            return {
-                "classification": ToolClass.CREDENTIAL_SENSITIVE,
-                "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-                "data": result,
-            }
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        result = await api_request(
+            "GET",
+            agent_path(env_id, "volumes", name, "workspace", "file"),
+            params={"relativePath": path},
+            agent_token=agent_token,
+        )
+        return {
+            "classification": ToolClass.CREDENTIAL_SENSITIVE,
+            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
+            "data": result,
+        }
 
     @mcp.tool()
     async def create_volume_directory(

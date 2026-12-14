@@ -2,105 +2,59 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-import httpx
 from fastmcp import FastMCP
 
-from ..client import _build_headers, env_path, paginate_all, require_client
-from ..safety import ToolClass, compute_operation_hash, get_token_store
-
-logger = logging.getLogger(__name__)
+from ..client import agent_path, api_request, handle_api_errors, paginate_all
+from ..safety import propose_operation
 
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
+    @handle_api_errors
     async def list_networks(env_id: str = "0", agent_token: str | None = None) -> Any:
         """List all networks in the given environment."""
-        url = await env_path(env_id, "/networks")
-        try:
-            return await paginate_all(url)
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", e.response.status_code, url, e.response.text)
-            return {"error": str(e), "status_code": e.response.status_code, "detail": e.response.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        # TODO(phase 5/6): agent_token not forwarded
+        return await paginate_all(agent_path(env_id, "networks"))
 
     @mcp.tool()
+    @handle_api_errors
     async def create_network(name: str, driver: str = "bridge", env_id: str = "0", agent_token: str | None = None) -> Any:
         """Create a new network in the given environment."""
-        client = require_client()
-        url = await env_path(env_id, "/networks")
         payload = {"name": name, "driver": driver}
-        try:
-            resp = await client.post(url, json=payload, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("POST", agent_path(env_id, "networks"), json=payload, agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def inspect_network(network_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Inspect a specific network."""
-        client = require_client()
-        url = await env_path(env_id, f"/networks/{network_id}")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "networks", network_id), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def remove_network(network_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Remove a network. Destructive; requires confirmation token."""
-        token = get_token_store().create(
+        return await propose_operation(
             action="remove_network",
             target=f"network:{network_id}",
-            endpoint=await env_path(env_id, f"/networks/{network_id}"),
+            endpoint=agent_path(env_id, "networks", network_id),
             method="DELETE",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
             env_id=env_id,
             agent_token=agent_token,
         )
-        op_hash = compute_operation_hash("remove_network", f"network:{network_id}", None, None)
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "operation_hash": op_hash,
-            "target": f"network:{network_id}",
-            "action": "remove_network",
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-        }
 
     @mcp.tool()
+    @handle_api_errors
     async def connect_container_to_network(network_id: str, container_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Connect a container to a network."""
-        client = require_client()
-        url = await env_path(env_id, f"/networks/{network_id}")
         payload = {"containerId": container_id}
-        try:
-            resp = await client.post(url, params={"action": "connect"}, json=payload, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request(
+            "POST", agent_path(env_id, "networks", network_id), params={"action": "connect"}, json=payload, agent_token=agent_token
+        )
 
     @mcp.tool()
+    @handle_api_errors
     async def disconnect_container_from_network(
         network_id: str,
         container_id: str,
@@ -108,21 +62,13 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Disconnect a container from a network."""
-        client = require_client()
-        url = await env_path(env_id, f"/networks/{network_id}")
         payload = {"containerId": container_id, "force": False}
-        try:
-            resp = await client.post(url, params={"action": "disconnect"}, json=payload, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request(
+            "POST", agent_path(env_id, "networks", network_id), params={"action": "disconnect"}, json=payload, agent_token=agent_token
+        )
 
     @mcp.tool()
+    @handle_api_errors
     async def prune_networks(env_id: str = "0", agent_token: str | None = None, dry_run: bool = True) -> Any:
         """Prune unused Docker networks. Destructive; use dry_run=False and confirm to execute."""
         if dry_run:
@@ -132,53 +78,23 @@ def register(mcp: FastMCP) -> None:
                 "action": "prune_networks",
                 "target": "all",
             }
-        token = get_token_store().create(
+        return await propose_operation(
             action="prune_networks",
             target="all",
-            endpoint=await env_path(env_id, "/networks/prune"),
+            endpoint=agent_path(env_id, "networks", "prune"),
             method="POST",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
             env_id=env_id,
             agent_token=agent_token,
         )
-        op_hash = compute_operation_hash("prune_networks", "all", None, None)
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "operation_hash": op_hash,
-            "target": "all",
-            "action": "prune_networks",
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-        }
 
     @mcp.tool()
+    @handle_api_errors
     async def get_network_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get network counts for the given environment."""
-        client = require_client()
-        url = await env_path(env_id, "/networks/counts")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "networks", "counts"), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def get_network_topology(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get network topology for the given environment."""
-        client = require_client()
-        url = await env_path(env_id, "/networks/topology")
-        try:
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "networks", "topology"), agent_token=agent_token)

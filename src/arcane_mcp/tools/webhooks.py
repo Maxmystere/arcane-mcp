@@ -8,16 +8,12 @@ the update verb; the created token is returned once, at creation time.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-import httpx
 from fastmcp import FastMCP
 
-from ..client import _build_headers, env_path, paginate_all, require_client
-from ..safety import ToolClass, compute_operation_hash, get_token_store
-
-logger = logging.getLogger(__name__)
+from ..client import agent_path, api_request, handle_api_errors, paginate_all
+from ..safety import propose_operation
 
 
 def register(mcp: FastMCP) -> None:
@@ -36,19 +32,13 @@ def register(mcp: FastMCP) -> None:
         }
 
     @mcp.tool()
+    @handle_api_errors
     async def list_webhooks(env_id: str = "0", agent_token: str | None = None) -> Any:
         """List all webhooks for the given environment."""
-        url = await env_path(env_id, "/webhooks")
-        try:
-            return await paginate_all(url, agent_token=agent_token)
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", e.response.status_code, url, e.response.text)
-            return {"error": str(e), "status_code": e.response.status_code, "detail": e.response.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await paginate_all(agent_path(env_id, "webhooks"), agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def create_webhook(
         name: str,
         target_type: str,
@@ -65,8 +55,6 @@ def register(mcp: FastMCP) -> None:
         empty for ``updater`` webhooks. The response carries the webhook token —
         it is shown once and never returned again.
         """
-        client = require_client()
-        api_url = await env_path(env_id, "/webhooks")
         body: dict[str, Any] = {
             "name": name,
             "targetType": target_type,
@@ -74,18 +62,10 @@ def register(mcp: FastMCP) -> None:
         }
         if target_id:
             body["targetId"] = target_id
-        try:
-            resp = await client.post(api_url, json=body, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, api_url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", api_url)
-            return {"error": str(e)}
+        return await api_request("POST", agent_path(env_id, "webhooks"), json=body, agent_token=agent_token)
 
     @mcp.tool()
+    @handle_api_errors
     async def update_webhook(
         webhook_id: str,
         enabled: bool,
@@ -93,43 +73,26 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Enable or disable a webhook."""
-        client = require_client()
-        api_url = await env_path(env_id, f"/webhooks/{webhook_id}")
-        body = {"enabled": enabled}
-        try:
-            resp = await client.patch(api_url, json=body, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, api_url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", api_url)
-            return {"error": str(e)}
+        return await api_request(
+            "PATCH",
+            agent_path(env_id, "webhooks", webhook_id),
+            json={"enabled": enabled},
+            agent_token=agent_token,
+        )
 
     @mcp.tool()
+    @handle_api_errors
     async def delete_webhook(
         webhook_id: str,
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
         """Delete a webhook. Destructive; requires confirmation via confirmation_token."""
-        token = get_token_store().create(
+        return await propose_operation(
             action="delete_webhook",
             target=webhook_id,
-            endpoint=await env_path(env_id, f"/webhooks/{webhook_id}"),
+            endpoint=agent_path(env_id, "webhooks", webhook_id),
             method="DELETE",
-            body=None,
-            params=None,
-            classification=ToolClass.DESTRUCTIVE_WRITE,
             env_id=env_id,
             agent_token=agent_token,
         )
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-            "operation_hash": compute_operation_hash("delete_webhook", webhook_id, None, None),
-            "target": webhook_id,
-            "action": "delete_webhook",
-        }

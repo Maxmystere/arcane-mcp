@@ -9,112 +9,64 @@ actually listing.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-import httpx
 from fastmcp import FastMCP
 
-from ..client import api_collection, env_path, paginate_all, require_client
-from ..safety import ToolClass, compute_operation_hash, get_token_store
-
-logger = logging.getLogger(__name__)
+from ..client import agent_collection_path, agent_path, api_request, handle_api_errors, paginate_all
+from ..safety import ToolClass, propose_operation
 
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
+    @handle_api_errors
     async def list_environments() -> Any:
         """List all environments (agents): the local agent plus every remote agent (every page)."""
-        url = await api_collection()
-        try:
-            return await paginate_all(url)
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", e.response.status_code, url, e.response.text)
-            return {"error": str(e), "status_code": e.response.status_code, "detail": e.response.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await paginate_all(agent_collection_path())
 
     @mcp.tool()
+    @handle_api_errors
     async def get_environment(env_id: str) -> Any:
         """Get details of one environment (agent) by ID."""
-        client = require_client()
-        url = await env_path(env_id, "")
-        try:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            result = resp.json()
-            return {
-                "classification": ToolClass.CREDENTIAL_SENSITIVE,
-                "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-                "data": result,
-            }
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        result = await api_request("GET", agent_path(env_id))
+        return {
+            "classification": ToolClass.CREDENTIAL_SENSITIVE,
+            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
+            "data": result,
+        }
 
     @mcp.tool()
+    @handle_api_errors
     async def create_environment(name: str, api_url: str, agent_token: str) -> Any:
         """Register a new remote agent environment."""
-        client = require_client()
-        url = await api_collection()
+        # ``agent_token`` is the new agent's access token (a body field), not the
+        # X-Arcane-Agent-Token request header, so it is not passed to api_request.
         payload = {"name": name, "apiUrl": api_url, "accessToken": agent_token}
-        try:
-            resp = await client.post(url, json=payload)
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("POST", agent_collection_path(), json=payload)
 
     @mcp.tool()
+    @handle_api_errors
     async def update_environment(env_id: str, name: str | None = None, api_url: str | None = None, agent_token: str | None = None) -> Any:
         """Update agent settings (name, API URL, or access token). v3 uses PATCH."""
-        client = require_client()
-        url = await env_path(env_id, "")
         payload: dict[str, Any] = {}
         if name is not None:
             payload["name"] = name
         if api_url is not None:
             payload["apiUrl"] = api_url
         if agent_token is not None:
+            # Body field (the agent's access token), not the request header.
             payload["accessToken"] = agent_token
-        try:
-            resp = await client.patch(url, json=payload)
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("HTTP %s on %s: %s", resp.status_code, url, resp.text)
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            logger.exception("Unexpected error on %s", url)
-            return {"error": str(e)}
+        return await api_request("PATCH", agent_path(env_id), json=payload)
 
     @mcp.tool()
+    @handle_api_errors
     async def remove_environment(env_id: str) -> Any:
         """Remove an environment (agent). Requires confirmation via confirmation_token."""
-        token = get_token_store().create(
+        return await propose_operation(
             action="remove_environment",
             target=env_id,
-            endpoint=await env_path(env_id, ""),
+            endpoint=agent_path(env_id),
             method="DELETE",
-            body=None,
-            params=None,
-            classification=ToolClass.DESTRUCTIVE_WRITE,
             env_id=env_id,
             agent_token=None,
         )
-        return {
-            "warning": "Destructive operation. Call confirm_operation(token=...) to proceed.",
-            "confirmation_token": token,
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
-            "operation_hash": compute_operation_hash("remove_environment", env_id, None, None),
-            "target": env_id,
-            "action": "remove_environment",
-        }
