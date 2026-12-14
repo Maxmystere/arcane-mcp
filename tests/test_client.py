@@ -2,23 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
 from arcane_mcp import client
+from arcane_mcp.client import InvalidPathError
 
-VERSION_URL = "http://localhost:3552/api/version"
+HOST = "http://localhost:3552"
 
 
 @pytest.fixture(autouse=True)
-def isolated_client(monkeypatch: pytest.MonkeyPatch):
-    """Reset the cached client and version cache around every test here."""
-    monkeypatch.delenv("ARCANE_API_VERSION", raising=False)
+def isolated_client() -> Iterator[None]:
+    """Reset the cached client around every test here."""
     client._client = None
-    client.reset_version_cache()
     yield
     client._client = None
-    client.reset_version_cache()
 
 
 def test_require_client_raises_without_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -47,151 +49,322 @@ def test_build_headers_with_token() -> None:
     assert result == {"X-Arcane-Agent-Token": "tok_abc"}
 
 
-# ── version detection: env override ───────────────────────────────────
+# ── path building ─────────────────────────────────────────────────────
+
+
+def test_no_v2_leftovers() -> None:
+    """Version detection is gone: routes never depended on it."""
+    for name in ("detect_api_version", "_parse_major", "reset_version_cache", "api_prefix", "_version_major"):
+        assert not hasattr(client, name), name
+
+
+def test_path_builders_are_synchronous_and_static() -> None:
+    assert client.agent_collection_path() == "/api/agents"
+    assert client.agent_path("0") == "/api/agents/0"
+    assert client.agent_path("abc-123", "projects") == "/api/agents/abc-123/projects"
+    assert client.agent_path("0", "projects", "p1", "workspace", "file") == "/api/agents/0/projects/p1/workspace/file"
+    assert client.api_path("container-registries", "r1") == "/api/container-registries/r1"
+
+
+@pytest.mark.parametrize(
+    ("segment", "encoded"),
+    [
+        ("my-volume_1.0~x", "my-volume_1.0~x"),
+        ("foo?x=1", "foo%3Fx%3D1"),
+        ("a/b", "a%2Fb"),
+        ("a\\b", "a%5Cb"),
+        ("x#frag", "x%23frag"),
+        ("a b", "a%20b"),
+        ("a%2Fb", "a%252Fb"),
+        ("nginx:latest", "nginx%3Alatest"),
+        ("données-日本", "donn%C3%A9es-%E6%97%A5%E6%9C%AC"),
+        ("...", "..."),
+        ("..a", "..a"),
+        (".hidden", ".hidden"),
+    ],
+)
+def test_segments_are_percent_encoded(segment: str, encoded: str) -> None:
+    """Every character outside the unreserved set is encoded; a segment stays one segment."""
+    assert client.encode_segment(segment) == encoded
+    path = client.agent_path("0", "volumes", segment)
+    assert path == f"/api/agents/0/volumes/{encoded}"
+    assert path.count("/") == 5
+
+
+@pytest.mark.parametrize(
+    "segment",
+    ["", ".", "..", "%2e%2e", "%2E%2E", "%2e", ".%2e", "%2e.", "%252e%252e", "%25252e%25252e"],
+)
+def test_empty_and_dot_segments_are_rejected(segment: str) -> None:
+    """Empty and dot segments — literal or percent-encoded, at any depth — never build a path."""
+    with pytest.raises(InvalidPathError):
+        client.encode_segment(segment)
+    with pytest.raises(InvalidPathError):
+        client.agent_path("0", "volumes", segment)
+    with pytest.raises(InvalidPathError):
+        client.api_path("events", segment)
+
+
+@pytest.mark.parametrize("env_id", ["", "..", "%2e%2e", "."])
+def test_env_id_is_a_validated_segment(env_id: str) -> None:
+    with pytest.raises(InvalidPathError):
+        client.agent_path(env_id, "containers")
+
+
+def test_env_id_is_encoded() -> None:
+    assert client.agent_path("0/../1", "containers") == "/api/agents/0%2F..%2F1/containers"
+
+
+def test_invalid_path_error_is_a_value_error() -> None:
+    assert issubclass(InvalidPathError, ValueError)
+    with pytest.raises(InvalidPathError, match="at least one"):
+        client.api_path()
+    with pytest.raises(InvalidPathError, match="expected a string"):
+        client.encode_segment(7)  # type: ignore[arg-type]
+
+
+# ── what actually goes on the wire ────────────────────────────────────
+
+
+def test_httpx_normalises_dot_segments() -> None:
+    """Why rejection (not encoding) is needed: httpx rewrites ``..`` before sending.
+
+    This pins the library behaviour the path-traversal bug relied on.  If it
+    ever changes, the builder's checks are still correct — just less urgent.
+    """
+    request = httpx.Client(base_url=HOST).build_request("DELETE", "/api/agents/0/volumes/../containers/abc")
+    assert request.url.raw_path == b"/api/agents/0/containers/abc"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("value", "expected"),
+    ("name", "raw_path"),
     [
-        ("3", 3),
-        ("v3.1.0", 3),
-        ("2", 2),
-        ("v2.17.1", 2),
+        ("foo?x=1", b"/api/agents/0/volumes/foo%3Fx%3D1"),
+        ("a/b", b"/api/agents/0/volumes/a%2Fb"),
+        ("../containers/abc", b"/api/agents/0/volumes/..%2Fcontainers%2Fabc"),
+        ("x/../../containers/abc", b"/api/agents/0/volumes/x%2F..%2F..%2Fcontainers%2Fabc"),
+        ("données", b"/api/agents/0/volumes/donn%C3%A9es"),
+        ("a%2Fb", b"/api/agents/0/volumes/a%252Fb"),
     ],
 )
-async def test_detect_version_from_override(
-    monkeypatch: pytest.MonkeyPatch,
-    httpx_mock: HTTPXMock,
-    value: str,
-    expected: int,
-) -> None:
-    """ARCANE_API_VERSION wins and makes no HTTP call."""
-    monkeypatch.setenv("ARCANE_API_VERSION", value)
-    assert await client.detect_api_version() == expected
+async def test_request_url_keeps_hostile_names_inside_their_segment(httpx_mock: HTTPXMock, name: str, raw_path: bytes) -> None:
+    """The raw request path httpx sends stays under ``/volumes/`` with no query string.
+
+    ``../containers/abc`` is the confirmed traversal: built by string
+    interpolation it was sent as ``DELETE /api/agents/0/containers/abc``.
+    """
+    httpx_mock.add_response(json={"success": True})
+    await client.api_request("DELETE", client.agent_path("0", "volumes", name))
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+    assert request.url.query == b""
+    assert request.url.raw_path.startswith(b"/api/agents/0/volumes/")
+    assert b"/containers" not in request.url.raw_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["", ".", "..", "%2e%2e", "%252e%252e"])
+async def test_rejected_names_send_no_request(httpx_mock: HTTPXMock, name: str) -> None:
+    """A rejected segment surfaces as an ``{"error": ...}`` result and nothing is sent."""
+
+    @client.handle_api_errors
+    async def remove_volume_like(volume: str) -> Any:
+        return await client.api_request("DELETE", client.agent_path("0", "volumes", volume))
+
+    result = await remove_volume_like(name)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
     assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio
-async def test_override_is_not_cached(monkeypatch: pytest.MonkeyPatch, httpx_mock: HTTPXMock) -> None:
-    """Removing the override falls back to detection on the next call."""
-    monkeypatch.setenv("ARCANE_API_VERSION", "3")
-    assert await client.detect_api_version() == 3
-    monkeypatch.delenv("ARCANE_API_VERSION")
-    httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        json={"currentVersion": "v2.17.1"},
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/agents/0/volumes/../containers/abc",
+        "/api/agents/0/volumes/./x",
+        "/api/agents/0/volumes/%2e%2e/containers/abc",
+        "/api/agents/0/volumes/x/..",
+        "/api/agents/0/volumes/x?force=true",
+        "/api/agents/0/volumes/x#frag",
+        "api/agents/0/volumes",
+        "",
+    ],
+)
+async def test_api_request_refuses_unsafe_prebuilt_paths(httpx_mock: HTTPXMock, path: str) -> None:
+    """Defence in depth for paths that bypassed the builders (f-strings, stored endpoints)."""
+    with pytest.raises(InvalidPathError):
+        await client.api_request("DELETE", path)
+    with pytest.raises(InvalidPathError):
+        await client.paginate_all(path)
+    assert httpx_mock.get_requests() == []
+
+
+# ── api_request ───────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_api_request_returns_json_and_sends_api_key(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(url=f"{HOST}/api/agents/0/projects/p1", method="GET", json={"id": "p1"})
+    assert await client.api_request("get", client.agent_path("0", "projects", "p1")) == {"id": "p1"}
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "GET"
+    assert request.headers["X-Api-Key"] == "test-key-abc123"
+    assert "X-Arcane-Agent-Token" not in request.headers
+    assert request.content == b""
+
+
+@pytest.mark.asyncio
+async def test_api_request_params_json_and_agent_token(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json={"ok": True})
+    await client.api_request(
+        "POST",
+        client.agent_path("0", "projects", "p1", "deploy"),
+        params={"action": "pull"},
+        json={},
+        agent_token="tok_abc",
     )
-    assert await client.detect_api_version() == 2
-
-
-# ── version detection: /api/version ───────────────────────────────────
+    request = httpx_mock.get_requests()[0]
+    assert str(request.url) == f"{HOST}/api/agents/0/projects/p1/deploy?action=pull"
+    assert request.content == b"{}"
+    assert request.headers["content-type"] == "application/json"
+    assert request.headers["X-Arcane-Agent-Token"] == "tok_abc"
 
 
 @pytest.mark.asyncio
-async def test_detect_version_from_api(httpx_mock: HTTPXMock) -> None:
-    """currentVersion is parsed from GET /api/version."""
-    httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        json={"currentVersion": "v3.1.0", "newestVersion": "v3.1.0", "updateAvailable": False},
+async def test_api_request_multipart_fields(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json={"ok": True})
+    await client.api_request(
+        "POST",
+        client.agent_path("0", "projects"),
+        files=client.multipart_fields({"project": '{"name": "x"}', "n": 3}),
     )
-    assert await client.detect_api_version() == 3
+    request = httpx_mock.get_requests()[0]
+    assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+    assert b'name="project"\r\n\r\n{"name": "x"}' in request.content
+    assert b'name="n"\r\n\r\n3' in request.content
+    assert b"filename" not in request.content
 
 
 @pytest.mark.asyncio
-async def test_detected_version_is_cached(httpx_mock: HTTPXMock) -> None:
-    """A successful detection is cached; only one HTTP call is made."""
+async def test_api_request_stream_parses_ndjson(httpx_mock: HTTPXMock) -> None:
     httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        json={"currentVersion": "v2.17.1"},
+        text='{"activityId":"a1","type":"activity"}\n{"log":"pulling"}\n{"done":true}\n',
+        headers={"content-type": "application/x-json-stream"},
     )
-    assert await client.detect_api_version() == 2
-    assert await client.detect_api_version() == 2
-    assert len(httpx_mock.get_requests()) == 1
+    result = await client.api_request("POST", client.agent_path("0", "projects", "p1", "build"), stream=True)
+    assert result == {"success": True, "logs": ["pulling"], "activityId": "a1", "done": True}
 
 
 @pytest.mark.asyncio
-async def test_detect_version_failure_falls_back_to_2(httpx_mock: HTTPXMock) -> None:
-    """A non-200 from /api/version yields 2 instead of raising."""
+async def test_api_request_raw_returns_response_without_raising(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(method="HEAD", status_code=503)
+    resp = await client.api_request("HEAD", client.agent_path("0", "system", "health"), raw=True)
+    assert isinstance(resp, httpx.Response)
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_api_request_raises_http_status_error(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(status_code=404, text="nope")
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.api_request("GET", client.agent_path("0", "projects", "missing"))
+
+
+# ── error conversion ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_handle_api_errors_http_status_shape(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(status_code=404, text='{"detail":"project not found"}')
+
+    @client.handle_api_errors
+    async def tool() -> Any:
+        return await client.api_request("GET", client.agent_path("0", "projects", "missing"))
+
+    result = await tool()
+    assert set(result) == {"error", "status_code", "detail"}
+    assert result["status_code"] == 404
+    assert result["detail"] == '{"detail":"project not found"}'
+    assert "404 Not Found" in result["error"]
+    assert "/api/agents/0/projects/missing" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_handle_api_errors_transport_and_decode_errors(httpx_mock: HTTPXMock) -> None:
+    @client.handle_api_errors
+    async def tool() -> Any:
+        return await client.api_request("GET", client.agent_path("0", "projects"))
+
+    httpx_mock.add_exception(httpx.ReadTimeout("timed out"))
+    assert await tool() == {"error": "timed out"}
+
+    httpx_mock.add_response(text="<html>not json</html>")
+    result = await tool()
+    assert set(result) == {"error"}
+
+
+@pytest.mark.asyncio
+async def test_handle_api_errors_unconfigured_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ARCANE_API_KEY", raising=False)
+
+    @client.handle_api_errors
+    async def tool() -> Any:
+        return await client.api_request("GET", client.agent_path("0", "projects"))
+
+    result = await tool()
+    assert "ARCANE_BASE_URL and ARCANE_API_KEY must be set" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_handle_api_errors_passes_results_and_keeps_signature() -> None:
+    import inspect
+
+    @client.handle_api_errors
+    async def tool(project_id: str, env_id: str = "0") -> Any:
+        """Doc."""
+        return {"project_id": project_id, "env_id": env_id}
+
+    assert await tool("p1") == {"project_id": "p1", "env_id": "0"}
+    assert tool.__name__ == "tool"
+    assert tool.__doc__ == "Doc."
+    assert list(inspect.signature(tool).parameters) == ["project_id", "env_id"]
+
+
+# ── paginate_all ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_paginate_all_walks_pages_and_forwards_agent_token(httpx_mock: HTTPXMock) -> None:
+    path = client.agent_path("0", "projects")
     httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        status_code=500,
-        text="boom",
-    )
-    assert await client.detect_api_version() == 2
-
-
-@pytest.mark.asyncio
-async def test_detect_version_failure_is_not_cached(httpx_mock: HTTPXMock) -> None:
-    """The fallback is retried on the next call, which can still find v3."""
-    httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        status_code=503,
-        text="unavailable",
+        url=f"{HOST}{path}?start=0&limit=2",
+        json={"success": True, "data": [{"id": 1}, {"id": 2}], "pagination": {"hasNextPage": True, "totalItems": 3}},
     )
     httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        json={"currentVersion": "v3.0.0"},
+        url=f"{HOST}{path}?start=2&limit=2",
+        json={"success": True, "data": [{"id": 3}], "pagination": {"hasNextPage": False, "totalItems": 3}},
     )
-    assert await client.detect_api_version() == 2
-    assert await client.detect_api_version() == 3
-    assert len(httpx_mock.get_requests()) == 2
+    result = await client.paginate_all(path, agent_token="tok_abc", page_size=2)
+    assert [item["id"] for item in result["data"]] == [1, 2, 3]
+    assert result["pagination"]["totalItems"] == 3
+    requests = httpx_mock.get_requests()
+    assert len(requests) == 2
+    assert all(r.headers["X-Arcane-Agent-Token"] == "tok_abc" for r in requests)
 
 
 @pytest.mark.asyncio
-async def test_detect_version_unparsable_body_falls_back(httpx_mock: HTTPXMock) -> None:
-    """A body without a usable currentVersion yields 2."""
-    httpx_mock.add_response(
-        url=VERSION_URL,
-        method="GET",
-        json={"currentVersion": None},
-    )
-    assert await client.detect_api_version() == 2
-
-
-# ── prefixes ──────────────────────────────────────────────────────────
+async def test_paginate_all_keeps_caller_params(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(json={"data": [], "pagination": {"hasNextPage": False}})
+    await client.paginate_all(client.agent_path("0", "containers"), params={"all": "true"})
+    request = httpx_mock.get_requests()[0]
+    assert dict(request.url.params) == {"all": "true", "start": "0", "limit": "100"}
+    assert "X-Arcane-Agent-Token" not in request.headers
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_api_prefix_v3(monkeypatch: pytest.MonkeyPatch) -> None:
-    """v3 uses the agents prefix (environments was renamed upstream)."""
-    monkeypatch.setenv("ARCANE_API_VERSION", "3")
-    assert await client.api_prefix("abc-123") == "/api/agents/abc-123"
-
-
-@pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_collection_v3(monkeypatch: pytest.MonkeyPatch) -> None:
-    """v3 uses the agents collection path (environments was renamed upstream)."""
-    monkeypatch.setenv("ARCANE_API_VERSION", "3")
-    assert await client.api_collection() == "/api/agents"
-
-
-@pytest.mark.asyncio
-async def test_collection_makes_no_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The collection path is static now — no version probe, no HTTP."""
-    monkeypatch.delenv("ARCANE_API_VERSION", raising=False)
-    assert await client.api_collection() == "/api/agents"
-    assert await client.api_prefix("0") == "/api/agents/0"
-
-
-@pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_env_path_joins_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    """env_path joins the agents prefix and suffix."""
-    monkeypatch.setenv("ARCANE_API_VERSION", "3")
-    assert await client.env_path("0", "/projects/p1") == "/api/agents/0/projects/p1"
-
-
-@pytest.mark.asyncio
-async def test_env_path_accepts_bare_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A suffix without a leading slash still joins cleanly."""
-    monkeypatch.setenv("ARCANE_API_VERSION", "3")
-    assert await client.env_path("0", "projects") == "/api/agents/0/projects"
+async def test_paginate_all_raises_http_status_error(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(status_code=500, text="boom")
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.paginate_all(client.agent_path("0", "projects"))

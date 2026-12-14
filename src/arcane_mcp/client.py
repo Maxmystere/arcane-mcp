@@ -14,12 +14,13 @@ letting an agent silently see the first 20 of 35.
 
 from __future__ import annotations
 
-import asyncio
+import functools
 import json
 import logging
 import os
-import re
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, ParamSpec
+from urllib.parse import quote, unquote
 
 import httpx
 from dotenv import load_dotenv
@@ -28,14 +29,9 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-_client: httpx.AsyncClient | None = None
+_P = ParamSpec("_P")
 
-# ── API version detection ──
-# Cached major version of the Arcane server, plus the base URL it was
-# detected against so a changed ARCANE_BASE_URL invalidates it.
-_version_major: int | None = None
-_version_base_url: str | None = None
-_version_lock: asyncio.Lock | None = None
+_client: httpx.AsyncClient | None = None
 
 
 def get_client() -> httpx.AsyncClient | None:
@@ -76,101 +72,248 @@ def _build_headers(agent_token: str | None = None) -> dict[str, str]:
     return headers
 
 
-def _parse_major(value: str) -> int | None:
-    """Parse a major version from ``2``, ``v2.17.1``, ``v3.1.0`` (or an int)."""
-    match = re.match(r"^v?(\d+)", str(value).strip(), re.IGNORECASE)
-    if match is None:
-        return None
-    return int(match.group(1))
+# ── Path building ──
 
 
-def _get_version_lock() -> asyncio.Lock:
-    """Lazily create the detection lock (safe outside a running loop)."""
-    global _version_lock
-    if _version_lock is None:
-        _version_lock = asyncio.Lock()
-    return _version_lock
+class InvalidPathError(ValueError):
+    """A value cannot be used as (part of) an Arcane API path.
 
-
-def reset_version_cache() -> None:
-    """Forget the cached API major version (used by tests, and on base URL change)."""
-    global _version_major, _version_base_url
-    _version_major = None
-    _version_base_url = None
-
-
-async def detect_api_version() -> int:
-    """Return the Arcane major version (2 or 3) of the configured server.
-
-    Resolution order:
-
-    1. ``ARCANE_API_VERSION`` (``"2"``, ``"3"``, ``"v2.17.1"``, ``"v3.1.0"``) —
-       no HTTP call is made and nothing is cached.
-    2. A cached value from a previous call against the same base URL.
-    3. ``GET /api/version`` -> ``currentVersion``.
-
-    Detection never raises: a network error, a non-200 response or an
-    unparsable body logs a warning and falls back to v2.  The fallback is not
-    cached, so the next call retries and can still discover v3.
+    Raised *before* any HTTP request is made.  :func:`handle_api_errors` turns
+    it into an ``{"error": ...}`` tool result.
     """
-    global _version_major, _version_base_url
-
-    override = os.environ.get("ARCANE_API_VERSION")
-    if override:
-        parsed = _parse_major(override)
-        if parsed is not None:
-            return parsed
-        logger.warning("Ignoring unparsable ARCANE_API_VERSION=%r", override)
-
-    base_url = os.environ.get("ARCANE_BASE_URL")
-    if _version_major is not None and _version_base_url == base_url:
-        return _version_major
-
-    async with _get_version_lock():
-        # Re-check: another waiter may have populated the cache.
-        if _version_major is not None and _version_base_url == base_url:
-            return _version_major
-
-        try:
-            client = require_client()
-            resp = await client.get("/api/version")
-            resp.raise_for_status()
-            current = resp.json().get("currentVersion")
-            major = _parse_major(current) if current is not None else None
-            if major is None:
-                raise ValueError(f"no parsable currentVersion in /api/version response: {resp.text[:200]!r}")
-        except Exception as e:
-            logger.warning("Could not detect Arcane API version (%s); assuming v2", e)
-            return 2
-
-        _version_major = major
-        _version_base_url = base_url
-        logger.info("Detected Arcane API major version %s from %s", major, base_url)
-        return major
 
 
-async def api_prefix(env_id: str) -> str:
-    """Return the multi-tenant base path for *env_id*."""
-    return f"/api/agents/{env_id}"
+_MAX_DECODE_ROUNDS = 8
+
+
+def encode_segment(segment: str) -> str:
+    """Percent-encode one path segment, refusing anything that could change the route.
+
+    IDs and names come from the model, so they are data, never path syntax:
+    every character outside the RFC 3986 unreserved set is percent-encoded
+    (``quote(segment, safe="")`` — ``/`` becomes ``%2F``, ``?`` becomes
+    ``%3F``, ``%`` becomes ``%25``).
+
+    Encoding alone does not neutralise dot segments — ``.`` and ``..`` consist
+    of unreserved characters only, and httpx removes them while building the
+    request (``/volumes/../containers/abc`` is sent as ``/containers/abc``).
+    They are rejected outright, as are the empty string (it would collapse
+    ``/volumes/{name}`` into the collection route) and any value that *becomes*
+    ``.`` / ``..`` after percent-decoding (``%2e%2e``, ``%252e%252e``): such a
+    value is never a legitimate Docker or Arcane identifier, and a proxy or
+    router that decodes more than once would treat it as a dot segment.
+    """
+    if not isinstance(segment, str):
+        raise InvalidPathError(f"Invalid path segment {segment!r}: expected a string, got {type(segment).__name__}.")
+    if segment == "":
+        raise InvalidPathError("Invalid path segment '': an ID or name must not be empty.")
+    decoded = segment
+    for _ in range(_MAX_DECODE_ROUNDS):
+        if decoded in (".", ".."):
+            raise InvalidPathError(f"Invalid path segment {segment!r}: '.' and '..' (also percent-encoded) are not valid IDs or names.")
+        further = unquote(decoded)
+        if further == decoded:
+            break
+        decoded = further
+    else:
+        raise InvalidPathError(f"Invalid path segment {segment!r}: too many layers of percent-encoding.")
+    return quote(segment, safe="")
+
+
+def api_path(*segments: str) -> str:
+    """Return ``/api/<seg>/<seg>/...`` for a route outside any environment.
+
+    Every segment goes through :func:`encode_segment`.  Pass segments
+    separately — ``api_path("events", event_id)`` — never pre-joined: a ``/``
+    inside a segment is encoded as ``%2F``, so ``api_path("events/" + event_id)``
+    yields a route that does not exist.
+    """
+    if not segments:
+        raise InvalidPathError("api_path() needs at least one path segment.")
+    return "/api/" + "/".join(encode_segment(s) for s in segments)
+
+
+def agent_collection_path() -> str:
+    """Return ``/api/agents``, the environment collection (it carries no ``env_id``)."""
+    return api_path("agents")
+
+
+def agent_path(env_id: str, *segments: str) -> str:
+    """Return ``/api/agents/{env_id}/<seg>/...`` for an environment-scoped route.
+
+    ``agent_path("0", "containers", container_id)`` ->
+    ``/api/agents/0/containers/<encoded id>``.  ``env_id`` is a segment like any
+    other (encoded, and rejected if empty or a dot segment).  With no further
+    segments the result is the environment itself (``/api/agents/{env_id}``).
+    See :func:`api_path` for the "never pre-join" rule.
+    """
+    return api_path("agents", env_id, *segments)
+
+
+def _check_request_path(path: str) -> None:
+    """Last line of defence for paths that did not come from the builders.
+
+    A path that contains a query/fragment delimiter or a literal dot segment
+    would be rewritten by httpx (or re-read by the server) into a different
+    route than the caller believes it is requesting.
+    """
+    if not path.startswith("/"):
+        raise InvalidPathError(f"Invalid API path {path!r}: must start with '/'.")
+    if "?" in path or "#" in path:
+        raise InvalidPathError(f"Invalid API path {path!r}: pass query parameters via params=, not in the path.")
+    for segment in path.split("/")[1:]:
+        if segment in (".", "..") or unquote(segment) in (".", ".."):
+            raise InvalidPathError(f"Invalid API path {path!r}: dot segments are not allowed.")
+
+
+# ── Deprecated shims (not-yet-converted tool modules only) ──
+# TODO(integrator): delete once no tool module imports them.  They do NOT
+# encode or validate anything — that is exactly the bug agent_path() fixes.
 
 
 async def api_collection() -> str:
-    """Return the agent-collection base path.
-
-    Unlike :func:`api_prefix` this carries no ``env_id`` — it is the collection
-    itself, which the environments tools (list/create/get/update/remove) manage.
-    """
+    """Deprecated: use :func:`agent_collection_path`."""
     return "/api/agents"
 
 
 async def env_path(env_id: str, suffix: str) -> str:
-    """Return ``api_prefix(env_id) + suffix`` (e.g. ``env_path("0", "/projects")``)."""
-    prefix = await api_prefix(env_id)
+    """Deprecated: use :func:`agent_path` (segment-wise, encoded)."""
+    prefix = f"/api/agents/{env_id}"
     if not suffix:
         return prefix
     if not suffix.startswith("/"):
         suffix = "/" + suffix
     return prefix + suffix
+
+
+# ── Requests ──
+
+
+def multipart_fields(fields: Mapping[str, Any]) -> dict[str, tuple[None, str]]:
+    """Turn ``{name: value}`` into httpx ``files=`` entries for plain text form fields.
+
+    ``(None, value)`` tuples carry no filename, so httpx encodes them as
+    ``multipart/form-data`` text parts and generates the boundary itself (never
+    set ``Content-Type`` by hand).
+    """
+    return {name: (None, str(value)) for name, value in fields.items()}
+
+
+async def api_request(
+    method: str,
+    path: str,
+    *,
+    params: Mapping[str, Any] | None = None,
+    json: Any = None,
+    files: Mapping[str, Any] | None = None,
+    stream: bool = False,
+    raw: bool = False,
+    agent_token: str | None = None,
+) -> Any:
+    """Send one request to Arcane and return the parsed response body.
+
+    This is the only place tools talk to the HTTP client.
+
+    Parameters
+    ----------
+    method, path:
+        HTTP method and an absolute API path built with :func:`agent_path`,
+        :func:`agent_collection_path` or :func:`api_path`.
+    params:
+        Query parameters (never put them in ``path``).
+    json:
+        JSON request body.  ``None`` sends no body; ``{}`` sends ``{}``.
+    files:
+        ``multipart/form-data`` parts in httpx's ``files=`` format; see
+        :func:`multipart_fields` for plain form fields.
+    stream:
+        The endpoint answers with newline-delimited JSON
+        (``application/x-json-stream``); the result is
+        :func:`parse_stream_response`'s dict instead of ``resp.json()``.
+    raw:
+        Return the :class:`httpx.Response` itself **without**
+        ``raise_for_status()`` — for the rare caller whose answer is the status
+        code or headers (``HEAD /system/health``).
+    agent_token:
+        Sent as ``X-Arcane-Agent-Token`` when set.  (Scheduled for removal: the
+        manager injects the environment's token itself.)
+
+    Raises
+    ------
+    InvalidPathError
+        ``path`` is malformed; no request was made.
+    RuntimeError
+        The client is not configured.
+    httpx.HTTPStatusError
+        Arcane answered 4xx/5xx (not raised when ``raw=True``).
+    httpx.HTTPError, ValueError
+        Transport failure, or a 2xx body that is not JSON.
+
+    Tools do not catch these themselves: decorate the tool with
+    :func:`handle_api_errors`, which converts them into the
+    ``{"error", "status_code", "detail"}`` result shape (or call
+    :func:`error_result` where extra work is needed on failure).
+    """
+    _check_request_path(path)
+    client = require_client()
+    kwargs: dict[str, Any] = {"headers": _build_headers(agent_token)}
+    if params is not None:
+        kwargs["params"] = params
+    if json is not None:
+        kwargs["json"] = json
+    if files is not None:
+        kwargs["files"] = files
+    resp = await client.request(method.upper(), path, **kwargs)
+    if raw:
+        return resp
+    resp.raise_for_status()
+    if stream:
+        return parse_stream_response(resp)
+    return resp.json()
+
+
+def error_result(exc: Exception) -> dict[str, Any]:
+    """Convert an exception from :func:`api_request` (or path building) into a tool result.
+
+    * HTTP 4xx/5xx -> ``{"error": str(exc), "status_code": int, "detail": <body text>}``
+    * anything else -> ``{"error": str(exc)}``
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = exc.response
+        logger.warning("HTTP %s on %s: %s", resp.status_code, exc.request.url.raw_path.decode("ascii", "replace"), resp.text)
+        return {"error": str(exc), "status_code": resp.status_code, "detail": resp.text}
+    if isinstance(exc, InvalidPathError):
+        logger.warning("Refused request: %s", exc)
+        return {"error": str(exc)}
+    logger.error("Unexpected error: %s", exc, exc_info=exc)
+    return {"error": str(exc)}
+
+
+def handle_api_errors(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
+    """Decorator for tool functions: return :func:`error_result` instead of raising.
+
+    Apply it directly under ``@mcp.tool()``::
+
+        @mcp.tool()
+        @handle_api_errors
+        async def get_project(project_id: str, env_id: str = "0") -> Any:
+            return await api_request("GET", agent_path(env_id, "projects", project_id))
+
+    It covers the whole tool body, so a rejected path segment
+    (:class:`InvalidPathError`), a missing configuration, an HTTP error status
+    and a transport failure all come back to the agent as an ``{"error": ...}``
+    result.  ``functools.wraps`` keeps the signature FastMCP derives the tool
+    schema from.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+        try:
+            return await fn(*args, **kwargs)
+        except Exception as exc:
+            return error_result(exc)
+
+    return wrapper
 
 
 def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
@@ -240,7 +383,7 @@ def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
 
 
 async def paginate_all(
-    url: str,
+    path: str,
     params: dict[str, Any] | None = None,
     agent_token: str | None = None,
     page_size: int = 100,
@@ -260,7 +403,6 @@ async def paginate_all(
     ``agent_token`` is forwarded as ``X-Arcane-Agent-Token`` — same as the
     non-paginated path, so a remote agent's list is not silently empty.
     """
-    client = require_client()
     collected: list[Any] = []
     envelope: dict[str, Any] = {}
     start = 0
@@ -269,9 +411,7 @@ async def paginate_all(
         query = dict(params or {})
         query["start"] = start
         query["limit"] = page_size
-        resp = await client.get(url, params=query, headers=_build_headers(agent_token))
-        resp.raise_for_status()
-        body = resp.json()
+        body = await api_request("GET", path, params=query, agent_token=agent_token)
         envelope = body if isinstance(body, dict) else {"data": body}
         page = envelope.get("data") or []
         if not isinstance(page, list):
