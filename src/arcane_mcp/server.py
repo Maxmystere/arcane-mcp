@@ -6,6 +6,7 @@ import logging
 
 from fastmcp import FastMCP
 
+from arcane_mcp.budget import install_response_budget
 from arcane_mcp.tools import (
     activities,
     containers,
@@ -44,6 +45,11 @@ updater.register(mcp)
 volumes.register(mcp)
 vulnerabilities.register(mcp)
 webhooks.register(mcp)
+
+# Size budget for every tool result (ARCANE_MCP_MAX_RESPONSE_CHARS).  Tools
+# decorated with @handle_api_errors already apply it; the middleware covers
+# the rest (confirm_operation, read_audit_log, ...).
+install_response_budget(mcp)
 
 logger.info("Registered 14 tool modules")
 

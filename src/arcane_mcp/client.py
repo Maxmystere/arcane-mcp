@@ -26,6 +26,8 @@ from urllib.parse import quote, unquote
 import httpx
 from dotenv import load_dotenv
 
+from .budget import fit_to_budget
+
 logger = logging.getLogger(__name__)
 
 load_dotenv()
@@ -327,12 +329,29 @@ async def api_request(
     return resp.json()
 
 
+class ToolResultError(Exception):
+    """An expected failure that already knows the tool result it should become.
+
+    Raised by helpers below the tool function (project resolution, argument
+    checks) so that the tool stops *before* sending anything else;
+    :func:`error_result` returns ``result`` unchanged.  ``result`` must contain
+    an ``"error"`` key.
+    """
+
+    def __init__(self, result: Mapping[str, Any]) -> None:
+        super().__init__(str(result.get("error", "tool error")))
+        self.result: dict[str, Any] = dict(result)
+
+
 def error_result(exc: Exception) -> dict[str, Any]:
     """Convert an exception from :func:`api_request` (or path building) into a tool result.
 
+    * :class:`ToolResultError` -> its ``result`` (``{"error": ..., ...}``)
     * HTTP 4xx/5xx -> ``{"error": str(exc), "status_code": int, "detail": <body text>}``
     * anything else -> ``{"error": str(exc)}``
     """
+    if isinstance(exc, ToolResultError):
+        return dict(exc.result)
     if isinstance(exc, httpx.HTTPStatusError):
         resp = exc.response
         logger.warning("HTTP %s on %s: %s", resp.status_code, exc.request.url.raw_path.decode("ascii", "replace"), resp.text)
@@ -359,16 +378,35 @@ def handle_api_errors(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitabl
     and a transport failure all come back to the agent as an ``{"error": ...}``
     result.  ``functools.wraps`` keeps the signature FastMCP derives the tool
     schema from.
+
+    The result — success or error — then passes through
+    :func:`arcane_mcp.budget.fit_to_budget`, so no decorated tool can return
+    more than ``ARCANE_MCP_MAX_RESPONSE_CHARS`` characters.
     """
 
     @functools.wraps(fn)
     async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
         try:
-            return await fn(*args, **kwargs)
+            result = await fn(*args, **kwargs)
         except Exception as exc:
-            return error_result(exc)
+            result = error_result(exc)
+        return fit_to_budget(result)
 
     return wrapper
+
+
+async def try_api_request(method: str, path: str, **kwargs: Any) -> tuple[Any, dict[str, Any] | None]:
+    """:func:`api_request` for an *optional* step: ``(body, None)`` or ``(None, error result)``.
+
+    For tools that enrich a result with a second call and must say so when
+    that call fails instead of failing as a whole (``get_updater_status``'s
+    schedule lookup).  Tool modules contain no ``try`` blocks; this is the
+    sanctioned way to tolerate a failure.
+    """
+    try:
+        return await api_request(method, path, **kwargs), None
+    except Exception as exc:
+        return None, error_result(exc)
 
 
 def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
