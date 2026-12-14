@@ -66,7 +66,7 @@ def _propose_operation(
 
 def _parse_compose_plan(compose_content: str) -> dict:
     """Extract a basic plan/receipt from compose content without yaml parser."""
-    plan = {"services": [], "images": []}
+    plan: dict[str, list[str]] = {"services": [], "images": []}
     current_service = None
     for line in compose_content.split("\n"):
         stripped = line.strip()

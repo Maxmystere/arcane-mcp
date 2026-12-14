@@ -106,7 +106,7 @@ class TokenStore:
         method: str = "POST",
         body: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
-        env_id: str = "0",
+        env_id: str | None = "0",
         agent_token: str | None = None,
         classification: str = ToolClass.DESTRUCTIVE_WRITE,
         resource_hash: str | None = None,
