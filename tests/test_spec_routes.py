@@ -326,8 +326,28 @@ def full_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> FastMCP:
     return build_full_server()
 
 
+#: The ID the catch-all gives to any project looked up by name.
+RESOLVED_PROJECT_ID = "0b8f4c1e-7a3d-4c55-9e0f-2a6f3b1c9d10"
+
+
 def _catch_all(request: httpx.Request) -> httpx.Response:
-    """Answer anything: an empty, last-page list envelope that is also a valid one-line stream."""
+    """Answer anything: an empty, last-page list envelope that is also a valid one-line stream.
+
+    One exception: ``GET .../projects?name=<ref>`` — the lookup
+    ``resolve_project`` sends for a project name — finds exactly one project,
+    so tools that take ``project`` go on to the route they are really about
+    (with :data:`RESOLVED_PROJECT_ID` in the path) instead of stopping at
+    "no project matches".
+    """
+    if request.method == "GET" and request.url.path.endswith("/projects") and "name" in request.url.params:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": [{"id": RESOLVED_PROJECT_ID, "name": request.url.params["name"], "status": "running"}],
+                "pagination": {"hasNextPage": False, "totalItems": 1},
+            },
+        )
     return httpx.Response(
         200,
         json={"success": True, "data": [], "pagination": {"hasNextPage": False, "totalItems": 0}},
@@ -359,7 +379,8 @@ async def test_tool_routes_exist_in_spec(tool_name: str, full_mcp: FastMCP, http
         return
     assert requests, f"{tool_name} sent no HTTP request (result: {result!r}); fix its dummy args or list it in NO_REQUEST_TOOLS"
 
-    supplied = _flatten(args)
+    # The resolved project ID is a legitimate path value although no argument carries it.
+    supplied = _flatten(args) | {RESOLVED_PROJECT_ID}
     problems: dict[str, str] = {}
     for request in requests:
         for code in check_request(spec, request, supplied):

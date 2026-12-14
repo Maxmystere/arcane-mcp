@@ -26,13 +26,13 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import unquote
 
-import httpx
 import pytest
 from fastmcp import FastMCP
 
+from arcane_mcp import resolve
 from arcane_mcp import safety as safety_mod
 from tests.conftest import call_tool
-from tests.test_spec_routes import ARG_OVERRIDES, TOOL_SCHEMAS, build_full_server, dummy_arguments
+from tests.test_spec_routes import ARG_OVERRIDES, TOOL_SCHEMAS, _catch_all, build_full_server, dummy_arguments
 
 #: Literal, encoded-slash, fully encoded and backslash forms of the same attack,
 #: then the forms that only become a dot segment once the Docker client has
@@ -60,7 +60,10 @@ KNOWN_PATH_ARGUMENTS = {
     ("kill_container", "container_id"),
     ("remove_image", "image_id"),
     ("remove_network", "network_id"),
-    ("remove_project", "project_id"),
+    ("remove_project", "project"),
+    ("get_project", "project"),
+    ("update_project_images", "project"),
+    ("update_project_images", "env_id"),
     ("restore_volume_backup", "backup_id"),
     ("delete_volume_backup", "backup_id"),
     ("delete_webhook", "webhook_id"),
@@ -76,14 +79,24 @@ KNOWN_PATH_ARGUMENTS = {
 }
 
 
+def _is_enum(schema: dict[str, Any]) -> bool:
+    """Does the parameter only accept fixed values (``Literal[...]``, also when optional)?"""
+    return "enum" in schema or "const" in schema or any(_is_enum(option) for option in schema.get("anyOf", []))
+
+
 def _string_arguments(tool_name: str) -> list[str]:
-    """String arguments that accept free text (``ARG_OVERRIDES`` ones only take fixed values)."""
+    """String arguments that accept free text.
+
+    Left out: ``ARG_OVERRIDES`` ones and enum-typed filters (``updates``,
+    ``order``) — FastMCP rejects any other value before the tool runs.
+    """
     fixed = ARG_OVERRIDES.get(tool_name, {})
-    return [name for name, value in dummy_arguments(tool_name).items() if isinstance(value, str) and name not in fixed]
-
-
-def _catch_all(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={"success": True, "data": [], "pagination": {"hasNextPage": False, "totalItems": 0}})
+    properties: dict[str, dict[str, Any]] = TOOL_SCHEMAS[tool_name].get("properties", {})
+    return [
+        name
+        for name, value in dummy_arguments(tool_name).items()
+        if isinstance(value, str) and name not in fixed and not _is_enum(properties.get(name, {}))
+    ]
 
 
 def _has_dot_part(raw_path: bytes) -> bool:
@@ -107,6 +120,7 @@ def full_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> FastMCP:
 
 async def _drive(server: FastMCP, httpx_mock: Any, tool_name: str, args: dict[str, Any]) -> tuple[Any, list[bytes]]:
     """Call the tool (following a confirmation token) and return ``(result, request paths)``."""
+    resolve.clear_cache()  # every call must send the same lookups, cached name -> id or not
     seen = len(httpx_mock.get_requests())
     result = await call_tool(server, tool_name, **args)
     if isinstance(result, dict) and result.get("confirmation_token"):

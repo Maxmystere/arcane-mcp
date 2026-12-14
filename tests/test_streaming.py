@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from arcane_mcp.client import parse_stream_response
-from tests.conftest import call_tool
+from tests.conftest import PROJECT_ID, call_tool
 
 STREAM = (
     b'{"activityId":"a1","type":"activity"}\n'
@@ -99,13 +99,13 @@ def test_empty_body() -> None:
 async def test_redeploy_project_parses_stream(mcp: Any, httpx_mock: Any) -> None:
     """redeploy_project returns the parsed stream, not a JSONDecodeError."""
     httpx_mock.add_response(
-        url="http://localhost:3552/api/agents/0/projects/p1/deploy",
+        url=f"http://localhost:3552/api/agents/0/projects/{PROJECT_ID}/deploy",
         method="POST",
         match_params={"action": "redeploy"},
         content=b'{"activityId":"a1","type":"activity"}\n{"log":"step"}\n{"done":true}\n',
         headers={"content-type": "application/x-json-stream"},
     )
-    result = await call_tool(mcp, "redeploy_project", project_id="p1")
+    result = await call_tool(mcp, "redeploy_project", project=PROJECT_ID)
     assert result["success"] is True
     assert result["activityId"] == "a1"
     assert result["logs"] == ["step"]

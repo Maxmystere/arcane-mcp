@@ -153,6 +153,7 @@ async def fetch_list(
     total_exact: bool = True,
     extra_keys: Sequence[str] = (),
     filters_hint: str | None = None,
+    apply_budget: bool = True,
     agent_token: str | None = None,
 ) -> dict[str, Any]:
     """Fetch up to ``limit`` items of a collection, starting at offset ``start``.
@@ -192,6 +193,10 @@ async def fetch_list(
     filters_hint:
         Sentence appended to the hint when the response budget cuts the list,
         naming the tool's filters: ``"Filters: search, status, updates."``
+    apply_budget:
+        ``False`` only when the caller post-processes the items itself (a
+        client-side filter over full records) — the tool's final result is
+        still limited by ``@handle_api_errors``.
 
     Returns the dict described in the module docstring, already passed through
     :func:`arcane_mcp.budget.fit_to_budget` (which may add ``truncated`` /
@@ -268,5 +273,7 @@ async def fetch_list(
         result["next_start"] = start + len(items)
     result.update(extras)
     result["items"] = items
+    if not apply_budget:
+        return result
     fitted: dict[str, Any] = fit_to_budget(result, hint=filters_hint)
     return fitted

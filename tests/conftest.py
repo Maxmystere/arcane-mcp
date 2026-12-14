@@ -61,6 +61,28 @@ def clear_resolution_cache() -> Any:
     resolve.clear_cache()
 
 
+@pytest.fixture(autouse=True)
+def fake_time(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """No test really waits: ``workflows.sleep`` advances a fake monotonic clock and records the delays.
+
+    ``update_project_images`` polls for up to ``ARCANE_MCP_UPDATE_TIMEOUT``
+    (300 s); with the catch-all responses of the route guards it would never
+    settle and sleep for real.
+    """
+    from arcane_mcp import workflows
+
+    now = [0.0]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(workflows, "sleep", sleep)
+    monkeypatch.setattr(workflows, "clock", lambda: now[0])
+    return slept
+
+
 #: A project ID for tests that address a project by UUID (no lookup request is sent).
 PROJECT_ID = "6b1f0c1e-7a3d-4c55-9e0f-2a6f3b1c9d10"
 

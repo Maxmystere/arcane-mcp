@@ -39,7 +39,11 @@ EXEMPT = {"operations.py"}
 
 MODULES = sorted(p for p in TOOLS_DIR.glob("*.py") if p.name != "__init__.py" and p.name not in EXEMPT)
 PATH_BUILDERS = {"agent_path", "agent_collection_path", "api_path"}
-HELPERS = PATH_BUILDERS | {"api_request", "paginate_all", "propose_operation"}
+#: Helpers whose second positional argument is the request path ...
+PATH_SECOND = {"api_request", "try_api_request"}
+#: ... and whose first is.
+PATH_FIRST = {"paginate_all", "fetch_list"}
+HELPERS = PATH_BUILDERS | PATH_SECOND | PATH_FIRST | {"propose_operation", "resolve_project", "lookup_project", "suggest_projects"}
 FORBIDDEN_NAMES = {
     "httpx",
     "require_client",
@@ -102,15 +106,20 @@ def _problems(source: str) -> list[str]:
                         problems.append(f"line {node.lineno}: {name}() argument is built by interpolation/concatenation")
                     elif isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "/" in arg.value:
                         problems.append(f"line {node.lineno}: {name}() argument {arg.value!r} is pre-joined")
-            elif name == "api_request":
+            elif name in PATH_SECOND:
                 if len(node.args) < 2 or not is_built_path(node.args[1]):
-                    problems.append(f"line {node.lineno}: api_request() path does not come from a path builder")
-            elif name == "paginate_all":
+                    problems.append(f"line {node.lineno}: {name}() path does not come from a path builder")
+            elif name in PATH_FIRST:
                 if not node.args or not is_built_path(node.args[0]):
-                    problems.append(f"line {node.lineno}: paginate_all() path does not come from a path builder")
+                    problems.append(f"line {node.lineno}: {name}() path does not come from a path builder")
             elif name == "propose_operation":
                 endpoint = next((kw.value for kw in node.keywords if kw.arg == "endpoint"), None)
-                if endpoint is None or not is_built_path(endpoint):
+                executor = next((kw.value for kw in node.keywords if kw.arg == "executor"), None)
+                if executor is not None:
+                    # A named multi-step executor replaces the single stored request.
+                    if endpoint is not None:
+                        problems.append(f"line {node.lineno}: propose_operation() takes endpoint= or executor=, not both")
+                elif endpoint is None or not is_built_path(endpoint):
                     problems.append(f"line {node.lineno}: propose_operation(endpoint=) does not come from a path builder")
         elif isinstance(node, ast.AsyncFunctionDef):
             decorators = [ast.unparse(d) for d in node.decorator_list]
@@ -140,6 +149,11 @@ def test_all_tool_modules_are_checked() -> None:
         ('async def f():\n    return await api_request("GET", agent_path("0", "images/updates/check"))\n', "pre-joined"),
         ('async def f(c):\n    return await paginate_all("/api/agents/0/volumes")\n', "path builder"),
         ('async def f(c):\n    return await propose_operation(action="a", target=c, endpoint="/api/x/" + c)\n', "path builder"),
+        ('async def f(c):\n    return await fetch_list(f"/api/agents/0/projects/{c}")\n', "path builder"),
+        ('async def f(c):\n    return await try_api_request("GET", "/api/agents/0/jobs")\n', "path builder"),
+        ('async def f(c):\n    return await propose_operation(target=c, executor="x", endpoint=agent_path("0", c))\n', "not both"),
+        ('@mcp.tool()\nasync def f(c):\n    return await fetch_list(agent_path("0", "projects"))\n', "handle_api_errors"),
+        ("@mcp.tool()\nasync def f(c):\n    return await resolve_project(c)\n", "handle_api_errors"),
         ("async def f(resp):\n    resp.raise_for_status()\n", "raise_for_status"),
         ("async def f():\n    try:\n        pass\n    except Exception:\n        pass\n", "try block"),
         ("async def f():\n    return get_token_store().create(action='a')\n", "get_token_store"),
@@ -163,6 +177,16 @@ def test_checker_accepts_the_new_pattern() -> None:
         "    return await propose_operation(action='a', target=c, endpoint=agent_path(env_id, 'containers', c))\n"
     )
     assert _problems(good) == []
+    listing = (
+        "@mcp.tool()\n"
+        "@handle_api_errors\n"
+        "async def f(c, env_id='0'):\n"
+        "    ref = await resolve_project(c, env_id)\n"
+        "    await try_api_request('GET', agent_path(env_id, 'jobs'))\n"
+        "    await fetch_list(agent_path(env_id, 'projects'), params={'search': c})\n"
+        "    return await propose_operation(action='a', target=ref.id, executor='update_project_images', executor_args={})\n"
+    )
+    assert _problems(listing) == []
 
 
 def test_conftest_fixture_registers_every_resource_tool() -> None:
