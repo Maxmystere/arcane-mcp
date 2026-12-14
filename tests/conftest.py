@@ -51,6 +51,29 @@ def setup_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ARCANE_API_KEY", "test-key-abc123")
 
 
+@pytest.fixture(autouse=True)
+def clear_resolution_cache() -> Any:
+    """Project name -> id resolutions are cached for 60 s; no test may see another test's."""
+    from arcane_mcp import resolve
+
+    resolve.clear_cache()
+    yield
+    resolve.clear_cache()
+
+
+#: A project ID for tests that address a project by UUID (no lookup request is sent).
+PROJECT_ID = "6b1f0c1e-7a3d-4c55-9e0f-2a6f3b1c9d10"
+
+
+def project_lookup(name: str, project_id: str = PROJECT_ID, **extra: Any) -> dict[str, Any]:
+    """The answer Arcane gives to ``GET /projects?name=<name>`` for one existing project."""
+    return {
+        "success": True,
+        "data": [{"id": project_id, "name": name, "status": "running", **extra}],
+        "pagination": {"totalItems": 1, "hasNextPage": False},
+    }
+
+
 @pytest.fixture
 def mcp() -> FastMCP:
     """Return a FastMCP instance with every resource tool module registered."""
