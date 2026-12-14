@@ -68,15 +68,13 @@ Each tool category is a separate file in `tools/` exporting a `register(mcp: Fas
 
 ### Client pattern (lazy, env-gated)
 
-`client.py` provides `require_client()` — it lazily creates an `httpx.AsyncClient` from env vars and caches it.
-If `ARCANE_BASE_URL` or `ARCANE_API_KEY` is missing, `require_client()` raises at tool-call time, not at import.
+`client.py` owns the one `httpx.AsyncClient`: `require_client()` lazily creates it from env vars and caches it.
+If `ARCANE_BASE_URL` or `ARCANE_API_KEY` is missing it raises at tool-call time, not at import —
+and `@handle_api_errors` hands that to the agent as an `{"error": ...}` result.
 
-```python
-# client.py — never create httpx.AsyncClient at module level
-def require_client() -> httpx.AsyncClient:
-    # reads ARCANE_BASE_URL + ARCANE_API_KEY from dotenv
-    # returns cached AsyncClient with X-Api-Key header
-```
+**Tool modules never call `require_client()` or touch `httpx` themselves.** `api_request()` is the
+only caller; a tool module imports the path builders, `api_request` / `paginate_all` and
+`handle_api_errors`, nothing else from `client.py`. `tests/test_tool_module_hygiene.py` enforces this.
 
 ### Tool pattern
 
@@ -98,11 +96,32 @@ def register(mcp: FastMCP) -> None:
 - `@handle_api_errors` (directly under `@mcp.tool()`) turns every exception into the
   `{"error", "status_code", "detail"}` result shape. Do not write `try/except` in tools.
 - **Never build a path with an f-string.** `agent_path(env_id, *segments)`,
-  `agent_collection_path()` and `api_path(*segments)` percent-encode each segment and reject empty,
-  `.` and `..` segments (also percent-encoded ones) with `InvalidPathError` before any request is
-  made. Pass segments separately — `agent_path(env_id, "images", image_id, "history")` — a `/`
-  inside a segment is encoded to `%2F`. IDs come from the model; interpolating them let
-  `remove_volume("../containers/abc")` send `DELETE /api/agents/0/containers/abc`.
+  `agent_collection_path()` and `api_path(*segments)` percent-encode each segment
+  (`quote(seg, safe="")`) and raise `InvalidPathError` before any request is made for a segment
+  that is empty or contains a `.` / `..` part — bare (`..`), inside a value (`../containers/abc`,
+  `a/../b`, `..\x`) or percent-encoded at any depth (`%2e%2e`, `..%2Fx`, `%252e%252e`).
+  Pass segments separately — `agent_path(env_id, "images", image_id, "history")` — a `/` inside a
+  segment is encoded to `%2F` (image references such as `ghcr.io/org/app:tag` need that).
+  IDs come from the model; interpolating them let `remove_volume("../containers/abc")` send
+  `DELETE /api/agents/0/containers/abc` (httpx removes dot segments). Encoding the slash is not
+  enough either: Arcane decodes path parameters and the Docker client `path.Join`s them into its
+  own URL, so the traversal would just happen one hop later — hence rejection.
+- `api_request()` re-checks every path (no `?`, `#` or dot part), including endpoints replayed
+  from a confirmation token.
+
+### Tests that guard this
+
+- `tests/test_spec_routes.py` — drives **every** registered tool with dummy arguments and checks
+  each request (route, method, query params, body fields) against `docs/arcane-openapi-v3.1.1.json`.
+  A new tool is covered automatically; a deliberate mismatch must be listed in `KNOWN_DRIFT`.
+- `tests/test_path_traversal.py` — feeds traversal payloads into every string argument of every
+  tool: a path argument must be refused (no request, no token), any other argument must not change
+  the route.
+- `tests/test_tool_module_hygiene.py` — static check that tool modules contain no `httpx`,
+  `require_client`, `raise_for_status`, `try` blocks, hand-built paths or direct token-store use.
+- `tests/conftest.py` — the `mcp` fixture registers every resource module (`RESOURCE_MODULES`);
+  `operations` is added per test with `register_operations(mcp)`. There is no API-version pinning:
+  the server speaks v3 only and `ARCANE_API_VERSION` is not read anywhere.
 
 ### Key conventions
 
@@ -162,7 +181,7 @@ is no runtime branching left.
 |---|---|
 | `agent_path(env_id, *segments)` | `/api/agents/{env_id}/seg/seg` (each segment encoded and validated) |
 | `agent_collection_path()` | `/api/agents` (no `env_id`) |
-| `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `container-registries`) |
+| `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `registries`) |
 | `await api_request(method, path, params=, json=, files=, stream=, raw=, agent_token=)` | parsed response; raises on failure |
 | `await paginate_all(path, params, agent_token)` | one merged envelope, walking every page |
 
@@ -188,16 +207,22 @@ carries the fully-qualified, already-encoded path. There is no version detection
 
 Base: `/api/agents/{env_id}` — always build routes with `agent_path()`. The full spec is at `GET /api/openapi.json`.
 
-| Resource | Endpoints |
+| Resource | Endpoints (verified against `docs/arcane-openapi-v3.1.1.json` by `tests/test_spec_routes.py`) |
 |----------|-----------|
-| Containers | GET `/containers`, GET `/containers/{id}`, POST `/containers`, POST `/containers/{id}/start\|stop\|restart\|kill\|pause\|unpause\|redeploy\|commit\|update`, DELETE `/containers/{id}`, PUT `/containers/{id}/auto-update` |
-| Images | GET `/images`, GET `/images/{id}`, POST `/images/pull\|prune\|build\|search\|upload`, DELETE `/images/{id}`, POST `/images/{name}/tag`, GET `/images/{name}/history\|export\|attestations` |
-| Volumes | GET `/volumes`, GET `/volumes/{name}`, POST `/volumes\|prune`, DELETE `/volumes/{name}`, GET/POST `/volumes/{name}/browse` (full file browser), POST `/volumes/{name}/backups` |
-| Networks | GET `/networks`, GET `/networks/{id}`, POST `/networks\|prune`, DELETE `/networks/{id}`, POST `/networks/{id}/connect\|disconnect` |
-| Projects | GET `/projects`, GET `/projects/{id}`, **POST `/projects` (multipart — see below)**, PUT `/projects/{id}` on v2 / **PATCH** on v3 (JSON), DELETE `/projects/{id}`, POST `/projects/{id}/up\|down\|restart\|redeploy\|build\|archive\|unarchive\|destroy` |
-| System | GET `/system/docker/info`, POST `/system/prune`, GET `/version`, POST `/system/containers/start-all\|start-stopped\|stop-all`, GET/POST `/system/upgrade` |
-| Environments | GET `/environments`, GET `/environments/{id}`, POST `/environments`, PUT `/environments/{id}`, DELETE `/environments/{id}` — v3 calls these `/agents` (`agent_collection_path()`) |
-| Webhooks | POST `/api/webhooks/trigger/{token}` (env-independent, token is in URL) |
+| Containers | GET `/containers`, GET `/containers/counts`, GET `/containers/{id}`, POST `/containers`, POST `/containers/{id}?action=start\|stop\|restart\|kill\|pause\|unpause`, POST `/containers/{id}/redeploy\|commit\|update`, PUT `/containers/{id}/autoupdate`, DELETE `/containers/{id}` |
+| Images | GET `/images`, GET `/images/counts`, GET `/images/search`, GET `/images/{id}`, POST `/images/pull\|prune\|build\|upload`, DELETE `/images/{id}`, POST `/images/{id}/tag`, GET `/images/{id}/history\|export\|attestations\|vulnerabilities\|vulnerabilities/summary`, POST `/images/{id}/vulnerabilities/scan`, GET `/images/updates/check\|summary`, POST `/images/updates/check?action=all` |
+| Volumes | GET `/volumes`, GET `/volumes/counts\|sizes`, GET `/volumes/{name}`, GET `/volumes/{name}/usage\|workspace\|workspace/file`, POST `/volumes`, POST `/volumes/prune`, DELETE `/volumes/{name}`, GET/POST `/volumes/{name}/backups`, POST `/volumes/{name}/backups/{backupId}?action=restore`, DELETE `/volumes/backups/{backupId}`, GET `/volumes/backups/{backupId}/download` |
+| Networks | GET `/networks`, GET `/networks/counts\|topology`, GET `/networks/{id}`, POST `/networks`, POST `/networks/prune`, DELETE `/networks/{id}`, POST `/networks/{id}?action=connect\|disconnect` |
+| Projects | GET `/projects`, GET `/projects/counts`, GET `/projects/{id}`, **POST `/projects` (multipart — see below)**, **PATCH** `/projects/{id}` (JSON), DELETE `/projects/{id}`, POST `/projects/{id}?action=down\|restart\|archive\|unarchive\|updateservices`, POST `/projects/{id}/deploy?action=redeploy\|pull`, POST `/projects/{id}/build`, GET `/projects/{id}/compose\|runtime\|workspace/file` |
+| System | GET `/system/docker/info`, HEAD `/system/health`, POST `/system/prune`, GET `/version`, POST `/system/containers?action=startall\|startstopped\|stopall`, GET `/system/upgrade/check`, POST `/system/upgrade/jobs` |
+| Activities | GET `/activities`, GET `/activities/{id}`, POST `/activities/{id}?action=cancel`, DELETE `/activities/history` |
+| Updater | GET `/updater/status\|history`, POST `/updater/run` |
+| Vulnerabilities | GET `/vulnerabilities/all\|summary\|scanner\|ignored`, POST `/vulnerabilities/ignored`, DELETE `/vulnerabilities/ignored/{id}` |
+| Webhooks | GET/POST `/webhooks`, PATCH/DELETE `/webhooks/{id}` (the v2 `/api/webhooks/trigger/{token}` route is gone) |
+| Ports | GET `/ports` |
+| Environments | `/api/agents` itself (`agent_collection_path()`): GET, POST; `/api/agents/{id}` (`agent_path(id)`): GET, PATCH, DELETE |
+| Events (global) | GET `/api/events`, GET `/api/events/agent/{id}`, DELETE `/api/events/{id}` — `api_path("events", ...)` |
+| Registries (global) | GET/POST `/api/registries`, GET/PATCH/DELETE `/api/registries/{id}`, POST `/api/registries/{id}?action=test` — `api_path("registries", ...)` |
 
 ### Project create is multipart-only
 

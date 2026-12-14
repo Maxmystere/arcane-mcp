@@ -272,3 +272,138 @@ list calls already pass through `api_request`'s path check.
   same input was sent with a literal `/` and addressed a different route, so
   nothing that worked can have regressed — but image names with a slash may need
   the image ID instead. No live server to check.
+
+---
+
+## Phase 2 — integration (all modules converted, shims removed)
+
+### What changed
+
+* **All 14 tool modules** now go through the shared helpers. The remaining 12
+  (`activities`, `containers`, `environments`, `images`, `networks`, `ports`,
+  `registries`, `system`, `updater`, `volumes`, `vulnerabilities`, `webhooks`)
+  were converted the same way as `projects`/`operations`: `@handle_api_errors`
+  under `@mcp.tool()`, paths from `agent_path` / `agent_collection_path` /
+  `api_path` (one argument per segment), requests through `api_request` /
+  `paginate_all`, proposals through `propose_operation`. `src/` shrank by
+  ~1000 lines (349 insertions, 1323 deletions against the Phase 2 core commit).
+* **Shims deleted** from `client.py`: async `env_path` and `api_collection`.
+  `detect_api_version`, `_parse_major`, the version cache/lock,
+  `reset_version_cache` and `api_prefix` were already gone; nothing reads
+  `ARCANE_API_VERSION` (`tests/test_client.py::test_no_v2_leftovers`).
+* `tests/conftest.py`: the `mcp` fixture registers every resource module
+  (`RESOURCE_MODULES`, 13 modules; it was 8). `operations` stays opt-in through
+  `register_operations()` because it binds the token store and audit log when
+  registered.
+
+### Proof that nothing else changed
+
+Each of the 127 tools was called with four argument sets (all arguments,
+all booleans false, required arguments only, `dry_run=True`) against a 200 and a
+500 response, once on the pre-conversion modules (commit `80db8a4`, in a
+throw-away worktree) and once on the converted ones — 1016 cases. For every
+case the tool result (token masked), and each request's method, raw path +
+query, `X-Arcane-Agent-Token` header, content type and body were identical.
+Gated tools were followed through `confirm_operation`. The script lived in the
+scratchpad and is not part of the repo.
+
+The path-safety tests the converting agents wrote were also run against the
+unconverted modules (before the stricter rule below): 297 of them failed there (the rest are cases the old code happened to get right, such
+as unicode names), so they are real fail-before regressions.
+
+### Path traversal: dot parts inside a value are now rejected, not encoded
+
+The Phase 2 core step encoded `../containers/abc` as one segment
+(`..%2Fcontainers%2Fabc`). Reading the Arcane v3.1.1 source showed that is not
+enough:
+
+* `backend/internal/bootstrap/router_bootstrap.go:129` creates the Echo router
+  with `UnescapePathParamValues: true`, and Echo v5 matches on `URL.RawPath`.
+  So `DELETE /api/agents/0/volumes/..%2Fcontainers%2Fabc` matches
+  `/agents/{id}/volumes/{volumeName}` and the handler receives
+  `volumeName = "../containers/abc"`. No path parameter in the spec has a
+  `pattern`, and `volume.Service.DeleteVolume` passes the name on unchanged.
+* The Docker client (`moby/moby/client` v0.6.3) builds its URL with
+  `path.Join(basePath, "/v"+version, "/volumes/"+name)` (`client.go`
+  `getAPIPath`), which removes dot segments: the daemon would be asked for
+  `DELETE /v1.xx/containers/abc?force=1`.
+
+So an encoded traversal would very likely still reach another Docker route, one
+hop later. `encode_segment` therefore rejects any value with a `.` / `..` part
+between `/` or `\` separators, at every level of percent-decoding
+(`../containers/abc`, `a/../b`, `..%2Fx`, `%2e%2e%2fx`, `..\x`), and
+`api_request`'s final path check does the same for prebuilt/replayed paths.
+A plain `/` is still encoded and allowed: image references
+(`ghcr.io/org/app:tag`) need it, and the same router setting means
+`inspect_image("library/nginx")` now reaches the `{imageId}` route with the
+decoded name (before, the literal `/` addressed a route that does not exist).
+This supersedes the "encoded, not rejected" bullet in the Phase 2 core section
+for values containing dot parts, and answers its "Not verified" item about
+`%2F` — from source only; **no live server was available to confirm either
+point.**
+
+Tests: `tests/test_client.py::test_dot_parts_inside_a_segment_are_rejected`,
+`tests/test_tools/test_volumes.py::test_remove_volume_traversal_cannot_reach_containers_route`
+(the review's exact case: error result, no token, no request), and
+`tests/test_path_traversal.py`, which puts five traversal payloads into every
+string argument of every registered tool and requires either a refusal (no
+request, no token) or an unchanged route. Twenty per-module tests written
+against the earlier "encode" rule were changed to a slash-only payload
+(`up/containers/abc`); they still check single-segment encoding and the
+`confirm_operation` replay.
+
+### Guards added
+
+* `tests/test_tool_module_hygiene.py` — AST check over the 13 resource modules:
+  no `httpx`, `require_client`, `get_client`, `get_token_store`,
+  `compute_operation_hash`, `parse_stream_response`, `raise_for_status`,
+  `_build_headers`, no `try` block, no path built by f-string/concatenation or
+  pre-joined literal, every `api_request` / `paginate_all` /
+  `propose_operation(endpoint=)` path comes from a builder, and every tool that
+  uses a helper has `@handle_api_errors` directly under `@mcp.tool()`. The
+  checker is tested against each old pattern.
+* `tests/test_spec_routes.py` exercises all 127 registered tools (116 send a
+  request that is checked against the spec, 11 are listed in `NO_REQUEST_TOOLS`
+  with a reason); `test_every_tool_module_is_registered_by_the_server` ties that
+  set to the real server.
+
+### Remaining exceptions (justified)
+
+* `tools/operations.py` — `confirm_operation` keeps one `try/except` and reads
+  the token store directly: it replays a stored endpoint and must write the
+  audit record on failure (it uses `client.error_result`). It is the only module
+  exempt from the hygiene test. Its resource-hash block is still dead code;
+  Phase 4 deletes it.
+* `client._build_headers` stays as `api_request`'s private helper (two upstream
+  tests cover it); no tool module imports it. `require_client` is called only
+  by `api_request`.
+* The seven stub tools (`exec_in_container`, `get_container_logs`,
+  `get_container_stats`, `trigger_webhook`, `create_volume_directory`,
+  `upload_to_volume`, `delete_volume_file`) have no decorator: they build no
+  path and send nothing. (The brief says six stubs; there are seven.) Phase 6
+  removes them.
+
+### Deviations and things left for later phases
+
+* **Behaviour change beyond encoding** (both recorded above): values with dot
+  parts are refused instead of sent; a tool called without
+  `ARCANE_BASE_URL`/`ARCANE_API_KEY` returns `{"error": ...}` instead of
+  raising. `delete_webhook`'s proposal dict has the same six keys in a
+  different order.
+* Kept on purpose, with a `TODO(phase 5/6)` where it applies: `list_containers`
+  and `list_networks` do not forward `agent_token` (finding 8);
+  `create_environment` / `update_environment` send `agent_token` as the
+  `accessToken` body field (which the v3.1.1 schema does not have —
+  `KNOWN_DRIFT`); registry tools accept `env_id` but registries are global, so
+  it is never part of the URL and is not validated; `remove_image` sends
+  `force` as a DELETE body (`KNOWN_DRIFT`: it should be a query parameter);
+  `update_registry` returns its "No update payload provided." warning before the
+  ID is looked at.
+* A slash without dot parts in an ID (`a/b`) is encoded, not refused, for every
+  resource — only images need it. Arcane decodes it and the Docker client asks
+  for `/volumes/a/b`, which stays under the same collection (not checked
+  against a daemon). Refusing `/` outside image references would be stricter
+  and can be done when Phase 3 introduces name resolution.
+* The CHANGELOG has no entry for these changes yet (Phase 8 writes 2.0.0).
+* Existing tests that call `register_operations()` without isolating the audit
+  log still append to `~/.arcane-mcp-audit.log` (pre-existing; Phase 4).
