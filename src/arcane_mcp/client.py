@@ -166,26 +166,6 @@ def _check_request_path(path: str) -> None:
             raise InvalidPathError(f"Invalid API path {path!r}: dot segments are not allowed.")
 
 
-# ── Deprecated shims (not-yet-converted tool modules only) ──
-# TODO(integrator): delete once no tool module imports them.  They do NOT
-# encode or validate anything — that is exactly the bug agent_path() fixes.
-
-
-async def api_collection() -> str:
-    """Deprecated: use :func:`agent_collection_path`."""
-    return "/api/agents"
-
-
-async def env_path(env_id: str, suffix: str) -> str:
-    """Deprecated: use :func:`agent_path` (segment-wise, encoded)."""
-    prefix = f"/api/agents/{env_id}"
-    if not suffix:
-        return prefix
-    if not suffix.startswith("/"):
-        suffix = "/" + suffix
-    return prefix + suffix
-
-
 # ── Requests ──
 
 

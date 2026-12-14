@@ -53,8 +53,8 @@ def test_build_headers_with_token() -> None:
 
 
 def test_no_v2_leftovers() -> None:
-    """Version detection is gone: routes never depended on it."""
-    for name in ("detect_api_version", "_parse_major", "reset_version_cache", "api_prefix", "_version_major"):
+    """Version detection and the unencoded async path helpers are gone."""
+    for name in ("detect_api_version", "_parse_major", "reset_version_cache", "api_prefix", "_version_major", "env_path", "api_collection"):
         assert not hasattr(client, name), name
 
 
