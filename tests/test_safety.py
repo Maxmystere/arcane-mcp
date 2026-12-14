@@ -12,11 +12,13 @@ from typing import Any
 import pytest
 
 from arcane_mcp.safety import (
+    DEFAULT_CONFIRM_WARNING,
     TokenStore,
     ToolClass,
     compute_operation_hash,
     compute_resource_hash,
     get_token_store,
+    propose_operation,
 )
 
 # ── Fixtures ──
@@ -219,6 +221,110 @@ class TestTokenPeek:
         )
         store._tokens[token]["expires"] = time.time() - 1
         assert store.peek(token) is None
+
+
+# ── Shared proposal ──
+
+
+class TestProposeOperation:
+    """propose_operation() is the one place a confirmation token is created."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_store(self, store: TokenStore, monkeypatch: pytest.MonkeyPatch) -> None:
+        import arcane_mcp.safety as safety_mod
+
+        monkeypatch.setattr(safety_mod, "_token_store", store)
+
+    @pytest.mark.asyncio
+    async def test_default_shape_and_stored_entry(self, store: TokenStore) -> None:
+        proposal = await propose_operation(
+            action="remove_container",
+            target="abc",
+            endpoint="/api/agents/0/containers/abc",
+            method="DELETE",
+            params={"force": "true"},
+            env_id="0",
+            agent_token="tok_abc",
+        )
+        assert proposal == {
+            "warning": DEFAULT_CONFIRM_WARNING,
+            "confirmation_token": proposal["confirmation_token"],
+            "classification": ToolClass.DESTRUCTIVE_WRITE,
+            "operation_hash": compute_operation_hash("remove_container", "abc", None, {"force": "true"}),
+            "target": "abc",
+            "action": "remove_container",
+        }
+        assert DEFAULT_CONFIRM_WARNING == "Destructive operation. Call confirm_operation(token=...) to proceed."
+        entry = store.consume(proposal["confirmation_token"], operation_hash=proposal["operation_hash"])
+        assert entry is not None
+        assert entry["endpoint"] == "/api/agents/0/containers/abc"
+        assert entry["method"] == "DELETE"
+        assert entry["params"] == {"force": "true"}
+        assert entry["body"] is None
+        assert entry["env_id"] == "0"
+        assert entry["agent_token"] == "tok_abc"
+        assert entry["encoding"] == "json"
+        assert entry["classification"] == ToolClass.DESTRUCTIVE_WRITE
+
+    @pytest.mark.asyncio
+    async def test_defaults(self, store: TokenStore) -> None:
+        proposal = await propose_operation(action="run_updater", target="0", endpoint="/api/agents/0/updater/run")
+        entry = store.peek(proposal["confirmation_token"])
+        assert entry is not None
+        assert (entry["method"], entry["body"], entry["params"], entry["env_id"]) == ("POST", None, None, "0")
+
+    @pytest.mark.asyncio
+    async def test_custom_warning_extra_keys_and_encoding(self, store: TokenStore) -> None:
+        body = {"project": "{}", "manifest": "{}"}
+        proposal = await propose_operation(
+            action="deploy_project",
+            target="demo",
+            endpoint="/api/agents/0/projects",
+            body=body,
+            encoding="multipart",
+            warning="High risk.",
+            extra={"risk_level": "high", "plan": {"services": ["a"]}},
+        )
+        assert proposal["warning"] == "High risk."
+        assert proposal["risk_level"] == "high"
+        assert proposal["plan"] == {"services": ["a"]}
+        entry = store.peek(proposal["confirmation_token"])
+        assert entry is not None
+        assert entry["encoding"] == "multipart"
+        assert entry["body"] == body
+
+    @pytest.mark.asyncio
+    async def test_extra_cannot_override_standard_keys(self) -> None:
+        proposal = await propose_operation(
+            action="remove_project",
+            target="p1",
+            endpoint="/api/agents/0/projects/p1",
+            extra={"action": "something_else", "confirmation_token": "forged", "target": "p2"},
+        )
+        assert proposal["action"] == "remove_project"
+        assert proposal["target"] == "p1"
+        assert proposal["confirmation_token"] != "forged"
+
+    @pytest.mark.asyncio
+    async def test_global_route_and_stream_encoding(self, store: TokenStore) -> None:
+        proposal = await propose_operation(
+            action="delete_event",
+            target="e1",
+            endpoint="/api/events/e1",
+            method="DELETE",
+            env_id=None,
+            encoding="stream",
+        )
+        entry = store.peek(proposal["confirmation_token"])
+        assert entry is not None
+        assert entry["env_id"] is None
+        assert entry["encoding"] == "stream"
+
+    @pytest.mark.asyncio
+    async def test_invalid_encoding_creates_no_token(self, store: TokenStore) -> None:
+        with pytest.raises(ValueError):
+            await propose_operation(action="x", target="y", endpoint="/api/x", encoding="xml")
+        assert len(store) == 0
 
 
 # ── Request encoding replay ──

@@ -42,7 +42,7 @@ def compute_operation_hash(
     action: str,
     target: str,
     body: dict[str, Any] | None = None,
-    params: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
 ) -> str:
     """Deterministic hash of the full operation parameters.
 
@@ -105,7 +105,7 @@ class TokenStore:
         endpoint: str,
         method: str = "POST",
         body: dict[str, Any] | None = None,
-        params: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
         env_id: str | None = "0",
         agent_token: str | None = None,
         classification: str = ToolClass.DESTRUCTIVE_WRITE,
@@ -213,6 +213,90 @@ class TokenStore:
         for t in expired:
             del self._tokens[t]
         return len(self._tokens)
+
+
+# ── Proposal (step one of the two-step confirmation) ──
+
+DEFAULT_CONFIRM_WARNING = "Destructive operation. Call confirm_operation(token=...) to proceed."
+
+
+async def propose_operation(
+    *,
+    action: str,
+    target: str,
+    endpoint: str,
+    method: str = "POST",
+    body: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    env_id: str | None = "0",
+    agent_token: str | None = None,
+    encoding: str = "json",
+    classification: str = ToolClass.DESTRUCTIVE_WRITE,
+    warning: str = DEFAULT_CONFIRM_WARNING,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Register a gated operation and return the proposal a tool hands back.
+
+    The single place where a confirmation token is created.  Every gated tool
+    ends with ``return await propose_operation(...)``; ``confirm_operation()``
+    later replays ``method`` / ``endpoint`` / ``params`` / ``body`` verbatim.
+
+    Parameters
+    ----------
+    action:
+        The tool name (``"remove_project"``).
+    target:
+        What the operation acts on, as shown to the agent and written to the
+        audit log (``project_id``, ``f"volume:{name}"``, ``"all"`` ...).
+    endpoint:
+        The fully built request path — use ``client.agent_path()`` /
+        ``client.api_path()`` so every segment is encoded.  A rejected segment
+        raises before a token exists.
+    method, params, body:
+        The request to replay.  ``body=None`` sends no body.
+    env_id:
+        Environment the operation belongs to (``None`` for global routes).
+    encoding:
+        ``"json"`` (default), ``"multipart"`` (``body`` is a flat dict of form
+        fields) or ``"stream"`` (the reply is an NDJSON action log); see
+        :meth:`TokenStore.create`.
+    warning:
+        Replaces the default one-line warning.
+    extra:
+        Additional keys merged into the response (``plan``, ``risk_level`` ...).
+        They cannot override the standard keys.
+
+    Returns ``{"warning", "confirmation_token", "classification",
+    "operation_hash", "target", "action", **extra}``.
+
+    It is a coroutine although it does not await anything yet: asking the user
+    (elicitation) is asynchronous, and making every call site ``await`` now
+    means the confirmation mode can change here without touching the tools.
+    """
+    token = get_token_store().create(
+        action=action,
+        target=target,
+        endpoint=endpoint,
+        method=method,
+        body=body,
+        params=params,
+        classification=classification,
+        env_id=env_id,
+        agent_token=agent_token,
+        encoding=encoding,
+    )
+    response: dict[str, Any] = dict(extra or {})
+    response.update(
+        {
+            "warning": warning,
+            "confirmation_token": token,
+            "classification": classification,
+            "operation_hash": compute_operation_hash(action, target, body, params),
+            "target": target,
+            "action": action,
+        }
+    )
+    return response
 
 
 # ── Audit Log (three-event model) ──
