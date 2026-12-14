@@ -407,3 +407,57 @@ against the earlier "encode" rule were changed to a slash-only payload
 * The CHANGELOG has no entry for these changes yet (Phase 8 writes 2.0.0).
 * Existing tests that call `register_operations()` without isolating the audit
   log still append to `~/.arcane-mcp-audit.log` (pre-existing; Phase 4).
+
+---
+
+## Phase 1-2 review fixes (after two adversarial reviews)
+
+### Fixed
+
+* **Whitespace / control characters hid a dot segment (major).** `encode_segment`
+  compared each part with `.` / `..` exactly, so `" ../containers/abc"`, `"..\n"`
+  and `"\t.."` were accepted and sent as `%20..%2Fcontainers%2Fabc` etc.
+  Verified in source: Arcane's Echo router unescapes path parameters
+  (`router_bootstrap.go:129`), `volume.Service.DeleteVolume` passes the name on,
+  and moby client v0.6.3 `VolumeRemove` calls `trimID` (`utils.go:28`,
+  `strings.TrimSpace`) before `cli.delete("/volumes/"+id)`, whose `getAPIPath`
+  does `path.Join` — so the daemon would get `DELETE /v1.xx/containers/abc`.
+  `trimID` is also used by container and network removal. (Source reading plus
+  the reviewer's fake-daemon PoC; no live Arcane.) Now refused, at every level
+  of percent-decoding: a value that starts or ends with whitespace, a
+  `/`- or `\`-separated part that is `.` / `..` after stripping, and any C0/C1
+  control character, DEL, U+2028 or U+2029. A space inside a name is still
+  encoded and allowed. Tests: `tests/test_client.py::test_whitespace_padding_and_control_characters_are_rejected`,
+  five new payloads in `tests/test_path_traversal.py::PAYLOADS` (every string
+  argument of every tool), four new names in
+  `tests/test_tools/test_volumes.py::test_remove_volume_traversal_cannot_reach_containers_route`.
+* **`_check_request_path` gaps (minor).** It now refuses empty segments (so
+  `//evil.example/x`, which httpx reads as a network-path reference, and
+  trailing slashes), backslashes, and paths with more layers of
+  percent-encoding than it peels (it silently accepted them before; the builder
+  already refused). It shares one checker with `encode_segment` and peels one
+  round more, because its input is already encoded once
+  (`test_builder_output_always_passes_the_request_path_check`). The reviewer's
+  literal example (`%25` repeated nine times before `2e`) is not nine layers —
+  it decodes to `%%%%%%%%.` in two rounds and is not a dot segment; the gap was
+  real for genuinely nested encoding (`%252525...2e`), which is what the test
+  uses.
+* **Unbounded echo in `InvalidPathError` (minor).** Messages quote at most the
+  first 80 characters plus the length; segments longer than
+  `client.MAX_SEGMENT_LENGTH` (1024) are refused up front. Tests:
+  `test_oversized_segment_is_rejected_with_a_short_message`,
+  `test_invalid_path_error_quotes_a_bounded_prefix`,
+  `test_oversized_name_gives_a_small_error_result`,
+  `test_api_request_path_error_is_bounded`.
+
+### Not changed
+
+* **Unconfigured client returns `{"error": ...}` instead of raising.** Kept: it
+  is the same shape every other failure has (HTTP errors never set `isError`
+  either), it is recorded under "Behaviour changes in this step" and pinned by
+  `test_handle_api_errors_unconfigured_client`. It needs a CHANGELOG line in
+  Phase 8.
+* The 1024-character cap and the whitespace/control rule are behaviour changes
+  beyond pure encoding, like the dot-part rule before them: such values were
+  previously sent to Arcane and now come back as an `Invalid path segment`
+  error without a request.

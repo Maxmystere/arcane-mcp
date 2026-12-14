@@ -106,8 +106,14 @@ def register(mcp: FastMCP) -> None:
   `DELETE /api/agents/0/containers/abc` (httpx removes dot segments). Encoding the slash is not
   enough either: Arcane decodes path parameters and the Docker client `path.Join`s them into its
   own URL, so the traversal would just happen one hop later — hence rejection.
-- `api_request()` re-checks every path (no `?`, `#` or dot part), including endpoints replayed
-  from a confirmation token.
+  That Docker client also trims the ID first (`strings.TrimSpace`), so a segment is refused as
+  well when it starts or ends with whitespace, when a `/`-separated part of it is `.` / `..`
+  once stripped (`a/ ../b`), or when it contains a control character — `" ../containers/abc"`,
+  `"..\n"`, `%20..%2Fx`. A space inside a name (`a b`) is fine. Segments longer than `MAX_SEGMENT_LENGTH` (1024) are refused, and
+  `InvalidPathError` messages quote at most 80 characters of the value.
+- `api_request()` re-checks every path (no `?`, `#`, backslash, empty segment such as a leading
+  `//`, nor any segment the builders would refuse at any depth of percent-decoding), including
+  endpoints replayed from a confirmation token.
 
 ### Tests that guard this
 
