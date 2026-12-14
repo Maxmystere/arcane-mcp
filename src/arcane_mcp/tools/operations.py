@@ -8,12 +8,14 @@ from typing import Any
 import httpx
 from fastmcp import FastMCP
 
+from ..budget import fit_to_budget
 from ..client import api_request, error_result, multipart_fields
 from ..safety import (
     ToolClass,
     compute_resource_hash,
     get_audit_log,
     get_token_store,
+    run_executor,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,18 +104,24 @@ def register(mcp: FastMCP) -> None:
             # Plain text form fields; httpx generates the boundary.
             json_body, files = None, multipart_fields(body)
 
+        executor: str | None = entry.get("executor")
         try:
-            result = await api_request(
-                entry["method"],
-                endpoint,
-                params=entry.get("params"),
-                json=json_body,
-                files=files,
-                # Arcane action endpoints (e.g. /system/upgrade) answer with
-                # newline-delimited JSON; resp.json() raises "Extra data".
-                stream=encoding == "stream",
-                agent_token=entry.get("agent_token"),
-            )
+            if executor:
+                # A named multi-step operation (update_project_images: pull,
+                # redeploy, poll) instead of one stored request.
+                result = await run_executor(executor, entry.get("executor_args"))
+            else:
+                result = await api_request(
+                    entry["method"],
+                    endpoint,
+                    params=entry.get("params"),
+                    json=json_body,
+                    files=files,
+                    # Arcane action endpoints (e.g. /system/upgrade) answer with
+                    # newline-delimited JSON; resp.json() raises "Extra data".
+                    stream=encoding == "stream",
+                    agent_token=entry.get("agent_token"),
+                )
         except Exception as e:
             if isinstance(e, httpx.HTTPStatusError):
                 error = f"HTTP {e.response.status_code}: {e.response.text}"
@@ -127,11 +135,13 @@ def register(mcp: FastMCP) -> None:
                 success=False,
                 error=error,
             )
-            return error_result(e)
+            return fit_to_budget(error_result(e))
 
         # A stream can complete transport-wise and still report a failure
         # inside its event payload; record that in the audit trail.
-        stream_failed = encoding == "stream" and not result.get("success")
+        # An executor reports the same way: {"success": False, "error": ...}.
+        reports_success = encoding == "stream" or bool(executor)
+        stream_failed = reports_success and isinstance(result, dict) and not result.get("success")
         audit_log.log_result(
             token=token,
             action=entry["action"],
@@ -139,9 +149,11 @@ def register(mcp: FastMCP) -> None:
             env_id=entry.get("env_id", "0"),
             success=not stream_failed,
             result=result,
-            error=(result.get("error") or "stream reported failure") if stream_failed else None,
+            error=(result.get("error") or "operation reported failure") if stream_failed else None,
         )
-        return result
+        # The audit log keeps the full result; the agent gets one that fits
+        # the response budget (a confirmed redeploy can stream megabytes of logs).
+        return fit_to_budget(result)
 
     @mcp.tool()
     async def read_audit_log(lines: int = 50, event_type: str | None = None) -> Any:

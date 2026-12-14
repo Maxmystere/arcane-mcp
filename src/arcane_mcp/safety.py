@@ -9,6 +9,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
@@ -81,6 +82,41 @@ def compute_resource_hash(
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+# ── Named multi-step executors ──
+
+#: An executor runs a confirmed operation that is more than one HTTP request
+#: (pull, redeploy, poll ...).  It receives the ``executor_args`` stored with
+#: the proposal and returns the tool result; a dict with ``"success": False``
+#: is recorded as a failed operation in the audit log.
+Executor = Callable[[dict[str, Any]], Awaitable[Any]]
+
+_executors: dict[str, Executor] = {}
+
+
+def register_executor(name: str, fn: Executor) -> None:
+    """Make ``fn`` available to gated operations under ``name``.
+
+    A stored operation references its executor *by name*
+    (``{"executor": "update_project_images", "executor_args": {...}}``), never
+    by callable: the entry stays plain data that can be shown, logged and
+    compared.  Registering the same name again replaces the function (module
+    reloads, tests).
+    """
+    _executors[name] = fn
+
+
+def get_executor(name: str) -> Executor | None:
+    return _executors.get(name)
+
+
+async def run_executor(name: str, args: dict[str, Any] | None) -> Any:
+    """Run the executor registered as ``name``; ``RuntimeError`` if there is none."""
+    fn = _executors.get(name)
+    if fn is None:
+        raise RuntimeError(f"No executor named {name!r} is registered; the operation cannot be run.")
+    return await fn(dict(args or {}))
+
+
 # ── Confirmation Token Store ──
 
 
@@ -102,7 +138,7 @@ class TokenStore:
         *,
         action: str,
         target: str,
-        endpoint: str,
+        endpoint: str = "",
         method: str = "POST",
         body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
@@ -111,11 +147,17 @@ class TokenStore:
         classification: str = ToolClass.DESTRUCTIVE_WRITE,
         resource_hash: str | None = None,
         encoding: str = "json",
+        executor: str | None = None,
+        executor_args: dict[str, Any] | None = None,
     ) -> str:
         """Create a confirmation token bound to the exact operation.
 
         Parameters
         ----------
+        executor, executor_args:
+            Instead of one HTTP request (``endpoint`` / ``method`` / ``body``
+            / ``params``), run the multi-step executor registered under this
+            name with these arguments (see :func:`register_executor`).
         classification:
             One of ``ToolClass`` values.
         resource_hash:
@@ -140,7 +182,9 @@ class TokenStore:
         """
         if encoding not in ("json", "multipart", "stream"):
             raise ValueError(f"encoding must be 'json', 'multipart' or 'stream', got {encoding!r}")
-        operation_hash = compute_operation_hash(action, target, body, params)
+        if bool(executor) == bool(endpoint):
+            raise ValueError("a gated operation needs exactly one of endpoint= (one request) or executor= (named multi-step executor)")
+        operation_hash = compute_operation_hash(action, target, executor_args if executor else body, params)
         session_id = agent_token or "local"
         token = uuid.uuid4().hex[:12]
 
@@ -157,6 +201,8 @@ class TokenStore:
             "operation_hash": operation_hash,
             "resource_hash": resource_hash,
             "encoding": encoding,
+            "executor": executor,
+            "executor_args": executor_args,
             "session_id": session_id,
             "policy_version": _POLICY_VERSION,
             "expires": time.time() + _TOKEN_TTL,
@@ -224,7 +270,7 @@ async def propose_operation(
     *,
     action: str,
     target: str,
-    endpoint: str,
+    endpoint: str | None = None,
     method: str = "POST",
     body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
@@ -234,6 +280,8 @@ async def propose_operation(
     classification: str = ToolClass.DESTRUCTIVE_WRITE,
     warning: str = DEFAULT_CONFIRM_WARNING,
     extra: dict[str, Any] | None = None,
+    executor: str | None = None,
+    executor_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Register a gated operation and return the proposal a tool hands back.
 
@@ -265,6 +313,15 @@ async def propose_operation(
     extra:
         Additional keys merged into the response (``plan``, ``risk_level`` ...).
         They cannot override the standard keys.
+    executor, executor_args:
+        For an operation that is several requests (``update_project_images``:
+        pull, redeploy, poll): the name of a function registered with
+        :func:`register_executor` and its JSON-serialisable arguments,
+        *instead of* ``endpoint``.  One proposal, one confirmation, however
+        many steps; ``confirm_operation()`` calls
+        ``run_executor(executor, executor_args)`` and audits the result like
+        any other operation.  An unknown name is refused here, before a token
+        exists.
 
     Returns ``{"warning", "confirmation_token", "classification",
     "operation_hash", "target", "action", **extra}``.
@@ -273,10 +330,12 @@ async def propose_operation(
     (elicitation) is asynchronous, and making every call site ``await`` now
     means the confirmation mode can change here without touching the tools.
     """
+    if executor is not None and get_executor(executor) is None:
+        raise ValueError(f"No executor named {executor!r} is registered.")
     token = get_token_store().create(
         action=action,
         target=target,
-        endpoint=endpoint,
+        endpoint=endpoint or "",
         method=method,
         body=body,
         params=params,
@@ -284,6 +343,8 @@ async def propose_operation(
         env_id=env_id,
         agent_token=agent_token,
         encoding=encoding,
+        executor=executor,
+        executor_args=executor_args,
     )
     response: dict[str, Any] = dict(extra or {})
     response.update(
@@ -291,7 +352,7 @@ async def propose_operation(
             "warning": warning,
             "confirmation_token": token,
             "classification": classification,
-            "operation_hash": compute_operation_hash(action, target, body, params),
+            "operation_hash": compute_operation_hash(action, target, executor_args if executor else body, params),
             "target": target,
             "action": action,
         }
