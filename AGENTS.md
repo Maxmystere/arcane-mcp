@@ -125,7 +125,9 @@ def register(mcp: FastMCP) -> None:
   the route.
 - `tests/test_tool_module_hygiene.py` — static check that tool modules contain no `httpx`,
   `require_client`, `raise_for_status`, `try` blocks, hand-built paths or direct token-store use.
-- `tests/conftest.py` — the `mcp` fixture registers every resource module (`RESOURCE_MODULES`);
+- `tests/test_budget.py` — property-style check that any result shape fits the response budget.
+- `tests/conftest.py` — autouse fixtures clear the project-resolution cache and replace
+  `workflows.sleep` / `clock` so no test waits. The `mcp` fixture registers every resource module (`RESOURCE_MODULES`);
   `operations` is added per test with `register_operations(mcp)`. There is no API-version pinning:
   the server speaks v3 only and `ARCANE_API_VERSION` is not read anywhere.
 
@@ -134,6 +136,21 @@ def register(mcp: FastMCP) -> None:
 - **`env_id: str = "0"`** on every resource tool (string, NOT int — the API uses UUIDs for remote agents)
 - **`agent_token: str | None = None`** on every resource tool (passed as `X-Arcane-Agent-Token` header for remote agent auth)
 - **Error handling:** always return a dict, never raise — `@handle_api_errors` does it.
+- **List tools** take the filters the v3.1.1 spec has (snake_case arguments mapped to the API's
+  camelCase names), plus `limit: int = 50`, `start: int = 0`, `detail: bool = False`, and return
+  `fetch_list`'s `{total, returned, start, limit, has_more, items}` with **compact** items
+  (a projector built from `listing.pick` / `nested` / `short_id` / `clip`). Every filter must be
+  checked against the spec in a test (`tests.spec_utils.load_spec().accepts_query_param`).
+- **Project tools take `project: str`** — a name or UUID — and start with
+  `ref = await resolve_project(project, env_id, agent_token)`; use `ref.id` in the path. A failed
+  or ambiguous resolution is an `{"error", "candidates", "hint"}` result and nothing else is sent.
+  Never shorten or guess a project id; Arcane has no name prefix rule.
+- **Response size budget:** `@handle_api_errors` shortens any result above
+  `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000; `0` disables) and marks it `truncated` with a
+  `hint`; the server also installs `budget.ResponseBudgetMiddleware` for tools without the decorator.
+- **Multi-step gated operations** register an executor (`safety.register_executor`, see
+  `workflows.py`) and call `propose_operation(executor=..., executor_args=...)` — one
+  confirmation for all steps.
 - **Destructive tools** (`remove_*`, `prune_*`) use a three-layer safety system: confirmation tokens (two-step handshake via `confirm_operation()`), dry-run default on prune tools, and structured audit logging to `~/.arcane-mcp-audit.log`.
 
 ---
@@ -145,6 +162,11 @@ src/arcane_mcp/
 ├── __init__.py
 ├── server.py              # FastMCP entrypoint — calls all register() functions
 ├── client.py              # httpx client factory, path builders, api_request, error handling, pagination
+├── budget.py              # response size budget (ARCANE_MCP_MAX_RESPONSE_CHARS) + FastMCP middleware
+├── listing.py             # fetch_list(): bounded paging, one list shape, compact projection helpers
+├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s)
+├── safety.py              # confirmation tokens, propose_operation, named executors, audit log
+├── workflows.py           # multi-step executors run after one confirmation (update_project_images)
 └── tools/
     ├── __init__.py
     ├── activities.py      # 7 tools: list_activities, get_activity, cancel_activity, clear_activity_history, list_events, get_environment_events, delete_event
@@ -153,7 +175,7 @@ src/arcane_mcp/
     ├── images.py          # 19 tools: list, inspect, pull, remove, tag, prune, counts, build, search, upload, history, export, attestations, scan_vulns, get_vulns, vuln_summary, check_update, check_all_updates, update_summary
     ├── networks.py        # 9 tools: list, create, inspect, remove, connect, disconnect, prune, counts, topology
     ├── ports.py           # 1 tool: list_ports
-    ├── projects.py        # 17 tools: list, get, deploy, redeploy, update, remove, counts, down, restart, build, archive, unarchive, pull_images, compose, file, update_services, runtime
+    ├── projects.py        # 20 tools: list, find_project, projects_with_updates, update_project_images, get, deploy, redeploy, update, remove, counts, down, restart, build, archive, unarchive, pull_images, compose, file, update_services, runtime
     ├── registries.py      # 6 tools: list, create, get, update, delete, test
     ├── system.py          # 9 tools: get_docker_info, get_docker_version, prune_system, health, check_upgrade, trigger_upgrade, start_all, start_stopped, stop_all
     ├── updater.py         # 3 tools: run, status, history
@@ -189,7 +211,10 @@ is no runtime branching left.
 | `agent_collection_path()` | `/api/agents` (no `env_id`) |
 | `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `registries`) |
 | `await api_request(method, path, params=, json=, files=, stream=, raw=, agent_token=)` | parsed response; raises on failure |
-| `await paginate_all(path, params, agent_token)` | one merged envelope, walking every page |
+| `await try_api_request(method, path, ...)` | `(body, None)` or `(None, error result)` — for an optional second call |
+| `await listing.fetch_list(path, params=, limit=, start=, compact=, detail=, ...)` | `{total, returned, start, limit, has_more, items}` — what every list tool returns |
+| `await resolve.resolve_project(ref, env_id)` | `ProjectRef(id, name, matched)` for a project name or UUID; raises an error result otherwise |
+| `await paginate_all(path, params, agent_token)` | legacy: one merged envelope of every page (only until the last list tool is converted) |
 
 The path helpers are synchronous and make no request.
 
@@ -200,7 +225,8 @@ Three things about v3 that bite:
   `POST /system/containers?action=startall|startstopped|stopall`. Project up/redeploy/pull is
   `POST /projects/{id}/deploy?action=...` with a `ProjectDeployOptions` body.
 - **Lists paginate at 20** with a `pagination.hasNextPage` envelope. Any tool that lists things must
-  go through `paginate_all`, or an agent silently sees the first 20 of 35.
+  go through `listing.fetch_list`, which pages up to the tool's `limit` and always reports
+  `total` / `has_more`, so an agent never silently sees the first 20 of 35.
 - `GET /system/health` is gone — **HEAD** only.
 
 Resolve endpoints at **proposal time** when storing them on a confirmation token, so the token
@@ -269,12 +295,13 @@ Example shape from `projects.py`:
 ```python
 @mcp.tool()
 @handle_api_errors
-async def remove_project(project_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-    """Remove a Compose project."""
+async def remove_project(project: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    """Remove a Compose project. project: name or UUID."""
+    ref = await resolve_project(project, env_id, agent_token)
     return await propose_operation(
         action="remove_project",
-        target=project_id,
-        endpoint=agent_path(env_id, "projects", project_id),
+        target=ref.id,
+        endpoint=agent_path(env_id, "projects", ref.id),
         method="DELETE",
         env_id=env_id,
         agent_token=agent_token,

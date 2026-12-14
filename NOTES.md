@@ -461,3 +461,253 @@ against the earlier "encode" rule were changed to a slash-only payload
   beyond pure encoding, like the dot-part rule before them: such values were
   previously sent to Arcane and now come back as an `Invalid path segment`
   error without a request.
+
+---
+
+## Phase 3 core — list machinery, size budget, project resolution, projects + updater tools
+
+Scope of this step: the shared pieces every list tool uses, plus everything in
+`tools/projects.py` and `tools/updater.py`. The list tools of the other modules
+are converted afterwards with the same helpers (recipe:
+`LISTS.md` in the session scratchpad; the rules are also in `AGENTS.md`).
+**No live Arcane was available**: every API statement below comes from
+`docs/arcane-openapi-v3.1.1.json` or the Go source at tag `v3.1.1`.
+
+### What exists now
+
+| Where | Name | Purpose |
+|---|---|---|
+| `budget.py` | `fit_to_budget(result, max_chars=, hint=)`, `max_response_chars()`, `serialized_size()` | shorten a result to `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000, `0` = off) |
+| `budget.py` | `ResponseBudgetMiddleware`, `install_response_budget(server)` | the same for tools without `@handle_api_errors` |
+| `listing.py` | `fetch_list(path, params=, limit=, start=, compact=, detail=, include_total=, paginated=, ...)` | the one list helper; returns `{total, returned, start, limit, has_more, [next_start], items}` |
+| `listing.py` | `pick`, `nested`, `short_id`, `clip`, `clean_params` | building blocks for compact projectors |
+| `resolve.py` | `resolve_project(ref, env_id)`, `lookup_project`, `suggest_projects`, `project_summary`, `clear_cache`, `clock` | project name or UUID -> `ProjectRef(id, name, matched)` |
+| `client.py` | `ToolResultError`, `try_api_request` | an exception that carries its tool result; an optional request that returns `(body, error)` |
+| `safety.py` | `register_executor`, `get_executor`, `run_executor`; `propose_operation(executor=, executor_args=)` | named multi-step operations behind one confirmation |
+| `workflows.py` | `run_update_project_images`, `update_timeout()`, `poll_interval()`, `sleep`, `clock` | the pull -> redeploy -> poll executor |
+| `tools/projects.py` | `find_project`, `projects_with_updates`, `update_project_images` (new); `list_projects` filters; `project` instead of `project_id` everywhere | 20 tools (was 17) |
+| `tools/updater.py` | `get_updater_status` with `schedule`, `get_updater_history(limit, start, detail)` | |
+
+Tool count: 130 (127 + 3). `paginate_all` is still used by the unconverted list
+tools; whoever converts the last one deletes it.
+
+### Response size budget — how it is applied and what it measures
+
+* Measured: the JSON text FastMCP puts in the result's text block
+  (`pydantic_core.to_json`, the same serializer `fastmcp/tools/base.py` uses),
+  in **characters**. FastMCP also sends the same data as `structuredContent`,
+  so the bytes on the wire are roughly twice the budget; the budget is about
+  what a client shows the model.
+* Applied in two places (verified in fastmcp 3.3.1:
+  `server/middleware/middleware.py` `Middleware.on_call_tool`,
+  `server/server.py:1143` runs the chain for `mcp.call_tool` too):
+  `client.handle_api_errors` (every tool that talks to Arcane — works on any
+  test server) and `ResponseBudgetMiddleware`, installed by `server.py`, for
+  the tools without the decorator. `confirm_operation` also calls
+  `fit_to_budget` directly, because test servers have no middleware and a
+  confirmed redeploy can return megabytes of logs. Applying it twice is a no-op.
+* Rules: list (`items`, or the legacy `data` key of unconverted tools) -> drop
+  items from the end, `truncated`, `returned`, `has_more: true`, `next_start`,
+  `hint`; `logs` -> keep head and tail lines, `logs_dropped`, marker line
+  between them, lines over 500 chars shortened first; `error` results keep
+  `error` / `status_code` and shorten `detail`; anything else -> the largest
+  string/list fields are shortened, largest first, and named in
+  `truncated_fields`; last resort `{"truncated", "hint", "preview"}`.
+* **Deviations / decisions**
+  * Budgets from 1 to 399 are raised to 400 (`budget.MIN_BUDGET`): below that
+    the truncation notice itself does not fit, so "the result fits" could not
+    be guaranteed. `0` or negative disables the budget.
+  * A truncated top-level list (e.g. `read_audit_log`) becomes
+    `{"items": [...], "truncated": true, ...}` — a list cannot carry the
+    notice. Untruncated results keep their shape.
+  * When not even one list item fits (a `detail=True` record with a whole
+    compose file), the first item is kept and its largest fields are
+    shortened, instead of returning an empty list.
+  * The audit log still receives the full result (review finding 3 — Phase 4).
+* Guarantee tested property-style in `tests/test_budget.py`
+  (`test_any_result_fits_the_budget`: 300 random shapes x budgets).
+
+### List helper — decisions
+
+* **The list key is `items`**, not Arcane's `data`: the result is this server's
+  shape, not a pass-through envelope, and `data` already means "the wrapped
+  payload" in `get_project_compose`. `pagination` is replaced by the flat
+  `total` / `has_more` / `start` / `limit` / `returned` (+ `next_start`).
+* `limit` is clamped to 1000 (`listing.MAX_LIMIT`); `limit < 1` or
+  `start < 0` is an `{"error": ...}` result without a request.
+* `total` is `null` when the API does not report one (`totalItems = -1`
+  without `includeTotal`, un-paginated endpoints with a server-side cap);
+  `has_more` then comes from `hasNextPage`. `includeTotal=true` is sent with
+  the first page only and only when the caller says the endpoint has it.
+* Short IDs: `short_id` gives 12 hex chars without the `sha256:` prefix.
+  Arcane passes container, image and network IDs straight to the Docker
+  client (`container/service.go:1521`, `image/service.go:255,351`,
+  `network/service.go:74`), so a unique prefix works for follow-up calls —
+  from source, **not verified against a daemon**. Project (and other Arcane)
+  UUIDs are never shortened.
+
+### Project resolution — decisions (`resolve.py`)
+
+* Order: UUID passthrough (no request, not verified by a GET) ->
+  `?name=<ref>` -> `?search=<ref>` compared case-insensitively on `name`,
+  `dirName`, `composeName` -> `?label=com.docker.compose.project=<ref>`.
+  All four lookups send `archived=all` so archived projects resolve
+  (`unarchive_project`); `archived=all` is in `service.go:2657`.
+* **An exact `name` hit wins** over another project whose `dirName` /
+  `composeName` equals the reference (one request in the common case). Two
+  rows in the same tier are an ambiguity error. This is a tiering choice, not
+  in the brief; without it every resolution would need the search request too.
+* **No prefix stripping.** `ar-sync-in` resolves only if a project really has
+  that name / dir name / compose name, or its running containers carry that
+  compose project label. Otherwise the error lists candidates: the search
+  results, or — when the search found nothing — one bounded request
+  (`limit=100`, first page only) ranked with `difflib` plus containment, so
+  `sync-in` is *suggested* for `ar-sync-in`, never chosen.
+* The reference goes through `encode_segment` first: traversal payloads,
+  control characters and leading/trailing whitespace are refused before any
+  lookup (keeps `tests/test_path_traversal.py` meaningful for `project`).
+  A name is only ever sent as a query value.
+* Cache: 60 s per `(env_id, ref)`, successes only, monotonic clock
+  (`resolve.clock`). `deploy_project`, `remove_project` and a renaming
+  `update_project` clear the whole cache when they are *proposed*. A project
+  deleted and recreated under the same name by someone else within 60 s would
+  give a 404 on the stale id until the entry expires.
+* Rows without an `id` (untracked `isDiscovered` compose projects) are never
+  candidates.
+
+### `update_project_images` — decisions
+
+* **Pull, then redeploy, then poll** — the explicit pull is kept although
+  `redeploy` pulls: `RedeployProject` swallows a pull failure
+  (`project/service.go:1919-1926`: logs "WARNING: failed to pull project
+  images; deploying with local images" and continues), so redeploy alone
+  would report success on stale images. `deploy?action=pull` returns the
+  joined pull errors as a failed stream, which stops the workflow before
+  anything is recreated. If the redeploy's own pull still fails, its warning
+  line is surfaced in `redeploy.warnings` and `errors`.
+* Both requests send `{}` (`ProjectDeployOptions` is optional). Unlike
+  `redeploy_project` it does **not** send `build: true`: the tool is about
+  pulled images, not rebuilding local build contexts.
+* State is read from `GET /projects/{id}/runtime` (`runtimeServices`: image,
+  container id, status) and `GET /projects/{id}/updates` (`status`,
+  `updateInfo.hasUpdate`, `updateInfo.serviceUpdates[svc].updateInfo`
+  current/latest digest and version). Digests/versions exist only for images
+  Arcane has checked; the summary shows what the API provided and nothing
+  else. `POST /updater/projects/{id}/check` (forces a registry re-check) is
+  **not** called; if Arcane keeps reporting `hasUpdate: true` after the
+  redeploy, the run ends as a timeout with `final_status: running`,
+  `update_pending: true` — reported, not papered over. Whether Arcane clears
+  the flag by itself after a redeploy could not be observed (no live server).
+* Done = `status == "running"` and `updateInfo.hasUpdate` is not true.
+  `partially running` (e.g. a one-shot service that exits by design) therefore
+  ends as a timeout.
+* `ARCANE_MCP_UPDATE_TIMEOUT` (default 300 s) and
+  `ARCANE_MCP_UPDATE_POLL_INTERVAL` (default 5 s; not in the brief).
+  `workflows.sleep` / `workflows.clock` are module attributes that the autouse
+  `fake_time` fixture replaces.
+* The *proposal* step sends two GETs (name lookup, `/updates`) to show the plan
+  and to reject an unknown UUID before a token exists.
+
+### For Phase 4 (confirmation modes) — the executor registry
+
+* A token entry now has `executor` (str | None) and `executor_args`
+  (dict | None). With an executor, `endpoint` is `""` and
+  `method/body/params/encoding` are unused; `TokenStore.create` refuses an
+  entry with both or neither. `operation_hash` covers `executor_args`.
+* `safety.register_executor(name, async fn(args) -> result)`;
+  `workflows.py` registers `"update_project_images"` on import
+  (`tools/projects.py` imports it). The entry references the executor **by
+  name**, so it stays plain data.
+* `confirm_operation` dispatches: `run_executor(entry["executor"],
+  entry["executor_args"])` instead of `api_request(...)`; a result dict with
+  `success: false` (same convention as a stream) is audited as a failure. In
+  `elicit` / `none` mode the same branch must run right after approval — the
+  cleanest way is to move "execute a stored entry" (request **or** executor,
+  plus the audit events) out of `tools/operations.py` into one function in
+  `safety.py` that `propose_operation` and `confirm_operation` both call.
+* `update_project_images` must be classified destructive in the Phase 4
+  table; `find_project` / `projects_with_updates` are reads.
+* Proposals of project tools carry `project_name` (and
+  `update_project_images` a `project: {id, name}` and `plan`) — use them for
+  the elicitation text ("target name and ID").
+* `executor_args` currently contains `agent_token` (like every token entry);
+  Phase 5 removes it.
+
+### Updater
+
+* `get_updater_status` = `/updater/status` + `schedule: {cron, job: {id,
+  enabled, schedule, nextRun, lastSuccess, lastError, lastRun}}` from
+  `/jobs/schedules` (`autoUpdateInterval`) and `/jobs` (job id `auto-update`,
+  `scheduler/auto_update_job.go:21`). Both extra calls are optional: on
+  failure `schedule` is `null` (or partial) and `schedule_note` says which
+  call failed. The note also states that the job only applies updates when
+  settings `autoUpdate` and `pollingEnabled` are on — the tool does not read
+  the settings to check.
+* The spec shows `/jobs` and `/jobs/schedules` answering the bare object
+  (`JobListResponse`, `JobScheduleConfig`), not the `{success, data}`
+  envelope; the tool accepts both.
+* `get_updater_history`: the endpoint only has `limit`, so the tool asks for
+  `start + limit + 1` records and cuts the window client-side (`total` is
+  `null`). The result carries a `note` that records have no project field and
+  that a record id is not an activity id.
+
+### Guard changes
+
+* `tests/test_spec_routes.py::_catch_all` answers `GET .../projects?name=`
+  with one project (`RESOLVED_PROJECT_ID`), so tools taking `project` reach
+  their real route; `tests/test_path_traversal.py` reuses it, clears the
+  resolve cache before each call and skips enum-typed arguments (FastMCP
+  rejects other values before the tool runs).
+* `tests/test_tool_module_hygiene.py`: `fetch_list` / `try_api_request` paths
+  must come from a path builder; `propose_operation` needs `endpoint=` from a
+  builder **or** `executor=`, not both.
+* `tests/conftest.py`: autouse `clear_resolution_cache` and `fake_time`;
+  `PROJECT_ID`, `project_lookup(name)`.
+
+### Not done here / left for later
+
+* Container tools still take `container_id`; "container: name or ID"
+  (brief 3.5) and the other list tools are the parallel conversions.
+* `README.md`, `CHANGELOG.md` and `.skills/arcane-mcp/SKILL.md` are untouched
+  (Phase 8); the skill still describes `paginate_all` and `project_id`.
+  `AGENTS.md` was updated.
+* `pull_project_images` and `redeploy_project` are still ungated (Phase 4.2).
+* The acceptance scenario was run mocked only
+  (`tests/test_tools/test_project_lists.py::test_radarr_to_uuid_in_one_small_call`,
+  `::test_default_list_of_40_projects_stays_under_the_budget`): `find_project`
+  is one tool call (one to three GETs) returning well under 2 KB; `list_projects()`
+  over 40 full records (>80 KB raw) returns under 8 KB.
+
+## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
+
+From Phase 2:
+
+* Values with `.` / `..` parts, leading/trailing whitespace, control characters
+  or more than 1024 characters are refused as IDs/names (`Invalid path
+  segment`) instead of being sent.
+* A tool called without `ARCANE_BASE_URL` / `ARCANE_API_KEY` returns
+  `{"error": ...}` instead of raising.
+
+From Phase 3 core:
+
+* Every project tool takes `project` (name or UUID) instead of `project_id`:
+  `get_project`, `update_project`, `remove_project`, `redeploy_project`,
+  `project_down`, `restart_project`, `build_project`, `archive_project`,
+  `unarchive_project`, `pull_project_images`, `get_project_compose`,
+  `get_project_file`, `update_project_services`, `get_project_runtime`.
+* `list_projects` returns `{total, returned, start, limit, has_more, items}`
+  instead of Arcane's `{data, pagination}` envelope; items are compact by
+  default (`detail=True` for full records); at most `limit` items (default 50)
+  instead of every page.
+* `get_updater_history` returns the same list shape with compact records
+  (default 50) plus `note`, instead of Arcane's raw response.
+* `get_updater_status` has two extra top-level keys, `schedule` and
+  `schedule_note`, and sends two more GET requests.
+* Any tool result larger than `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000)
+  is shortened and marked `truncated` (set the variable to `0` for the old
+  behaviour). A shortened top-level list becomes `{"items": [...], ...}`.
+* Proposals of project tools use the resolved project UUID as `target` and may
+  carry `project_name`.
+* New environment variables: `ARCANE_MCP_MAX_RESPONSE_CHARS`,
+  `ARCANE_MCP_UPDATE_TIMEOUT`, `ARCANE_MCP_UPDATE_POLL_INTERVAL`.
+* New tools: `find_project`, `projects_with_updates`, `update_project_images`.

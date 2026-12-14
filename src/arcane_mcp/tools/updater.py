@@ -7,7 +7,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from ..client import agent_path, api_request, handle_api_errors, try_api_request
-from ..listing import MAX_LIMIT, clip, fetch_list, pick, short_id
+from ..listing import DEFAULT_LIMIT, MAX_LIMIT, clip, fetch_list, pick, short_id
 from ..safety import propose_operation
 
 #: ID of the scheduler job that runs the automatic updater
@@ -126,7 +126,7 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def get_updater_history(
         env_id: str = "0",
-        limit: int = 20,
+        limit: int = DEFAULT_LIMIT,
         start: int = 0,
         detail: bool = False,
         agent_token: str | None = None,
@@ -142,7 +142,7 @@ def register(mcp: FastMCP) -> None:
         list_containers. A record's id is not an activity id; the matching
         activities are list_activities(type="auto_update").
 
-        limit: max records (default 20); start: offset; detail=True returns
+        limit: max records (default 50); start: offset; detail=True returns
         the full records.
         """
         result = await fetch_list(

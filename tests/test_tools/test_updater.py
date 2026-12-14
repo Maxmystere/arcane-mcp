@@ -174,7 +174,7 @@ async def test_updater_history_is_compact_and_limited(mcp: FastMCP, httpx_mock: 
 async def test_updater_history_defaults_and_paging(mcp: FastMCP, httpx_mock: Any) -> None:
     httpx_mock.add_response(json={"success": True, "data": [_record(i) for i in range(12)]}, is_reusable=True)
     default = await call_tool(mcp, "get_updater_history")
-    assert dict(httpx_mock.get_requests()[0].url.params) == {"limit": "21"}
+    assert dict(httpx_mock.get_requests()[0].url.params) == {"limit": "51"}
     assert default["returned"] == 12 and default["has_more"] is False
 
     page = await call_tool(mcp, "get_updater_history", limit=5, start=10)
