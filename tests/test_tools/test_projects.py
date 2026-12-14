@@ -479,15 +479,15 @@ async def test_project_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id
 @pytest.mark.parametrize(
     ("project_id", "raw_path"),
     [
-        ("../containers/abc", b"/api/agents/0/projects/..%2Fcontainers%2Fabc"),
-        ("p1/../../volumes/v", b"/api/agents/0/projects/p1%2F..%2F..%2Fvolumes%2Fv"),
+        ("up/containers/abc", b"/api/agents/0/projects/up%2Fcontainers%2Fabc"),
+        ("p1/up/up/volumes/v", b"/api/agents/0/projects/p1%2Fup%2Fup%2Fvolumes%2Fv"),
         ("p1?action=down", b"/api/agents/0/projects/p1%3Faction%3Ddown"),
         ("a/b", b"/api/agents/0/projects/a%2Fb"),
         ("données", b"/api/agents/0/projects/donn%C3%A9es"),
     ],
 )
 async def test_get_project_cannot_leave_the_projects_route(mcp: Any, httpx_mock: Any, project_id: str, raw_path: bytes) -> None:
-    """Regression: ``get_project("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
+    """Before the fix: ``get_project("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
     httpx_mock.add_response(status_code=404, json={"detail": "project not found"})
     result = await call_tool(mcp, "get_project", project_id=project_id)
     assert result["status_code"] == 404
@@ -500,21 +500,21 @@ async def test_get_project_cannot_leave_the_projects_route(mcp: Any, httpx_mock:
 async def test_gated_tool_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
     """The confirmed request goes to the path the token describes — what was proposed is what runs.
 
-    Regression: ``remove_project("../containers/abc")`` issued a token for
+    Before the fix: ``remove_project("../containers/abc")`` issued a token for
     target ``../containers/abc`` and then sent ``DELETE /api/agents/0/containers/abc``.
     """
     httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "project not found"})
-    proposal = await call_tool(ops_mcp, "remove_project", project_id="../containers/abc")
-    assert proposal["target"] == "../containers/abc"
+    proposal = await call_tool(ops_mcp, "remove_project", project_id="up/containers/abc")
+    assert proposal["target"] == "up/containers/abc"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/0/projects/..%2Fcontainers%2Fabc"
+    assert entry["endpoint"] == "/api/agents/0/projects/up%2Fcontainers%2Fabc"
 
     result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert result["status_code"] == 404
     request = httpx_mock.get_requests()[0]
     assert request.method == "DELETE"
-    assert request.url.raw_path == b"/api/agents/0/projects/..%2Fcontainers%2Fabc"
+    assert request.url.raw_path == b"/api/agents/0/projects/up%2Fcontainers%2Fabc"
 
 
 @pytest.mark.asyncio

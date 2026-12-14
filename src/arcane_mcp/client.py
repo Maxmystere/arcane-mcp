@@ -18,6 +18,7 @@ import functools
 import json
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, ParamSpec
 from urllib.parse import quote, unquote
@@ -84,6 +85,7 @@ class InvalidPathError(ValueError):
 
 
 _MAX_DECODE_ROUNDS = 8
+_SEPARATORS = re.compile(r"[/\\]")
 
 
 def encode_segment(segment: str) -> str:
@@ -102,6 +104,15 @@ def encode_segment(segment: str) -> str:
     ``.`` / ``..`` after percent-decoding (``%2e%2e``, ``%252e%252e``): such a
     value is never a legitimate Docker or Arcane identifier, and a proxy or
     router that decodes more than once would treat it as a dot segment.
+
+    The same goes for a dot segment *inside* a value — ``../containers/abc``,
+    ``a/../b``, ``..\\x``.  Encoding the slash keeps *our* request on the
+    intended route, but Arcane decodes path parameters again (its Echo router
+    runs with ``UnescapePathParamValues``) and hands the value to the Docker
+    client, which builds its own URL with ``path.Join`` — so
+    ``volumes/..%2Fcontainers%2Fabc`` would become ``/containers/abc`` one hop
+    later.  A plain ``/`` is still allowed (and encoded as ``%2F``): image
+    references such as ``ghcr.io/org/app:tag`` legitimately contain it.
     """
     if not isinstance(segment, str):
         raise InvalidPathError(f"Invalid path segment {segment!r}: expected a string, got {type(segment).__name__}.")
@@ -109,8 +120,10 @@ def encode_segment(segment: str) -> str:
         raise InvalidPathError("Invalid path segment '': an ID or name must not be empty.")
     decoded = segment
     for _ in range(_MAX_DECODE_ROUNDS):
-        if decoded in (".", ".."):
-            raise InvalidPathError(f"Invalid path segment {segment!r}: '.' and '..' (also percent-encoded) are not valid IDs or names.")
+        if any(part in (".", "..") for part in _SEPARATORS.split(decoded)):
+            raise InvalidPathError(
+                f"Invalid path segment {segment!r}: '.' and '..' path parts (also percent-encoded) are not valid in an ID or name."
+            )
         further = unquote(decoded)
         if further == decoded:
             break
@@ -162,8 +175,14 @@ def _check_request_path(path: str) -> None:
     if "?" in path or "#" in path:
         raise InvalidPathError(f"Invalid API path {path!r}: pass query parameters via params=, not in the path.")
     for segment in path.split("/")[1:]:
-        if segment in (".", "..") or unquote(segment) in (".", ".."):
-            raise InvalidPathError(f"Invalid API path {path!r}: dot segments are not allowed.")
+        decoded = segment
+        for _ in range(_MAX_DECODE_ROUNDS):
+            if any(part in (".", "..") for part in _SEPARATORS.split(decoded)):
+                raise InvalidPathError(f"Invalid API path {path!r}: dot segments are not allowed.")
+            further = unquote(decoded)
+            if further == decoded:
+                break
+            decoded = further
 
 
 # ── Requests ──

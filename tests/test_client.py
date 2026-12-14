@@ -112,7 +112,52 @@ def test_env_id_is_a_validated_segment(env_id: str) -> None:
 
 
 def test_env_id_is_encoded() -> None:
-    assert client.agent_path("0/../1", "containers") == "/api/agents/0%2F..%2F1/containers"
+    assert client.agent_path("0/1", "containers") == "/api/agents/0%2F1/containers"
+    with pytest.raises(InvalidPathError):
+        client.agent_path("0/../1", "containers")
+
+
+@pytest.mark.parametrize(
+    "segment",
+    [
+        "../containers/abc",
+        "x/../../containers/abc",
+        "a/./b",
+        "a/..",
+        "..\\containers\\abc",
+        "a\\..\\b",
+        "..%2Fcontainers%2Fabc",
+        "%2e%2e%2Fcontainers%2Fabc",
+        "x%2F%2e%2e%2Fy",
+        "x%252F..%252Fy",
+        "..%5Cx",
+    ],
+)
+def test_dot_parts_inside_a_segment_are_rejected(segment: str) -> None:
+    """``..%2Fcontainers%2Fabc`` would be decoded by Arcane and joined into the Docker URL one hop later."""
+    with pytest.raises(InvalidPathError, match="Invalid path segment"):
+        client.encode_segment(segment)
+    with pytest.raises(InvalidPathError):
+        client.agent_path("0", "volumes", segment)
+    with pytest.raises(InvalidPathError):
+        client.agent_path(segment, "volumes")
+
+
+@pytest.mark.parametrize(
+    ("segment", "encoded"),
+    [
+        ("library/nginx:latest", "library%2Fnginx%3Alatest"),
+        ("ghcr.io/org/app:1.2.3", "ghcr.io%2Forg%2Fapp%3A1.2.3"),
+        ("registry.local:5000/team/app@sha256:abc", "registry.local%3A5000%2Fteam%2Fapp%40sha256%3Aabc"),
+        ("my..volume", "my..volume"),
+        ("...", "..."),
+        (".hidden", ".hidden"),
+        ("a/.../b", "a%2F...%2Fb"),
+    ],
+)
+def test_slashes_and_dots_in_ordinary_names_are_still_encoded(segment: str, encoded: str) -> None:
+    """Image references contain ``/``; only a ``.`` / ``..`` *part* is refused."""
+    assert client.encode_segment(segment) == encoded
 
 
 def test_invalid_path_error_is_a_value_error() -> None:
@@ -142,8 +187,7 @@ def test_httpx_normalises_dot_segments() -> None:
     [
         ("foo?x=1", b"/api/agents/0/volumes/foo%3Fx%3D1"),
         ("a/b", b"/api/agents/0/volumes/a%2Fb"),
-        ("../containers/abc", b"/api/agents/0/volumes/..%2Fcontainers%2Fabc"),
-        ("x/../../containers/abc", b"/api/agents/0/volumes/x%2F..%2F..%2Fcontainers%2Fabc"),
+        ("up/containers/abc", b"/api/agents/0/volumes/up%2Fcontainers%2Fabc"),
         ("données", b"/api/agents/0/volumes/donn%C3%A9es"),
         ("a%2Fb", b"/api/agents/0/volumes/a%252Fb"),
     ],
@@ -151,8 +195,8 @@ def test_httpx_normalises_dot_segments() -> None:
 async def test_request_url_keeps_hostile_names_inside_their_segment(httpx_mock: HTTPXMock, name: str, raw_path: bytes) -> None:
     """The raw request path httpx sends stays under ``/volumes/`` with no query string.
 
-    ``../containers/abc`` is the confirmed traversal: built by string
-    interpolation it was sent as ``DELETE /api/agents/0/containers/abc``.
+    (``../containers/abc``, the confirmed traversal, is not encoded but
+    refused — see ``test_rejected_names_send_no_request``.)
     """
     httpx_mock.add_response(json={"success": True})
     await client.api_request("DELETE", client.agent_path("0", "volumes", name))
@@ -164,7 +208,9 @@ async def test_request_url_keeps_hostile_names_inside_their_segment(httpx_mock: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["", ".", "..", "%2e%2e", "%252e%252e"])
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "%2e%2e", "%252e%252e", "../containers/abc", "x/../../containers/abc", "..%2Fcontainers%2Fabc"]
+)
 async def test_rejected_names_send_no_request(httpx_mock: HTTPXMock, name: str) -> None:
     """A rejected segment surfaces as an ``{"error": ...}`` result and nothing is sent."""
 
@@ -186,6 +232,9 @@ async def test_rejected_names_send_no_request(httpx_mock: HTTPXMock, name: str) 
         "/api/agents/0/volumes/./x",
         "/api/agents/0/volumes/%2e%2e/containers/abc",
         "/api/agents/0/volumes/x/..",
+        "/api/agents/0/volumes/..%2Fcontainers%2Fabc",
+        "/api/agents/0/volumes/x%2F%2e%2e%2Fy",
+        "/api/agents/0/volumes/x%252F..%252Fy",
         "/api/agents/0/volumes/x?force=true",
         "/api/agents/0/volumes/x#frag",
         "api/agents/0/volumes",
