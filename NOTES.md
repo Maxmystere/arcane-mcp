@@ -188,3 +188,87 @@ Tools that make no request at all (`NO_REQUEST_TOOLS`):
   every later phase can require a clean `mypy`.
 * `docs/api-notes.md` also covers volume backups, registries, webhooks,
   vulnerabilities, ports and environments, since Phase 3 needs their list params.
+
+---
+
+## Phase 2 core — request plumbing, path safety, shared proposal
+
+Scope of this step: `client.py`, `safety.py`, and the two exemplar modules
+`tools/projects.py` and `tools/operations.py`. The other 12 tool modules are
+converted afterwards following the same pattern.
+
+### What exists now
+
+| Where | Name | Purpose |
+|---|---|---|
+| `client.py` | `agent_path(env_id, *segments)`, `agent_collection_path()`, `api_path(*segments)` | synchronous path builders; every segment percent-encoded with `quote(seg, safe="")` |
+| `client.py` | `encode_segment`, `InvalidPathError(ValueError)` | rejects empty, `.`, `..`, and anything that decodes to `.`/`..` at any depth (`%2e%2e`, `%252e%252e`) |
+| `client.py` | `api_request(method, path, *, params, json, files, stream, raw, agent_token)` | the one request helper: headers, `raise_for_status`, JSON or NDJSON parsing |
+| `client.py` | `handle_api_errors` (decorator), `error_result(exc)` | exceptions -> `{"error", "status_code", "detail"}` |
+| `client.py` | `multipart_fields(dict)` | plain form fields in httpx `files=` format |
+| `safety.py` | `await propose_operation(...)`, `DEFAULT_CONFIRM_WARNING` | the one place a confirmation token is created |
+
+Removed: `detect_api_version`, `_parse_major`, `_get_version_lock`,
+`reset_version_cache`, the version cache globals, `api_prefix`, their tests, and
+the `ARCANE_API_VERSION` pin in the test fixtures.
+
+### Path traversal (review finding 4)
+
+Confirmed against httpx 0.28.1: `build_request("DELETE",
+"/api/agents/0/volumes/../containers/abc")` has raw path
+`/api/agents/0/containers/abc` (pinned by
+`tests/test_client.py::test_httpx_normalises_dot_segments`). With the builder,
+`../containers/abc` is sent as `..%2Fcontainers%2Fabc` — one segment under the
+intended collection — and a bare `..` never produces a request.
+
+`api_request` additionally refuses any path containing `?`, `#` or a dot segment
+(literal or `%2e`), so a path assembled without the builders — or replayed from a
+stored token — cannot be rewritten into another route either.
+
+Fixed for the project tools and for everything replayed by `confirm_operation`.
+**Not yet fixed for the other 12 modules** until they are converted: the
+deprecated `env_path` shim they still call does no encoding. Their paginated
+list calls already pass through `api_request`'s path check.
+
+### Decisions and deviations
+
+* **`api_request` raises; the decorator converts.** The brief describes one
+  helper that both sends the request and returns the error dict. Split in two
+  instead: `api_request` raises (`httpx.HTTPStatusError`, `InvalidPathError`,
+  ...) and `@handle_api_errors` turns any exception from the tool body into the
+  error dict. Reasons: tools that post-process a result (`get_project_compose`
+  wraps it) need no "is this an error dict?" check; composite tools planned for
+  Phase 3 can tell a failed step from a successful one; and the decorator also
+  covers errors raised before the request exists (a rejected path segment).
+  `confirm_operation` uses `error_result()` directly because it must write the
+  audit event on failure.
+* **`propose_operation` is a coroutine** although it awaits nothing yet. Call
+  sites are `return await propose_operation(...)`, so Phase 4 can add the
+  elicitation mode inside it without touching the tools again.
+* **Deprecated shims kept**: `env_path` and `api_collection` (async, no
+  encoding) and `_build_headers` stay in `client.py` only so the unconverted
+  modules keep working. Delete them when the last module is converted.
+* **`a/b`, `foo?x=1`, unicode are encoded, not rejected.** Docker image
+  references legitimately contain `/` and `:`; rejecting them would break
+  `inspect_image("library/nginx:latest")`-style calls. Only empty and dot
+  segments are rejected.
+
+### Behaviour changes in this step (everything else is unchanged)
+
+* Path segments are encoded / rejected for the project tools (the point).
+* A tool called without `ARCANE_BASE_URL`/`ARCANE_API_KEY` now returns
+  `{"error": "ARCANE_BASE_URL and ARCANE_API_KEY must be set ..."}` instead of
+  raising; before, most tools called `require_client()` outside their `try`.
+  `list_projects` already returned the dict.
+* The warning log line for an HTTP error shows the raw request path including
+  the query string.
+* `TokenStore.create` / `compute_operation_hash` accept `params: dict[str, Any]`
+  (was `dict[str, str]`); type only.
+
+### Not verified
+
+* Whether Arcane's router (Huma) resolves an encoded slash (`%2F`) inside a path
+  parameter, e.g. an image reference `library%2Fnginx`. Before this change the
+  same input was sent with a literal `/` and addressed a different route, so
+  nothing that worked can have regressed — but image names with a slash may need
+  the image ID instead. No live server to check.

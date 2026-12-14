@@ -42,8 +42,9 @@ import — and reads `ARCANE_BASE_URL` / `ARCANE_API_KEY`.
 
 ### v3 API facts that shape the code
 
-- **Base path is `/api/agents/{env_id}`.** Build routes with `client.env_path(env_id, suffix)`, or
-  `api_collection()` for the env-less collection. Never hand-write the prefix.
+- **Base path is `/api/agents/{env_id}`.** Build routes with `client.agent_path(env_id, *segments)`
+  (or `agent_collection_path()` / `api_path(*segments)`), one segment per argument — each is
+  percent-encoded and validated. Never hand-write the prefix or interpolate an ID into a path.
 - **Actions are query parameters**, not sub-paths: `POST /containers/{id}?action=start`,
   `POST /projects/{id}?action=down|restart|archive|unarchive|updateservices`,
   `POST /system/containers?action=startall|startstopped|stopall`. Project up/redeploy/pull is
@@ -110,8 +111,7 @@ ARCANE_API_KEY=arc_your_key_here
 ```
 
 Optional: `ARCANE_HTTP_TIMEOUT` (read timeout in seconds, default 120 — httpx's 5 s default kills slow
-or remote calls mid-operation), `ARCANE_MCP_AUDIT_LOG`, `ARCANE_API_VERSION` (diagnostic override for
-`detect_api_version()`, which routes no longer use).
+or remote calls mid-operation), `ARCANE_MCP_AUDIT_LOG`.
 
 Pass the variables in the **client's** config — a `.env` only counts if the client happens to launch
 the server from that directory.

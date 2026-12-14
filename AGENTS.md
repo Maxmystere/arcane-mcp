@@ -31,7 +31,7 @@ uv publish                                          # Push to PyPI
 ```
 
 **Note:** ruff and mypy are configured in `pyproject.toml`; the suite runs with `uv run pytest`.
-`ARCANE_API_VERSION=2` is pinned by `tests/conftest.py` so route tests stay off the network.
+Tests never touch the network: `pytest-httpx` fails any request that has no registered response.
 
 ---
 
@@ -82,33 +82,33 @@ def require_client() -> httpx.AsyncClient:
 
 ```python
 from fastmcp import FastMCP
-from ..client import env_path, require_client, _build_headers
+from ..client import agent_path, api_request, handle_api_errors
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
-    async def my_tool(arg: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    @handle_api_errors
+    async def my_tool(thing_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Tool docstring becomes MCP tool description."""
-        client = require_client()
-        try:
-            url = await env_path(env_id, "/some/resource")
-            resp = await client.get(url, headers=_build_headers(agent_token))
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            return {"error": str(e), "status_code": resp.status_code, "detail": resp.text}
-        except Exception as e:
-            return {"error": str(e)}
+        return await api_request("GET", agent_path(env_id, "some", "resource", thing_id), agent_token=agent_token)
 ```
 
-**Never hardcode `/api/environments/{env_id}`.** Build every route with `env_path(env_id, suffix)`
-(or `api_collection()` for the environment collection, which has no `env_id`). See
-"API version detection" below for why.
+- `api_request()` is the only place a tool talks to httpx. It sends the request, calls
+  `raise_for_status()` and returns `resp.json()` (`stream=True`: the parsed NDJSON action log;
+  `raw=True`: the `httpx.Response`, no status check).
+- `@handle_api_errors` (directly under `@mcp.tool()`) turns every exception into the
+  `{"error", "status_code", "detail"}` result shape. Do not write `try/except` in tools.
+- **Never build a path with an f-string.** `agent_path(env_id, *segments)`,
+  `agent_collection_path()` and `api_path(*segments)` percent-encode each segment and reject empty,
+  `.` and `..` segments (also percent-encoded ones) with `InvalidPathError` before any request is
+  made. Pass segments separately — `agent_path(env_id, "images", image_id, "history")` — a `/`
+  inside a segment is encoded to `%2F`. IDs come from the model; interpolating them let
+  `remove_volume("../containers/abc")` send `DELETE /api/agents/0/containers/abc`.
 
 ### Key conventions
 
 - **`env_id: str = "0"`** on every resource tool (string, NOT int — the API uses UUIDs for remote agents)
 - **`agent_token: str | None = None`** on every resource tool (passed as `X-Arcane-Agent-Token` header for remote agent auth)
-- **Error handling:** always return a dict, never raise. Use the httpx exception block pattern above.
+- **Error handling:** always return a dict, never raise — `@handle_api_errors` does it.
 - **Destructive tools** (`remove_*`, `prune_*`) use a three-layer safety system: confirmation tokens (two-step handshake via `confirm_operation()`), dry-run default on prune tools, and structured audit logging to `~/.arcane-mcp-audit.log`.
 
 ---
@@ -119,7 +119,7 @@ def register(mcp: FastMCP) -> None:
 src/arcane_mcp/
 ├── __init__.py
 ├── server.py              # FastMCP entrypoint — calls all register() functions
-├── client.py              # Lazy httpx client factory + _build_headers helper
+├── client.py              # httpx client factory, path builders, api_request, error handling, pagination
 └── tools/
     ├── __init__.py
     ├── activities.py      # 7 tools: list_activities, get_activity, cancel_activity, clear_activity_history, list_events, get_environment_events, delete_event
@@ -143,7 +143,7 @@ src/arcane_mcp/
 
 - `.env` holds `ARCANE_API_KEY` and `ARCANE_BASE_URL` — already in `.gitignore`
 - Auth via `X-Api-Key` header (NOT Bearer token), added at client construction
-- Remote agents send `X-Arcane-Agent-Token` header via `_build_headers(agent_token)`
+- Remote agents send `X-Arcane-Agent-Token` header via `api_request(..., agent_token=agent_token)`
 - Default Arcane port: 3552 (`http://localhost:3552`)
 - API is multi-tenant: `/api/agents/{env_id}/{resource}`. **v3+ only** — the v2 `/api/environments`
   routes were dropped in 1.0.0 (Arcane 2.x users must pin `0.4.0`).
@@ -160,10 +160,13 @@ is no runtime branching left.
 
 | Helper | Returns |
 |---|---|
-| `await api_prefix(env_id)` | `/api/agents/{env_id}` |
-| `await api_collection()` | `/api/agents` (no `env_id`) |
-| `await env_path(env_id, suffix)` | `api_prefix(env_id) + suffix` |
-| `await paginate_all(url, params)` | one merged envelope, walking every page |
+| `agent_path(env_id, *segments)` | `/api/agents/{env_id}/seg/seg` (each segment encoded and validated) |
+| `agent_collection_path()` | `/api/agents` (no `env_id`) |
+| `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `container-registries`) |
+| `await api_request(method, path, params=, json=, files=, stream=, raw=, agent_token=)` | parsed response; raises on failure |
+| `await paginate_all(path, params, agent_token)` | one merged envelope, walking every page |
+
+The path helpers are synchronous and make no request.
 
 Three things about v3 that bite:
 
@@ -176,14 +179,14 @@ Three things about v3 that bite:
 - `GET /system/health` is gone — **HEAD** only.
 
 Resolve endpoints at **proposal time** when storing them on a confirmation token, so the token
-carries the fully-qualified path. `detect_api_version()` still exists (cached, from `GET /api/version`)
-for diagnostics; routes no longer branch on it.
+carries the fully-qualified, already-encoded path. There is no version detection: the v2 code paths
+(`detect_api_version`, `ARCANE_API_VERSION`) were removed.
 
 ---
 
 ## Arcane API Key Endpoints
 
-Base: `/api/environments/{env_id}` on v2, `/api/agents/{env_id}` on v3 — always build routes with `env_path()`. The full spec is at `GET /api/openapi.json`.
+Base: `/api/agents/{env_id}` — always build routes with `agent_path()`. The full spec is at `GET /api/openapi.json`.
 
 | Resource | Endpoints |
 |----------|-----------|
@@ -193,7 +196,7 @@ Base: `/api/environments/{env_id}` on v2, `/api/agents/{env_id}` on v3 — alway
 | Networks | GET `/networks`, GET `/networks/{id}`, POST `/networks\|prune`, DELETE `/networks/{id}`, POST `/networks/{id}/connect\|disconnect` |
 | Projects | GET `/projects`, GET `/projects/{id}`, **POST `/projects` (multipart — see below)**, PUT `/projects/{id}` on v2 / **PATCH** on v3 (JSON), DELETE `/projects/{id}`, POST `/projects/{id}/up\|down\|restart\|redeploy\|build\|archive\|unarchive\|destroy` |
 | System | GET `/system/docker/info`, POST `/system/prune`, GET `/version`, POST `/system/containers/start-all\|start-stopped\|stop-all`, GET/POST `/system/upgrade` |
-| Environments | GET `/environments`, GET `/environments/{id}`, POST `/environments`, PUT `/environments/{id}`, DELETE `/environments/{id}` — v3 calls these `/agents` (`api_collection()`) |
+| Environments | GET `/environments`, GET `/environments/{id}`, POST `/environments`, PUT `/environments/{id}`, DELETE `/environments/{id}` — v3 calls these `/agents` (`agent_collection_path()`) |
 | Webhooks | POST `/api/webhooks/trigger/{token}` (env-independent, token is in URL) |
 
 ### Project create is multipart-only
@@ -223,26 +226,28 @@ Any tool that removes, prunes, force-stops, or overwrites must:
 
 Destructive and high-risk writes do **not** execute on call. They propose, then require a second call.
 
-1. The tool builds the operation and calls `get_token_store().create(...)` with the action, target,
-   fully-resolved endpoint (see `env_path`), method, body, `encoding`, and classification.
-2. It returns a proposal dict: `confirmation_token`, `operation_hash`, `classification`,
-   `risk_level`, `warning`, `target`, `action` — and, for compose, a parsed plan. Nothing is sent.
+1. The tool ends with `return await propose_operation(...)` (`safety.py`) — the one place a
+   confirmation token is created — passing the action, target, fully-built endpoint (`agent_path`),
+   method, body, params, `encoding`, and optionally a custom `warning` and `extra` response keys.
+2. It returns the proposal dict: `confirmation_token`, `operation_hash`, `classification`,
+   `warning`, `target`, `action` — plus the `extra` keys (`risk_level`, `plan` for compose). Nothing is sent.
 3. The caller then invokes `confirm_operation(token=..., operation_hash=...)`, which consumes the
-   token, re-checks the resource hash, replays the request, and writes three audit events.
+   token, re-checks the resource hash, replays the request, and writes the audit events.
 
-Example shape from `containers.py`:
+Example shape from `projects.py`:
 ```python
-token = get_token_store().create(
-    action="remove_container",
-    target=container_id,
-    endpoint=await env_path(env_id, f"/containers/{container_id}"),
-    method="DELETE",
-    body=None, params=None,
-    classification=ToolClass.DESTRUCTIVE_WRITE,
-    env_id=env_id, agent_token=agent_token,
-)
-return {"warning": "...", "confirmation_token": token,
-        "operation_hash": compute_operation_hash("remove_container", container_id, None, None), ...}
+@mcp.tool()
+@handle_api_errors
+async def remove_project(project_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    """Remove a Compose project."""
+    return await propose_operation(
+        action="remove_project",
+        target=project_id,
+        endpoint=agent_path(env_id, "projects", project_id),
+        method="DELETE",
+        env_id=env_id,
+        agent_token=agent_token,
+    )
 ```
 
 Tokens live in memory, expire after 120 s, and are bound to the operation hash (which covers action,
