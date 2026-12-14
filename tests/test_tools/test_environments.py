@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
 
 BASE = "http://localhost:3552/api/agents"
@@ -152,3 +153,64 @@ async def test_remove_environment_confirmed(ops_mcp: Any, httpx_mock: Any) -> No
     assert request.method == "DELETE"
     assert request.url.path == "/api/agents/0"
     assert request.content == b""
+
+
+# ── path safety (review finding 4) ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["get_environment", "update_environment", "remove_environment"])
+@pytest.mark.parametrize("env_id", ["..", ".", "", "%2e%2e"])
+async def test_environment_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, env_id: str) -> None:
+    """A dot/empty ID is refused — ``get_environment("..")`` used to request ``GET /api``."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool_name, env_id=env_id)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_id", "raw_path"),
+    [
+        ("up/users", b"/api/agents/up%2Fusers"),
+        ("a/b", b"/api/agents/a%2Fb"),
+        ("1?x=1", b"/api/agents/1%3Fx%3D1"),
+    ],
+)
+async def test_get_environment_cannot_leave_the_agents_route(mcp: Any, httpx_mock: Any, env_id: str, raw_path: bytes) -> None:
+    """Before the fix: ``get_environment("../users")`` used to send ``GET /api/users``."""
+    httpx_mock.add_response(status_code=404, json={"detail": "environment not found"})
+    result = await call_tool(mcp, "get_environment", env_id=env_id)
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+
+
+@pytest.mark.asyncio
+async def test_update_environment_encodes_hostile_id(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="PATCH", status_code=404, json={"detail": "environment not found"})
+    result = await call_tool(mcp, "update_environment", env_id="up/users/u1", name="x")
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == b"/api/agents/up%2Fusers%2Fu1"
+    assert json.loads(request.content) == {"name": "x"}
+
+
+@pytest.mark.asyncio
+async def test_remove_environment_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Before the fix: ``remove_environment("../users/u1")`` confirmed into ``DELETE /api/users/u1``."""
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "environment not found"})
+    proposal = await call_tool(ops_mcp, "remove_environment", env_id="up/users/u1")
+    assert proposal["target"] == "up/users/u1"
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None
+    assert entry["endpoint"] == "/api/agents/up%2Fusers%2Fu1"
+
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "DELETE"
+    assert request.url.raw_path == b"/api/agents/up%2Fusers%2Fu1"

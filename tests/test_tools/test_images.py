@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
 
 
@@ -203,3 +204,100 @@ async def test_get_image_update_summary(mcp: Any, httpx_mock: Any) -> None:
     )
     result = await call_tool(mcp, "get_image_update_summary")
     assert result["data"]["imagesWithUpdates"] == 32
+
+
+# ── path safety (review finding 4) ────────────────────────────────────
+
+IMAGE_ID_TOOLS = [
+    ("remove_image", "image_id"),
+    ("inspect_image", "image_id"),
+    ("get_image_history", "image_id"),
+    ("get_image_export", "name"),
+    ("get_image_attestations", "name"),
+    ("scan_image_vulnerabilities", "image_id"),
+    ("get_image_vulnerabilities", "image_id"),
+    ("get_vulnerability_summary", "image_id"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_name", "arg"), IMAGE_ID_TOOLS)
+@pytest.mark.parametrize("image_id", ["..", ".", "", "%2e%2e"])
+async def test_image_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, arg: str, image_id: str) -> None:
+    """A dot/empty image ID is refused with an error result: no request, no confirmation token."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool_name, **{arg: image_id})
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+async def test_tag_image_rejects_dot_source(mcp: Any, httpx_mock: Any) -> None:
+    result = await call_tool(mcp, "tag_image", source="..", target="repo/x")
+    assert set(result) == {"error"}
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_id", ["..", "", "%2e%2e"])
+async def test_image_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id: str) -> None:
+    """``env_id`` is a path segment too, including for the gated prune."""
+    tokens_before = len(get_token_store())
+    for tool_name in ("list_images", "get_image_counts", "check_all_image_updates", "get_image_update_summary"):
+        result = await call_tool(mcp, tool_name, env_id=env_id)
+        assert set(result) == {"error"}, tool_name
+    result = await call_tool(mcp, "prune_images", env_id=env_id, dry_run=False)
+    assert set(result) == {"error"}
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_id", "raw_path"),
+    [
+        ("up/containers/abc", b"/api/agents/0/images/up%2Fcontainers%2Fabc"),
+        ("a/b", b"/api/agents/0/images/a%2Fb"),
+        ("img1?force=true", b"/api/agents/0/images/img1%3Fforce%3Dtrue"),
+        ("données", b"/api/agents/0/images/donn%C3%A9es"),
+    ],
+)
+async def test_inspect_image_cannot_leave_the_images_route(mcp: Any, httpx_mock: Any, image_id: str, raw_path: bytes) -> None:
+    """Before the fix: ``inspect_image("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
+    httpx_mock.add_response(status_code=404, json={"detail": "image not found"})
+    result = await call_tool(mcp, "inspect_image", image_id=image_id)
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+    assert request.url.query == b""
+
+
+@pytest.mark.asyncio
+async def test_remove_image_hostile_id_stays_on_images_route_when_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Before the fix: a confirmed ``remove_image("../containers/abc")`` used to ``DELETE /api/agents/0/containers/abc``."""
+    httpx_mock.add_response(status_code=404, json={"detail": "image not found"})
+    proposal = await call_tool(ops_mcp, "remove_image", image_id="up/containers/abc")
+    assert proposal["target"] == "up/containers/abc"
+    assert httpx_mock.get_requests() == []
+
+    await call_tool(
+        ops_mcp,
+        "confirm_operation",
+        token=proposal["confirmation_token"],
+        operation_hash=proposal["operation_hash"],
+    )
+    requests = httpx_mock.get_requests()
+    assert len(requests) == 1
+    assert requests[0].method == "DELETE"
+    assert requests[0].url.raw_path == b"/api/agents/0/images/up%2Fcontainers%2Fabc"
+
+
+@pytest.mark.asyncio
+async def test_scan_image_vulnerabilities_encodes_id_and_keeps_literal_suffix(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(json={"status": "queued"})
+    await call_tool(mcp, "scan_image_vulnerabilities", image_id="sha256:ab/up/up")
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "POST"
+    assert request.url.raw_path == b"/api/agents/0/images/sha256%3Aab%2Fup%2Fup/vulnerabilities/scan"

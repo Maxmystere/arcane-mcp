@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
 
 BASE = "http://localhost:3552/api/agents/0/volumes"
@@ -342,4 +343,114 @@ async def test_workspace_writes_unsupported_send_no_request(mcp: Any, httpx_mock
     assert "manifest" in result["reason"]
     assert "warning" in result
     assert "confirmation_token" not in result
+    assert httpx_mock.get_requests() == []
+
+
+# ── path safety (review finding 4) ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    ["../containers/abc", "x/../../containers/abc", "..%2Fcontainers%2Fabc", "%2e%2e%2fcontainers%2fabc", "..\\containers\\abc"],
+)
+async def test_remove_volume_traversal_cannot_reach_containers_route(ops_mcp: Any, httpx_mock: Any, name: str, force: bool) -> None:
+    """Regression (review finding 4): ``remove_volume("../containers/abc")``.
+
+    Built by string interpolation, the endpoint was ``/api/agents/0/volumes/../containers/abc``;
+    httpx removes dot segments, so confirming sent ``DELETE /api/agents/0/containers/abc``
+    while the token and audit log said ``volume:../containers/abc``.
+
+    The name is refused outright — no token, no request.  Encoding it
+    (``..%2Fcontainers%2Fabc``) would only move the traversal one hop: Arcane
+    decodes path parameters and the Docker client joins them into its own URL.
+    """
+    tokens_before = len(get_token_store())
+    result = await call_tool(ops_mcp, "remove_volume", name=name, force=force)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert len(get_token_store()) == tokens_before
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_remove_volume_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
+    """A name with a slash stays one encoded segment from proposal to the confirmed request."""
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "volume not found"})
+    proposal = await call_tool(ops_mcp, "remove_volume", name="up/containers/abc")
+    assert proposal["target"] == "volume:up/containers/abc"
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None
+    assert entry["endpoint"] == "/api/agents/0/volumes/up%2Fcontainers%2Fabc"
+
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "DELETE"
+    assert request.url.raw_path == b"/api/agents/0/volumes/up%2Fcontainers%2Fabc?force=false"
+    assert b"/containers/abc" not in request.url.raw_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["..", ".", "", "%2e%2e", "%252e%252e"])
+async def test_remove_volume_rejects_dot_and_empty_names(mcp: Any, httpx_mock: Any, name: str) -> None:
+    """Dot/empty names are refused: error result, no token, no request."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, "remove_volume", name=name)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert len(get_token_store()) == tokens_before
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "raw_path"),
+    [
+        ("foo?x=1", b"/api/agents/0/volumes/foo%3Fx%3D1"),
+        ("a/b", b"/api/agents/0/volumes/a%2Fb"),
+        ("données", b"/api/agents/0/volumes/donn%C3%A9es"),
+    ],
+)
+async def test_inspect_volume_encodes_name(mcp: Any, httpx_mock: Any, name: str, raw_path: bytes) -> None:
+    httpx_mock.add_response(status_code=404, json={"detail": "volume not found"})
+    await call_tool(mcp, "inspect_volume", name=name)
+    assert httpx_mock.get_requests()[0].url.raw_path == raw_path
+
+
+@pytest.mark.asyncio
+async def test_restore_volume_backup_encodes_both_segments(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Neither the volume name nor the backup id can add segments or smuggle a different ``action``."""
+    httpx_mock.add_response(method="POST", json={"success": True})
+    proposal = await call_tool(ops_mcp, "restore_volume_backup", volume_name="a/b", backup_id="up/x?action=delete")
+    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == b"/api/agents/0/volumes/a%2Fb/backups/up%2Fx%3Faction%3Ddelete?action=restore"
+    assert dict(request.url.params) == {"action": "restore"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "kwargs"),
+    [
+        ("inspect_volume", {"name": ".."}),
+        ("get_volume_usage", {"name": ".."}),
+        ("list_volume_backups", {"name": ".."}),
+        ("create_volume_backup", {"name": ".."}),
+        ("restore_volume_backup", {"volume_name": "v", "backup_id": ".."}),
+        ("delete_volume_backup", {"backup_id": ".."}),
+        ("download_volume_backup", {"backup_id": ".."}),
+        ("browse_volume", {"name": ".."}),
+        ("read_volume_file", {"name": "..", "path": "a.txt"}),
+        ("list_volumes", {"env_id": ".."}),
+    ],
+)
+async def test_volume_tools_reject_dot_segments(mcp: Any, httpx_mock: Any, tool: str, kwargs: dict[str, Any]) -> None:
+    """Every volume tool that builds a path refuses ``..``: error result, no token, no request."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool, **kwargs)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert len(get_token_store()) == tokens_before
     assert httpx_mock.get_requests() == []

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
 
 BASE = "http://localhost:3552"
@@ -105,4 +106,59 @@ async def test_delete_webhook_proposes_without_request(mcp: Any, httpx_mock: Any
     result = await call_tool(ops_mcp, "delete_webhook", webhook_id="w1")
     assert result["action"] == "delete_webhook"
     assert result["confirmation_token"]
+    assert httpx_mock.get_requests() == []
+
+
+# ── path safety ──
+
+
+@pytest.mark.asyncio
+async def test_delete_webhook_traversal_cannot_leave_webhooks_route(mcp: Any, httpx_mock: Any) -> None:
+    """Before the fix: ``delete_webhook("../containers/abc")`` confirmed as ``DELETE /api/agents/0/containers/abc``."""
+    ops_mcp = register_operations(mcp)
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "webhook not found"})
+    proposal = await call_tool(ops_mcp, "delete_webhook", webhook_id="up/containers/abc")
+    assert proposal["target"] == "up/containers/abc"
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None
+    assert entry["endpoint"] == "/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
+
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "DELETE"
+    assert request.url.raw_path == b"/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("webhook_id", "raw_path"),
+    [
+        ("a/b", b"/api/agents/0/webhooks/a%2Fb"),
+        ("w1?x=1", b"/api/agents/0/webhooks/w1%3Fx%3D1"),
+        ("données", b"/api/agents/0/webhooks/donn%C3%A9es"),
+    ],
+)
+async def test_update_webhook_encodes_id(mcp: Any, httpx_mock: Any, webhook_id: str, raw_path: bytes) -> None:
+    httpx_mock.add_response(method="PATCH", status_code=404, json={"detail": "webhook not found"})
+    result = await call_tool(mcp, "update_webhook", webhook_id=webhook_id, enabled=False)
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+    assert request_body(request) == {"enabled": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("webhook_id", ["..", ".", "", "%2e%2e", "%252e%252e"])
+@pytest.mark.parametrize("tool", ["update_webhook", "delete_webhook"])
+async def test_webhook_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool: str, webhook_id: str) -> None:
+    """Dot/empty ids are refused: error result, no token, no request."""
+    kwargs: dict[str, Any] = {"webhook_id": webhook_id}
+    if tool == "update_webhook":
+        kwargs["enabled"] = True
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool, **kwargs)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert len(get_token_store()) == tokens_before
     assert httpx_mock.get_requests() == []

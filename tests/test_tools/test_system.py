@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
 
 
@@ -240,3 +241,77 @@ async def test_bulk_container_action_uses_query_param(ops_mcp: Any, httpx_mock: 
     assert request.url.params["action"] == action
     # No body: the action travels in the query string.
     assert request.content == b""
+
+
+# ── path safety (review finding 4) ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "kwargs"),
+    [
+        ("get_docker_info", {}),
+        ("get_docker_version", {}),
+        ("get_system_health", {}),
+        ("check_system_upgrade", {}),
+        ("prune_system", {"dry_run": False}),
+        ("trigger_upgrade", {}),
+        ("start_all_containers", {}),
+        ("start_stopped_containers", {}),
+        ("stop_all_containers", {}),
+    ],
+)
+@pytest.mark.parametrize("env_id", ["..", ".", "", "%2e%2e"])
+async def test_system_tools_reject_dot_and_empty_env_id(
+    mcp: Any, httpx_mock: Any, tool_name: str, kwargs: dict[str, Any], env_id: str
+) -> None:
+    """``env_id`` is a path segment: a dot/empty one is refused — no request, no confirmation token."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool_name, env_id=env_id, **kwargs)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_id", "raw_path"),
+    [
+        ("up/up/users", b"/api/agents/up%2Fup%2Fusers/system/docker/info"),
+        ("a/b", b"/api/agents/a%2Fb/system/docker/info"),
+        ("0?x=1", b"/api/agents/0%3Fx%3D1/system/docker/info"),
+    ],
+)
+async def test_get_docker_info_encodes_hostile_env_id(mcp: Any, httpx_mock: Any, env_id: str, raw_path: bytes) -> None:
+    """Before the fix: ``env_id="../../users"`` used to be interpolated raw and normalised out of ``/api/agents``."""
+    httpx_mock.add_response(status_code=404, json={"detail": "environment not found"})
+    result = await call_tool(mcp, "get_docker_info", env_id=env_id)
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+
+
+@pytest.mark.asyncio
+async def test_get_system_health_encodes_hostile_env_id(mcp: Any, httpx_mock: Any) -> None:
+    """The HEAD health probe goes through the same path builder."""
+    httpx_mock.add_response(method="HEAD", status_code=404)
+    result = await call_tool(mcp, "get_system_health", env_id="up/x")
+    assert result["healthy"] is False
+    assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/up%2Fx/system/health"
+
+
+@pytest.mark.asyncio
+async def test_stop_all_containers_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
+    """A gated system tool confirms against the encoded path stored in the token."""
+    httpx_mock.add_response(method="POST", status_code=404, json={"detail": "environment not found"})
+    proposal = await call_tool(ops_mcp, "stop_all_containers", env_id="up/x")
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None
+    assert entry["endpoint"] == "/api/agents/up%2Fx/system/containers"
+
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "POST"
+    assert request.url.raw_path == b"/api/agents/up%2Fx/system/containers?action=stopall"

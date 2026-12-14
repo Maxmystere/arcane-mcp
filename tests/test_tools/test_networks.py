@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
 
 
@@ -174,3 +175,99 @@ async def test_get_network_topology(mcp: Any, httpx_mock: Any) -> None:
     )
     result = await call_tool(mcp, "get_network_topology")
     assert result == {"nodes": []}
+
+
+# ── path safety (review finding 4) ────────────────────────────────────
+
+NETWORK_ID_TOOLS: dict[str, dict[str, Any]] = {
+    "inspect_network": {},
+    "remove_network": {},
+    "connect_container_to_network": {"container_id": "c1"},
+    "disconnect_container_from_network": {"container_id": "c1"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", list(NETWORK_ID_TOOLS))
+@pytest.mark.parametrize("network_id", ["..", ".", "", "%2e%2e"])
+async def test_network_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, network_id: str) -> None:
+    """A dot/empty ID is refused with an error result: no request, no confirmation token."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool_name, network_id=network_id, **NETWORK_ID_TOOLS[tool_name])
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_id", ["..", "", "%2e%2e"])
+async def test_network_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id: str) -> None:
+    """``env_id`` is a path segment too; a refused prune issues no token."""
+    tokens_before = len(get_token_store())
+    for tool_name, kwargs in (
+        ("list_networks", {}),
+        ("get_network_counts", {}),
+        ("get_network_topology", {}),
+        ("create_network", {"name": "n1"}),
+        ("prune_networks", {"dry_run": False}),
+    ):
+        result = await call_tool(mcp, tool_name, env_id=env_id, **kwargs)
+        assert set(result) == {"error"}, tool_name
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("network_id", "raw_path"),
+    [
+        ("up/containers/abc", b"/api/agents/0/networks/up%2Fcontainers%2Fabc"),
+        ("n1/up/up/volumes/v", b"/api/agents/0/networks/n1%2Fup%2Fup%2Fvolumes%2Fv"),
+        ("n1?action=connect", b"/api/agents/0/networks/n1%3Faction%3Dconnect"),
+        ("a/b", b"/api/agents/0/networks/a%2Fb"),
+        ("réseau", b"/api/agents/0/networks/r%C3%A9seau"),
+    ],
+)
+async def test_inspect_network_cannot_leave_the_networks_route(mcp: Any, httpx_mock: Any, network_id: str, raw_path: bytes) -> None:
+    """Before the fix: ``inspect_network("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
+    httpx_mock.add_response(status_code=404, json={"detail": "network not found"})
+    result = await call_tool(mcp, "inspect_network", network_id=network_id)
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+    assert request.url.query == b""
+
+
+@pytest.mark.asyncio
+async def test_connect_keeps_action_param_separate_from_hostile_id(mcp: Any, httpx_mock: Any) -> None:
+    """A ``?`` in the network ID cannot turn a connect into a disconnect."""
+    httpx_mock.add_response(method="POST", json={"success": True})
+    await call_tool(mcp, "connect_container_to_network", network_id="n1?action=disconnect&x=", container_id="c1")
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == b"/api/agents/0/networks/n1%3Faction%3Ddisconnect%26x%3D?action=connect"
+    assert dict(request.url.params) == {"action": "connect"}
+    assert json.loads(request.content) == {"containerId": "c1"}
+
+
+@pytest.mark.asyncio
+async def test_remove_network_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
+    """The confirmed request goes to the path the token describes.
+
+    Before the fix: ``remove_network("../containers/abc")`` issued a token for
+    ``network:../containers/abc`` and then sent ``DELETE /api/agents/0/containers/abc``.
+    """
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "network not found"})
+    proposal = await call_tool(ops_mcp, "remove_network", network_id="up/containers/abc")
+    assert proposal["target"] == "network:up/containers/abc"
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None
+    assert entry["endpoint"] == "/api/agents/0/networks/up%2Fcontainers%2Fabc"
+
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 404
+    requests = httpx_mock.get_requests()
+    assert len(requests) == 1
+    assert requests[0].method == "DELETE"
+    assert requests[0].url.raw_path == b"/api/agents/0/networks/up%2Fcontainers%2Fabc"
+    assert b"/containers/" not in requests[0].url.raw_path

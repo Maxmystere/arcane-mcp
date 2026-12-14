@@ -9,13 +9,37 @@ import pytest
 from fastmcp import FastMCP
 
 from arcane_mcp.tools import (
+    activities,
     containers,
     environments,
     images,
     networks,
+    ports,
     projects,
+    registries,
     system,
+    updater,
     volumes,
+    vulnerabilities,
+    webhooks,
+)
+
+#: Every resource tool module.  ``operations`` (confirm_operation, audit log) is
+#: left out on purpose: it binds the token store and audit log at registration,
+#: so tests that need it call :func:`register_operations` after isolating both.
+RESOURCE_MODULES = (
+    activities,
+    containers,
+    environments,
+    images,
+    networks,
+    ports,
+    projects,
+    registries,
+    system,
+    updater,
+    volumes,
+    vulnerabilities,
     webhooks,
 )
 
@@ -29,16 +53,10 @@ def setup_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def mcp() -> FastMCP:
-    """Return a FastMCP instance with all tools registered."""
+    """Return a FastMCP instance with every resource tool module registered."""
     mcp = FastMCP("test-arcane")
-    containers.register(mcp)
-    environments.register(mcp)
-    images.register(mcp)
-    networks.register(mcp)
-    projects.register(mcp)
-    system.register(mcp)
-    volumes.register(mcp)
-    webhooks.register(mcp)
+    for module in RESOURCE_MODULES:
+        module.register(mcp)
     return mcp
 
 
