@@ -19,17 +19,6 @@ BASE = "http://localhost:3552/api/agents/0"
 COMPOSE = "services:\n  a:\n    image: hello-world\n"
 
 
-@pytest.fixture(autouse=True)
-def pin_api_v3(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin the API version for the suite.
-
-    Routes no longer branch on the version (v2 is gone), but pinning keeps a
-    stray ``detect_api_version()`` call from probing ``GET /api/version`` and
-    consuming an ``httpx_mock`` response.
-    """
-    monkeypatch.setenv("ARCANE_API_VERSION", "3")
-
-
 @pytest.fixture
 def ops_mcp(mcp: Any) -> Any:
     """MCP instance with the safety tools registered (for confirm_operation)."""
@@ -432,3 +421,169 @@ async def test_update_project_empty_payload(mcp: Any, httpx_mock: Any) -> None:
     result = await call_tool(mcp, "update_project", project_id="p1")
     assert "warning" in result
     assert httpx_mock.get_requests() == []
+
+
+# ── path safety (review finding 4) ────────────────────────────────────
+
+ALL_ID_TOOLS = [
+    "get_project",
+    "redeploy_project",
+    "remove_project",
+    "project_down",
+    "restart_project",
+    "build_project",
+    "archive_project",
+    "unarchive_project",
+    "pull_project_images",
+    "get_project_compose",
+    "get_project_file",
+    "update_project_services",
+    "get_project_runtime",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ALL_ID_TOOLS)
+@pytest.mark.parametrize("project_id", ["..", ".", "", "%2e%2e", "%252E%252E"])
+async def test_project_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, project_id: str) -> None:
+    """A dot/empty ID is refused with an error result: no request, no confirmation token."""
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, tool_name, project_id=project_id)
+    assert set(result) == {"error"}
+    assert "Invalid path segment" in result["error"]
+    assert httpx_mock.get_requests() == []
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+async def test_update_project_rejects_dot_id_before_issuing_token(mcp: Any, httpx_mock: Any) -> None:
+    tokens_before = len(get_token_store())
+    result = await call_tool(mcp, "update_project", project_id="..", project_name="x")
+    assert set(result) == {"error"}
+    assert len(get_token_store()) == tokens_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_id", ["..", "", "%2e%2e"])
+async def test_project_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id: str) -> None:
+    """``env_id`` is a path segment too."""
+    for tool_name in ("list_projects", "get_project_counts"):
+        result = await call_tool(mcp, tool_name, env_id=env_id)
+        assert set(result) == {"error"}, tool_name
+    result = await call_tool(mcp, "deploy_project", compose_content=COMPOSE, project_name="x", env_id=env_id)
+    assert set(result) == {"error"}
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_id", "raw_path"),
+    [
+        ("../containers/abc", b"/api/agents/0/projects/..%2Fcontainers%2Fabc"),
+        ("p1/../../volumes/v", b"/api/agents/0/projects/p1%2F..%2F..%2Fvolumes%2Fv"),
+        ("p1?action=down", b"/api/agents/0/projects/p1%3Faction%3Ddown"),
+        ("a/b", b"/api/agents/0/projects/a%2Fb"),
+        ("données", b"/api/agents/0/projects/donn%C3%A9es"),
+    ],
+)
+async def test_get_project_cannot_leave_the_projects_route(mcp: Any, httpx_mock: Any, project_id: str, raw_path: bytes) -> None:
+    """Regression: ``get_project("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
+    httpx_mock.add_response(status_code=404, json={"detail": "project not found"})
+    result = await call_tool(mcp, "get_project", project_id=project_id)
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == raw_path
+    assert request.url.query == b""
+
+
+@pytest.mark.asyncio
+async def test_gated_tool_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
+    """The confirmed request goes to the path the token describes — what was proposed is what runs.
+
+    Regression: ``remove_project("../containers/abc")`` issued a token for
+    target ``../containers/abc`` and then sent ``DELETE /api/agents/0/containers/abc``.
+    """
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "project not found"})
+    proposal = await call_tool(ops_mcp, "remove_project", project_id="../containers/abc")
+    assert proposal["target"] == "../containers/abc"
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None
+    assert entry["endpoint"] == "/api/agents/0/projects/..%2Fcontainers%2Fabc"
+
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 404
+    request = httpx_mock.get_requests()[0]
+    assert request.method == "DELETE"
+    assert request.url.raw_path == b"/api/agents/0/projects/..%2Fcontainers%2Fabc"
+
+
+@pytest.mark.asyncio
+async def test_gated_tool_keeps_action_param_separate_from_hostile_id(ops_mcp: Any, httpx_mock: Any) -> None:
+    """A ``?`` in the ID cannot smuggle a different ``action`` into the replayed request."""
+    httpx_mock.add_response(method="POST", json={"success": True})
+    proposal = await call_tool(ops_mcp, "restart_project", project_id="p1?action=down&x=")
+    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    request = httpx_mock.get_requests()[0]
+    assert request.url.raw_path == b"/api/agents/0/projects/p1%3Faction%3Ddown%26x%3D?action=restart"
+    assert dict(request.url.params) == {"action": "restart"}
+
+
+# ── agent_token plumbing ──────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_name",
+    ["list_projects", "get_project_counts", "get_project", "redeploy_project", "archive_project", "get_project_compose"],
+)
+async def test_agent_token_is_forwarded(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
+    httpx_mock.add_response(json={"success": True, "data": []})
+    kwargs: dict[str, Any] = {} if tool_name in ("list_projects", "get_project_counts") else {"project_id": "p1"}
+    await call_tool(mcp, tool_name, agent_token="tok_abc", **kwargs)
+    assert httpx_mock.get_requests()[0].headers["X-Arcane-Agent-Token"] == "tok_abc"
+
+
+@pytest.mark.asyncio
+async def test_agent_token_is_replayed_on_confirm(ops_mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(json={"success": True})
+    proposal = await call_tool(ops_mcp, "project_down", project_id="p1", agent_token="tok_abc")
+    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert httpx_mock.get_requests()[0].headers["X-Arcane-Agent-Token"] == "tok_abc"
+
+
+# ── error shape ───────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["get_project", "redeploy_project", "get_project_compose", "archive_project"])
+async def test_http_error_shape_is_unchanged(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
+    httpx_mock.add_response(status_code=500, text="boom")
+    result = await call_tool(mcp, tool_name, project_id="p1")
+    assert set(result) == {"error", "status_code", "detail"}
+    assert result["status_code"] == 500
+    assert result["detail"] == "boom"
+
+
+@pytest.mark.asyncio
+async def test_list_projects_http_error_shape(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(status_code=401, text="unauthorized")
+    result = await call_tool(mcp, "list_projects")
+    assert set(result) == {"error", "status_code", "detail"}
+    assert result["status_code"] == 401
+
+
+@pytest.mark.asyncio
+async def test_proposal_shapes_are_unchanged(mcp: Any) -> None:
+    """The shared propose_operation() keeps each tool's response keys."""
+    plain = await call_tool(mcp, "project_down", project_id="p1")
+    assert set(plain) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
+    assert plain["warning"] == "Destructive operation. Call confirm_operation(token=...) to proceed."
+    assert plain["classification"] == "destructive_write"
+
+    for result in (
+        await call_tool(mcp, "deploy_project", compose_content=COMPOSE, project_name="demo"),
+        await call_tool(mcp, "update_project", project_id="p1", compose_content=COMPOSE),
+    ):
+        assert set(result) == set(plain) | {"risk_level", "plan"}
+        assert result["risk_level"] == "high"
+        assert "high-risk operation" in result["warning"]
