@@ -85,7 +85,53 @@ class InvalidPathError(ValueError):
 
 
 _MAX_DECODE_ROUNDS = 8
+#: Longest ID/name accepted as one path segment.  Docker caps image references
+#: well below this (255-char repository + 128-char tag + digest); the cap keeps
+#: a runaway value out of the URL, the error text and the log.
+MAX_SEGMENT_LENGTH = 1024
+_ECHO_LIMIT = 80
 _SEPARATORS = re.compile(r"[/\\]")
+#: C0 controls, DEL, C1 controls, LINE/PARAGRAPH SEPARATOR.
+_CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f  ]")
+
+
+def _shown(value: object) -> str:
+    """``repr(value)`` cut to a bounded length, for error messages and the log.
+
+    A rejected value comes from the model and can be arbitrarily large; echoing
+    it whole would hand a 200 KB "name" straight back as a 200 KB error.
+    """
+    if not isinstance(value, str):
+        value = repr(value)
+        if len(value) <= _ECHO_LIMIT:
+            return value
+        return f"{value[:_ECHO_LIMIT]}... ({len(value)} chars)"
+    if len(value) <= _ECHO_LIMIT:
+        return repr(value)
+    return f"{value[:_ECHO_LIMIT]!r}... ({len(value)} chars)"
+
+
+def _decoded_problem(value: str, max_rounds: int) -> str | None:
+    """Why ``value`` is unsafe in a path at some level of percent-decoding, or ``None``.
+
+    Checked on the value as given and on every further ``unquote`` of it, so
+    ``%2e%2e``, ``%252e%252e`` and ``%20..`` are judged like what they decode to.
+    """
+    decoded = value
+    for _ in range(max_rounds):
+        if _CONTROL_CHARS.search(decoded):
+            return "control characters are not valid in an ID or name"
+        if decoded != decoded.strip():
+            return "an ID or name must not start or end with whitespace"
+        # Parts are stripped before the comparison: " .." is not a dot segment
+        # for us, but it is one for whoever trims it first (see encode_segment).
+        if any(part.strip() in (".", "..") for part in _SEPARATORS.split(decoded)):
+            return "'.' and '..' path parts (also percent-encoded) are not valid in an ID or name"
+        further = unquote(decoded)
+        if further == decoded:
+            return None
+        decoded = further
+    return "too many layers of percent-encoding"
 
 
 def encode_segment(segment: str) -> str:
@@ -113,23 +159,29 @@ def encode_segment(segment: str) -> str:
     ``volumes/..%2Fcontainers%2Fabc`` would become ``/containers/abc`` one hop
     later.  A plain ``/`` is still allowed (and encoded as ``%2F``): image
     references such as ``ghcr.io/org/app:tag`` legitimately contain it.
+
+    Whitespace around the value (or around a part of it) and control
+    characters are refused for the same reason: the Docker client trims the ID
+    (``strings.TrimSpace`` in moby's ``trimID``) *before* joining it, so
+    ``" ../containers/abc"`` and ``"..\\n"`` are dot segments one hop later even
+    though they are not dot segments here.  No Docker or Arcane identifier
+    starts or ends with whitespace or contains a control character.  A space
+    *inside* a name (``"a b"``) is still encoded and allowed.
+
+    Values longer than :data:`MAX_SEGMENT_LENGTH` are refused, and error
+    messages quote at most the first 80 characters of the offending value.
     """
     if not isinstance(segment, str):
-        raise InvalidPathError(f"Invalid path segment {segment!r}: expected a string, got {type(segment).__name__}.")
+        raise InvalidPathError(f"Invalid path segment {_shown(segment)}: expected a string, got {type(segment).__name__}.")
     if segment == "":
         raise InvalidPathError("Invalid path segment '': an ID or name must not be empty.")
-    decoded = segment
-    for _ in range(_MAX_DECODE_ROUNDS):
-        if any(part in (".", "..") for part in _SEPARATORS.split(decoded)):
-            raise InvalidPathError(
-                f"Invalid path segment {segment!r}: '.' and '..' path parts (also percent-encoded) are not valid in an ID or name."
-            )
-        further = unquote(decoded)
-        if further == decoded:
-            break
-        decoded = further
-    else:
-        raise InvalidPathError(f"Invalid path segment {segment!r}: too many layers of percent-encoding.")
+    if len(segment) > MAX_SEGMENT_LENGTH:
+        raise InvalidPathError(
+            f"Invalid path segment {_shown(segment)}: an ID or name must not be longer than {MAX_SEGMENT_LENGTH} characters."
+        )
+    problem = _decoded_problem(segment, _MAX_DECODE_ROUNDS)
+    if problem is not None:
+        raise InvalidPathError(f"Invalid path segment {_shown(segment)}: {problem}.")
     return quote(segment, safe="")
 
 
@@ -166,23 +218,27 @@ def agent_path(env_id: str, *segments: str) -> str:
 def _check_request_path(path: str) -> None:
     """Last line of defence for paths that did not come from the builders.
 
-    A path that contains a query/fragment delimiter or a literal dot segment
-    would be rewritten by httpx (or re-read by the server) into a different
-    route than the caller believes it is requesting.
+    A path that contains a query/fragment delimiter, an empty segment (``//host/x``
+    is a network-path reference: httpx would read ``host`` as the authority and
+    drop it from the path), a backslash or a dot segment would be rewritten by
+    httpx (or re-read by the server) into a different route than the caller
+    believes it is requesting.  Each segment is also held to the rules of
+    :func:`encode_segment` at every level of percent-decoding.
     """
     if not path.startswith("/"):
-        raise InvalidPathError(f"Invalid API path {path!r}: must start with '/'.")
+        raise InvalidPathError(f"Invalid API path {_shown(path)}: must start with '/'.")
     if "?" in path or "#" in path:
-        raise InvalidPathError(f"Invalid API path {path!r}: pass query parameters via params=, not in the path.")
+        raise InvalidPathError(f"Invalid API path {_shown(path)}: pass query parameters via params=, not in the path.")
+    if "\\" in path:
+        raise InvalidPathError(f"Invalid API path {_shown(path)}: backslashes are not allowed.")
     for segment in path.split("/")[1:]:
-        decoded = segment
-        for _ in range(_MAX_DECODE_ROUNDS):
-            if any(part in (".", "..") for part in _SEPARATORS.split(decoded)):
-                raise InvalidPathError(f"Invalid API path {path!r}: dot segments are not allowed.")
-            further = unquote(decoded)
-            if further == decoded:
-                break
-            decoded = further
+        if segment == "":
+            raise InvalidPathError(f"Invalid API path {_shown(path)}: empty path segments ('//', trailing '/') are not allowed.")
+        # One round more than encode_segment: the segment here is already
+        # encoded once, so a value the builder accepted needs one extra decode.
+        problem = _decoded_problem(segment, _MAX_DECODE_ROUNDS + 1)
+        if problem is not None:
+            raise InvalidPathError(f"Invalid API path {_shown(path)}: {problem}.")
 
 
 # ── Requests ──

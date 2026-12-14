@@ -15,7 +15,10 @@ exactly one of two things must hold:
 * the argument is not part of the path (query, body, local) — the requests go
   to exactly the same paths as the benign call.
 
-Either way no request path ever contains a dot segment, raw or encoded.
+Either way no request path ever contains a dot segment, raw or encoded — nor
+one that appears only after trimming whitespace (`` ../containers/abc``), which
+is what the Docker client behind Arcane does to an ID before joining it into
+its own URL.
 """
 
 from __future__ import annotations
@@ -31,8 +34,22 @@ from arcane_mcp import safety as safety_mod
 from tests.conftest import call_tool
 from tests.test_spec_routes import ARG_OVERRIDES, TOOL_SCHEMAS, build_full_server, dummy_arguments
 
-#: Literal, encoded-slash, fully encoded and backslash forms of the same attack.
-PAYLOADS = ["../containers/abc", "x/../../containers/abc", "..%2Fcontainers%2Fabc", "%2e%2e%2fcontainers%2fabc", "..\\containers\\abc"]
+#: Literal, encoded-slash, fully encoded and backslash forms of the same attack,
+#: then the forms that only become a dot segment once the Docker client has
+#: trimmed the ID (``strings.TrimSpace``): whitespace or a control character
+#: next to the dots, literal or percent-encoded.
+PAYLOADS = [
+    "../containers/abc",
+    "x/../../containers/abc",
+    "..%2Fcontainers%2Fabc",
+    "%2e%2e%2fcontainers%2fabc",
+    "..\\containers\\abc",
+    " ../containers/abc",
+    "\t..",
+    "..\n",
+    ".. ",
+    "%20..%2Fcontainers%2Fabc",
+]
 
 #: Arguments that must be recognised as path segments (a rename has to update this
 #: on purpose).  The guard itself needs no list — this only proves it is not vacuous.
@@ -72,7 +89,7 @@ def _catch_all(request: httpx.Request) -> httpx.Response:
 def _has_dot_part(raw_path: bytes) -> bool:
     decoded = raw_path.decode("ascii")
     for _ in range(8):
-        if any(part in (".", "..") for part in decoded.replace("\\", "/").split("/")):
+        if any(part.strip() in (".", "..") for part in decoded.replace("\\", "/").split("/")):
             return True
         decoded, previous = unquote(decoded), decoded
         if decoded == previous:
@@ -139,6 +156,9 @@ def test_known_path_arguments_exist() -> None:
         (b"/api/agents/0/volumes/..%2Fcontainers%2Fabc", True),
         (b"/api/agents/0/volumes/%252e%252e", True),
         (b"/api/agents/0/volumes/..%5Cx", True),
+        (b"/api/agents/0/volumes/%20..%2Fcontainers%2Fabc", True),
+        (b"/api/agents/0/volumes/..%0A", True),
+        (b"/api/agents/0/volumes/a%20b", False),
     ],
 )
 def test_dot_part_detector(raw_path: bytes, expected: bool) -> None:

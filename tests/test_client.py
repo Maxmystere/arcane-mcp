@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -143,6 +145,108 @@ def test_dot_parts_inside_a_segment_are_rejected(segment: str) -> None:
         client.agent_path(segment, "volumes")
 
 
+#: Not dot segments for us or for httpx, but the Docker client Arcane uses trims
+#: an ID (``strings.TrimSpace``) before ``path.Join``-ing it into its own URL.
+WHITESPACE_AND_CONTROL_SEGMENTS = [
+    " ../containers/abc",
+    "\t..",
+    "..\n",
+    ".. ",
+    " .",
+    "\u00a0..",
+    "\u2028..",
+    "..\u3000",
+    "\r\n../x",
+    "a/ ../b",
+    "a/..\t/b",
+    "%20..%2Fcontainers%2Fabc",
+    "..%0A",
+    "%09..",
+    "%2520..%252Fx",
+    "%C2%A0..",
+    " leading",
+    "trailing ",
+    "%20leading",
+    "a\nb",
+    "a\x00b",
+    "a%00b",
+    "a\x7fb",
+    "a\x85b",
+    " ",
+    "%20",
+]
+
+
+@pytest.mark.parametrize("segment", WHITESPACE_AND_CONTROL_SEGMENTS)
+def test_whitespace_padding_and_control_characters_are_rejected(segment: str) -> None:
+    """``remove_volume(" ../containers/abc")`` reached ``DELETE /containers/abc`` one hop downstream."""
+    with pytest.raises(InvalidPathError, match="Invalid path segment"):
+        client.encode_segment(segment)
+    with pytest.raises(InvalidPathError):
+        client.agent_path("0", "volumes", segment)
+    with pytest.raises(InvalidPathError):
+        client.agent_path(segment, "volumes")
+
+
+def test_oversized_segment_is_rejected_with_a_short_message() -> None:
+    """A 100 KB "name" must not come back as a 100 KB error (or reach the log whole)."""
+    assert client.encode_segment("x" * client.MAX_SEGMENT_LENGTH) == "x" * client.MAX_SEGMENT_LENGTH
+    for value in ("x" * (client.MAX_SEGMENT_LENGTH + 1), "x" * 100_000, "../" + "x" * 200_000, " " + "x" * 100_000):
+        with pytest.raises(InvalidPathError, match="Invalid path segment") as excinfo:
+            client.encode_segment(value)
+        message = str(excinfo.value)
+        assert len(message) < 300, len(message)
+        assert f"({len(value)} chars)" in message
+
+
+@pytest.mark.parametrize(
+    ("value", "limit"),
+    [("../" + "x" * 500, 300), ("%2e%2e/" + "y" * 900, 300), (" " + "z" * 1000, 300)],
+)
+def test_invalid_path_error_quotes_a_bounded_prefix(value: str, limit: int) -> None:
+    with pytest.raises(InvalidPathError) as excinfo:
+        client.encode_segment(value)
+    message = str(excinfo.value)
+    assert len(message) < limit
+    assert repr(value[:80]) in message
+    assert f"({len(value)} chars)" in message
+    # short values are still quoted whole
+    with pytest.raises(InvalidPathError, match=re.escape(repr("../containers/abc"))):
+        client.encode_segment("../containers/abc")
+    with pytest.raises(InvalidPathError) as excinfo:
+        client.encode_segment(["x" * 5000])  # type: ignore[arg-type]
+    assert len(str(excinfo.value)) < 300
+
+
+@pytest.mark.asyncio
+async def test_oversized_name_gives_a_small_error_result(httpx_mock: HTTPXMock, caplog: pytest.LogCaptureFixture) -> None:
+    @client.handle_api_errors
+    async def remove_volume_like(volume: str) -> Any:
+        return await client.api_request("DELETE", client.agent_path("0", "volumes", volume))
+
+    with caplog.at_level("WARNING", logger="arcane_mcp.client"):
+        result = await remove_volume_like("../" + "x" * 100_000)
+    assert set(result) == {"error"}
+    assert len(result["error"]) < 300
+    assert all(len(record.getMessage()) < 400 for record in caplog.records)
+    assert httpx_mock.get_requests() == []
+
+
+def test_builder_output_always_passes_the_request_path_check() -> None:
+    """The path check decodes one round more than the builder, so it never refuses what the builder accepted."""
+    value = "a/b"
+    for _ in range(12):
+        try:
+            path = client.agent_path("0", "volumes", value)
+        except InvalidPathError as exc:
+            assert "too many layers" in str(exc)
+            break
+        client._check_request_path(path)
+        value = quote(value, safe="")
+    else:
+        pytest.fail("encode_segment never hit its percent-encoding depth limit")
+
+
 @pytest.mark.parametrize(
     ("segment", "encoded"),
     [
@@ -209,7 +313,22 @@ async def test_request_url_keeps_hostile_names_inside_their_segment(httpx_mock: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name", ["", ".", "..", "%2e%2e", "%252e%252e", "../containers/abc", "x/../../containers/abc", "..%2Fcontainers%2Fabc"]
+    "name",
+    [
+        "",
+        ".",
+        "..",
+        "%2e%2e",
+        "%252e%252e",
+        "../containers/abc",
+        "x/../../containers/abc",
+        "..%2Fcontainers%2Fabc",
+        " ../containers/abc",
+        "\t..",
+        "..\n",
+        ".. ",
+        "%20..%2Fcontainers%2Fabc",
+    ],
 )
 async def test_rejected_names_send_no_request(httpx_mock: HTTPXMock, name: str) -> None:
     """A rejected segment surfaces as an ``{"error": ...}`` result and nothing is sent."""
@@ -239,6 +358,22 @@ async def test_rejected_names_send_no_request(httpx_mock: HTTPXMock, name: str) 
         "/api/agents/0/volumes/x#frag",
         "api/agents/0/volumes",
         "",
+        # network-path reference: httpx would take "evil.example" as the authority
+        "//evil.example/x",
+        "//a/api/agents/0/containers/abc",
+        "/api//agents/0/volumes",
+        "/api/agents/0/volumes/",
+        "/api/agents/0/volumes\\..\\containers",
+        "/api/agents/0/volumes/a\\b",
+        # dot segment under more layers of percent-encoding than the check will peel
+        "/api/%" + "25" * 12 + "2e%" + "25" * 12 + "2e/x",
+        "/api/agents/0/volumes/%" + "25" * 20 + "41",
+        # trimmed into a dot segment by the Docker client behind Arcane
+        "/api/agents/0/volumes/%20..%2Fcontainers%2Fabc",
+        "/api/agents/0/volumes/..%0A",
+        "/api/agents/0/volumes/ ..",
+        "/api/agents/0/volumes/%2520..",
+        "/api/agents/0/volumes/a%00b",
     ],
 )
 async def test_api_request_refuses_unsafe_prebuilt_paths(httpx_mock: HTTPXMock, path: str) -> None:
@@ -247,6 +382,14 @@ async def test_api_request_refuses_unsafe_prebuilt_paths(httpx_mock: HTTPXMock, 
         await client.api_request("DELETE", path)
     with pytest.raises(InvalidPathError):
         await client.paginate_all(path)
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_api_request_path_error_is_bounded(httpx_mock: HTTPXMock) -> None:
+    with pytest.raises(InvalidPathError) as excinfo:
+        await client.api_request("GET", "/api/agents/0/volumes/../" + "x" * 100_000)
+    assert len(str(excinfo.value)) < 300
     assert httpx_mock.get_requests() == []
 
 

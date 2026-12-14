@@ -353,7 +353,18 @@ async def test_workspace_writes_unsupported_send_no_request(mcp: Any, httpx_mock
 @pytest.mark.parametrize("force", [False, True])
 @pytest.mark.parametrize(
     "name",
-    ["../containers/abc", "x/../../containers/abc", "..%2Fcontainers%2Fabc", "%2e%2e%2fcontainers%2fabc", "..\\containers\\abc"],
+    [
+        "../containers/abc",
+        "x/../../containers/abc",
+        "..%2Fcontainers%2Fabc",
+        "%2e%2e%2fcontainers%2fabc",
+        "..\\containers\\abc",
+        # dot segments only after the Docker client trims the ID (strings.TrimSpace)
+        " ../containers/abc",
+        "..\n",
+        "\t../containers/abc",
+        "%20..%2Fcontainers%2Fabc",
+    ],
 )
 async def test_remove_volume_traversal_cannot_reach_containers_route(ops_mcp: Any, httpx_mock: Any, name: str, force: bool) -> None:
     """Regression (review finding 4): ``remove_volume("../containers/abc")``.
@@ -365,6 +376,8 @@ async def test_remove_volume_traversal_cannot_reach_containers_route(ops_mcp: An
     The name is refused outright — no token, no request.  Encoding it
     (``..%2Fcontainers%2Fabc``) would only move the traversal one hop: Arcane
     decodes path parameters and the Docker client joins them into its own URL.
+    The same client trims whitespace off the ID first, so `` ../containers/abc``
+    (sent as ``%20..%2Fcontainers%2Fabc``) took the same route and is refused too.
     """
     tokens_before = len(get_token_store())
     result = await call_tool(ops_mcp, "remove_volume", name=name, force=force)
