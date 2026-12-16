@@ -34,7 +34,9 @@ API quirks handled here (``docs/api-notes.md`` §2.1):
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from .budget import fit_to_budget
 from .client import api_request
@@ -50,6 +52,21 @@ MAX_LIMIT = 1000
 SHORT_ID_LENGTH = 12
 
 Projector = Callable[[dict[str, Any]], dict[str, Any]]
+
+# ── parameter types shared by every list tool ──────────────────────────
+#
+# The description of a tool and of each parameter is sent to the model with
+# every request (a small local model reads all of it every turn), so the tool
+# docstring stays at one or two sentences and the per-parameter guidance lives
+# here, in the JSON schema's ``description`` (FastMCP 3.3.1 copies a pydantic
+# ``Field(description=...)`` there; ``tests/test_list_tools.py`` checks it).
+# No ``ge=`` / ``le=`` constraints: an out-of-range value must come back as an
+# ``{"error": ...}`` result, not as a validation exception.
+
+Limit = Annotated[int, Field(description="Max items to return.")]
+Start = Annotated[int, Field(description="Offset of the first item; page with next_start.")]
+Detail = Annotated[bool, Field(description="true: full records instead of compact items (much larger).")]
+Order = Annotated[Literal["asc", "desc"] | None, Field(description="Sort direction.")]
 
 
 # ── compact projection helpers ─────────────────────────────────────────
@@ -152,6 +169,7 @@ async def fetch_list(
     paginated: bool = True,
     total_exact: bool = True,
     extra_keys: Sequence[str] = (),
+    extra: Mapping[str, Any] | None = None,
     filters_hint: str | None = None,
     apply_budget: bool = True,
     agent_token: str | None = None,
@@ -190,6 +208,10 @@ async def fetch_list(
     extra_keys:
         Envelope keys to copy into the result when present (``"counts"``,
         ``"warnings"``).
+    extra:
+        Keys of your own to put into the result before ``items`` (a ``note``,
+        the scan status of an image) — so they are part of what the budget
+        measures and the truncation hint still names the filters.
     filters_hint:
         Sentence appended to the hint when the response budget cuts the list,
         naming the tool's filters: ``"Filters: search, status, updates."``
@@ -272,6 +294,7 @@ async def fetch_list(
     if has_more:
         result["next_start"] = start + len(items)
     result.update(extras)
+    result.update(extra or {})
     result["items"] = items
     if not apply_budget:
         return result

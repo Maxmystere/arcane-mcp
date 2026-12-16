@@ -66,7 +66,8 @@ def test_list_result_drops_items_from_the_end() -> None:
     assert out["next_start"] == 10 + kept
     assert out["total"] == 50
     assert f"start={10 + kept}" in out["hint"]
-    assert "limit" in out["hint"]
+    # The note says how many items are missing, not just that some are.
+    assert f"{kept} of 50 items shown, {50 - kept} omitted" in out["hint"]
     assert "Filters: search, status." in out["hint"]
     assert budget.ENV_VAR in out["hint"]
 

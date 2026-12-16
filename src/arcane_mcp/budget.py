@@ -240,15 +240,15 @@ def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None) -> 
     def build(count: int) -> dict[str, Any]:
         out = {name: value for name, value in work.items() if name != key}
         out["returned"] = count
-        message = f"Response exceeded {budget} chars ({ENV_VAR}): showing the first {count} of {fetched} items."
+        message = f"Response exceeded {budget} chars ({ENV_VAR}): {count} of {fetched} items shown, {fetched - count} omitted."
         if count < fetched:
             if "has_more" in out:
                 out["has_more"] = True
             if isinstance(start, int):
                 out["next_start"] = start + count
-                message += f" Continue with start={start + count}, lower `limit`, or narrow the request with filters."
+                message += f" Continue with start={start + count}, or narrow the request with filters."
             else:
-                message += " Narrow the request with filters or a lower limit."
+                message += " Narrow the request (filters or a lower limit) to see the rest."
         if hint:
             message += f" {hint}"
         out["hint"] = message
@@ -259,9 +259,21 @@ def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None) -> 
     if count >= 1 or fetched == 0:
         return build(max(count, 0))
     # Not even one item fits (a detail record with a whole compose file in it):
-    # keep the first item and let the generic shrinker shorten its fields.
+    # keep the first item and shorten its largest fields.
     out = build(1)
     out["hint"] += " The first item alone exceeds the budget, so its largest fields were shortened; use detail=False or fetch one item."
+    out = _shrink_generic(out, budget)
+    if serialized_size(out) <= budget:
+        return out
+    # The item cannot be shortened enough (many small fields).  An empty list
+    # that still says where the caller stands beats a preview of raw JSON.
+    out = build(0)
+    out["hint"] = (
+        f"Response exceeded {budget} chars ({ENV_VAR}): the first of {fetched} items alone is larger than the budget, so none is shown. "
+        "Use detail=False, or fetch that one item with its get/inspect tool."
+    )
+    if hint:
+        out["hint"] += f" {hint}"
     return out
 
 
