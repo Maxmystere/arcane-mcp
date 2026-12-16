@@ -15,14 +15,15 @@ the HTTP methods it really sends are compared with its row:
   sends a DELETE and the tools named in :data:`MUST_BE_DESTRUCTIVE` are
   ``destructive``;
 * every ``destructive`` tool is gated, and a tool asks for confirmation exactly
-  when its row says ``gated`` — except the rows in :data:`PENDING_GATING`,
-  which the table already marks as gated but whose code does not propose yet.
-  **That set must end up empty.**
+  when its row says ``gated``.  The only tools that cannot be driven that far
+  are the stubs that refuse before they would send anything
+  (``NO_REQUEST_TOOLS`` of the route guard).
 """
 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -43,7 +44,6 @@ MUST_BE_DESTRUCTIVE: dict[str, str] = {
     "kill_container": "SIGKILL: the process gets no chance to flush or shut down",
     "redeploy_container": "pulls the image and recreates the container (the old container is removed)",
     "update_container": "recreates the container on the newer image",
-    "deploy_project": "creates the project directory and starts whatever the compose file says",
     "update_project": "overwrites the compose / env file",
     "update_project_images": "pull + redeploy: every container of the project is recreated",
     "update_project_services": "rewrites image tags in the compose file, then pulls and recreates (project/handler.go:466-481)",
@@ -55,18 +55,6 @@ MUST_BE_DESTRUCTIVE: dict[str, str] = {
     "run_updater": "recreates containers on newer images",
     "unignore_vulnerability": "deletes the ignore record",
     "confirm_operation": "executes whatever was proposed",
-}
-
-#: Rows marked ``gated`` whose tool does not call ``propose_operation`` yet.
-#: Every entry is work for the gating step of Phase 4: convert the tool (see
-#: SAFETY.md) and delete its entry here.  A converted tool that is still listed
-#: fails the suite, as does a stub that was removed.
-PENDING_GATING: dict[str, str] = {
-    "redeploy_project": "brief 4.2 / review finding 6: recreates containers without confirmation",
-    "redeploy_container": "brief 4.2 / review finding 6",
-    "update_container": "brief 4.2 / review finding 6",
-    "update_project_services": "rewrites the compose file and recreates services (Phase 3 review fix 3)",
-    "delete_volume_file": "stub that sends nothing; Phase 6 removes it",
 }
 
 #: ``destructive`` rows that are deliberately not gated.
@@ -107,6 +95,15 @@ def test_every_tool_has_a_title_and_all_four_hints_from_its_row(name: str) -> No
     wire = tool.to_mcp_tool().model_dump(exclude_none=True, by_alias=True)
     assert wire["title"] == spec.title
     assert set(wire["annotations"]) == {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
+
+
+def test_the_documented_table_is_the_table() -> None:
+    """``docs/tool-classification.md`` is generated from the table; a changed row must be regenerated, not hand-edited."""
+    document = Path(__file__).resolve().parents[1] / "docs" / "tool-classification.md"
+    assert document.read_text(encoding="utf-8") == safety.classification_document(), safety.classification_document.__doc__
+    assert f"| `remove_volume` | {TOOLS['remove_volume'].title} | destructive | yes | no | yes | yes |" in document.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_titles_are_unique() -> None:
@@ -163,9 +160,10 @@ def test_every_destructive_tool_is_gated() -> None:
     assert ungated == sorted(UNGATED_DESTRUCTIVE)
 
 
-def test_pending_gating_only_names_gated_rows() -> None:
-    stale = sorted(name for name in PENDING_GATING if name not in TOOLS or not TOOLS[name].gated)
-    assert stale == [], "PENDING_GATING names tools that are gone or not marked gated"
+def test_writes_that_are_gated_are_the_documented_ones() -> None:
+    """A ``write`` row is gated only for a reason; the reasons are in NOTES.md ("Phase 4 core", "Phase 4 — integration")."""
+    gated_writes = sorted(name for name, spec in TOOLS.items() if spec.cls is ToolClass.WRITE and spec.gated)
+    assert gated_writes == ["deploy_project", "restart_project", "start_all_containers", "start_stopped_containers"]
 
 
 # ── the 30 tools of the Hermes deployment ──────────────────────────────
@@ -223,8 +221,8 @@ async def test_row_matches_the_requests_the_tool_sends(
     if "DELETE" in methods:
         assert spec.cls is ToolClass.DESTRUCTIVE, f"{tool_name} sends DELETE but is classified {spec.cls.value}"
 
-    if tool_name in PENDING_GATING:
-        assert not proposed, f"{tool_name} asks for confirmation now: delete its PENDING_GATING entry"
-    elif tool_name != "confirm_operation":
+    if tool_name in NO_REQUEST_TOOLS:
+        assert not proposed and not httpx_mock.get_requests(), f"{tool_name} is listed as sending nothing"
+    else:
         did = "proposed" if proposed else "did not propose"
         assert proposed == spec.gated, f"{tool_name}: table says gated={spec.gated}, the tool {did}"

@@ -62,6 +62,17 @@ OTHER_LIST_READERS: dict[str, str] = {
     "projects_with_updates": "a task tool: the first page (at most 100) of compact projects, has_more and a hint to list_projects",
     "get_image_history": "one record per image layer: bounded by the image, and by the response budget",
     "search_images": "registry search results (the request is known drift, Phase 6); bounded by the response budget only",
+    "prune_images": "a preview: the count, at most 10 compact images and a size; reads at most 500 records",
+    "prune_system": "a preview: per category a count, at most 10 compact items and a size; reads at most 500 records",
+    "start_all_containers": "a preview for the confirmation: the count and at most 10 container names",
+    "start_stopped_containers": "a preview for the confirmation: the count and at most 10 container names",
+    "stop_all_containers": "a preview for the confirmation: the count and at most 10 container names",
+    "prune_volumes": "a preview: the count, at most 10 volume names with sizes and a total; reads at most 500 records",
+    "prune_networks": "a preview: the count and at most 20 compact networks; reads at most 500 records",
+    "remove_volume": "a preview for the confirmation: one optional page of 100 containers, only to name the volume's users (at most 10)",
+    "restore_volume_backup": "a preview for the confirmation: looks the backup up by id (at most 20 records) and shows that one item",
+    "clear_activity_history": "a count: one record with includeTotal, only the total is used",
+    "delete_webhook": "a preview for the confirmation: the unpaginated webhook list, of which the one compact item with the id is shown",
 }
 
 #: Longest allowed description of a list tool (characters).

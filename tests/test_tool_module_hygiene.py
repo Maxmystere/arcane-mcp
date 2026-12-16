@@ -48,13 +48,8 @@ PATH_BUILDERS = {"agent_path", "agent_collection_path", "api_path"}
 #: Helpers whose second positional argument is the request path ...
 PATH_SECOND = {"api_request", "try_api_request"}
 #: ... and whose first is.
-PATH_FIRST = {"fetch_list", "fetch_events"}
-HELPERS = (
-    PATH_BUILDERS
-    | PATH_SECOND
-    | PATH_FIRST
-    | {"propose_operation", "resolve_project", "lookup_project", "resolve_image_id", "resolve_container_id"}
-)
+PATH_FIRST = {"fetch_list", "fetch_events", "scan"}
+HELPERS = PATH_BUILDERS | PATH_SECOND | PATH_FIRST | {"propose_operation", "resolve_project", "lookup_project", "resolve_image_id"}
 FORBIDDEN_NAMES = {
     "httpx",
     "require_client",

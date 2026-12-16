@@ -180,7 +180,7 @@ async def test_endpoint_xor_executor_and_known_encoding() -> None:
 
 @pytest.mark.asyncio
 async def test_proposal_shape_in_token_mode(mcp: FastMCP, httpx_mock: Any) -> None:
-    proposal = await call_tool(mcp, "remove_volume", name="data")
+    proposal = await call_tool(mcp, "delete_volume_backup", backup_id="data")
     assert set(proposal) == {
         "status",
         "confirmation_token",
@@ -192,7 +192,7 @@ async def test_proposal_shape_in_token_mode(mcp: FastMCP, httpx_mock: Any) -> No
         "next_step",
     }
     assert proposal["status"] == "confirmation_required" and proposal["expires_in_seconds"] == 120
-    assert proposal["action"] == "remove_volume" and proposal["target"] == "volume:data"
+    assert proposal["action"] == "delete_volume_backup" and proposal["target"] == "backup:data"
     assert proposal["classification"] == "destructive"
     assert "cannot be undone" in proposal["warning"]
     assert "confirm_operation(token=" in proposal["next_step"] and "not an approval by the user" in proposal["next_step"]
@@ -201,8 +201,14 @@ async def test_proposal_shape_in_token_mode(mcp: FastMCP, httpx_mock: Any) -> No
 
 
 @pytest.mark.asyncio
-async def test_write_class_gated_tool_says_what_it_is(mcp: FastMCP) -> None:
-    proposal = await call_tool(mcp, "start_all_containers")
+async def test_write_class_gated_tool_says_what_it_is() -> None:
+    """The default warning of a gated ``write`` row (the tool itself adds a preview and its own text)."""
+    proposal = await propose_operation(
+        action="start_all_containers",
+        target="system:0",
+        endpoint="/api/agents/0/system/containers",
+        params={"action": "startall"},
+    )
     assert proposal["classification"] == "write"
     assert proposal["warning"] == "This changes running state for everything it targets."
 
@@ -252,10 +258,10 @@ async def test_stored_operation_is_what_was_proposed() -> None:
 @pytest.mark.asyncio
 async def test_confirm_runs_the_stored_request_once(ops_mcp: FastMCP, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="DELETE", json={"success": True})
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert result == {"success": True}
-    assert [(r.method, r.url.path) for r in httpx_mock.get_requests()] == [("DELETE", "/api/agents/0/volumes/data")]
+    assert [(r.method, r.url.path) for r in httpx_mock.get_requests()] == [("DELETE", "/api/agents/0/volumes/backups/data")]
 
     error = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])  # reuse
     assert error.startswith("confirm_operation failed: Invalid, used or expired confirmation token; nothing was executed.")
@@ -265,7 +271,7 @@ async def test_confirm_runs_the_stored_request_once(ops_mcp: FastMCP, httpx_mock
 
 @pytest.mark.asyncio
 async def test_confirm_with_a_wrong_token_executes_nothing(ops_mcp: FastMCP, httpx_mock: Any) -> None:
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     wrong = proposal["confirmation_token"][::-1]
     error = await call_tool_error(ops_mcp, "confirm_operation", token=wrong)
     assert "nothing was executed" in error
@@ -276,7 +282,7 @@ async def test_confirm_with_a_wrong_token_executes_nothing(ops_mcp: FastMCP, htt
 
 @pytest.mark.asyncio
 async def test_confirm_with_an_expired_token_executes_nothing(ops_mcp: FastMCP, httpx_mock: Any, now: list[float]) -> None:
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     now[0] += 121
     error = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "expired confirmation token" in error and "120 seconds" in error
@@ -295,16 +301,16 @@ async def test_confirm_operation_takes_only_the_token(ops_mcp: FastMCP) -> None:
 
 @pytest.mark.asyncio
 async def test_get_operation_status(ops_mcp: FastMCP, now: list[float]) -> None:
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     now[0] += 20
     status = await call_tool(ops_mcp, "get_operation_status", token=proposal["confirmation_token"])
     assert status == {
         "valid": True,
         "expires_in_seconds": 100,
-        "action": "remove_volume",
-        "target": "volume:data",
+        "action": "delete_volume_backup",
+        "target": "backup:data",
         "classification": "destructive",
-        "request": "DELETE /api/agents/0/volumes/data?force=false",
+        "request": "DELETE /api/agents/0/volumes/backups/data",
     }
     assert (await call_tool(ops_mcp, "get_operation_status", token="nope"))["valid"] is False
     assert get_token_store().peek(proposal["confirmation_token"]) is not None  # looking is not using
@@ -317,11 +323,11 @@ async def test_get_operation_status(ops_mcp: FastMCP, now: list[float]) -> None:
 async def test_multipart_operation_is_sent_as_multipart(ops_mcp: FastMCP, httpx_mock: Any) -> None:
     """Project create is multipart-only: a JSON body would be a 422."""
     httpx_mock.add_response(url=f"{BASE}/projects", method="POST", json={"success": True, "data": {"id": "p1"}})
-    proposal = await call_tool(ops_mcp, "deploy_project", compose_content="services: {}\n", project_name="demo")
+    proposal = await call_tool(ops_mcp, "deploy_project", compose_content="services: {a: {image: x}}\n", project_name="demo")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     request = httpx_mock.get_requests()[0]
     parts = parse_multipart(request)
-    assert json.loads(parts["project"]) == {"name": "demo", "composeContent": "services: {}\n"}
+    assert json.loads(parts["project"]) == {"name": "demo", "composeContent": "services: {a: {image: x}}\n"}
     assert json.loads(parts["manifest"]) == {"fileChanges": []}
 
 
@@ -364,7 +370,7 @@ async def test_stream_operation_is_parsed_and_its_failure_is_an_error(ops_mcp: F
 @pytest.mark.asyncio
 async def test_token_flow_writes_proposed_approved_result(ops_mcp: FastMCP, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="DELETE", json={"success": True})
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
 
     proposed, approved, result = audit_entries()
@@ -372,13 +378,13 @@ async def test_token_flow_writes_proposed_approved_result(ops_mcp: FastMCP, http
     assert len({proposed["op"], approved["op"], result["op"]}) == 1  # one operation
     for entry in (proposed, approved, result):
         assert (entry["action"], entry["target"], entry["env_id"], entry["classification"]) == (
-            "remove_volume",
-            "volume:data",
+            "delete_volume_backup",
+            "backup:data",
             "0",
             "destructive",
         )
         assert entry["mode"] == "token"
-    assert proposed["request"] == "DELETE /api/agents/0/volumes/data?force=false"
+    assert proposed["request"] == "DELETE /api/agents/0/volumes/backups/data"
     assert approved["approved_by"] == "agent (confirm_operation)"
     assert result["success"] is True and isinstance(result["duration_ms"], int) and result["result"] == {"success": True}
     # the confirmation token itself is never logged
@@ -394,12 +400,12 @@ async def test_failed_operation_is_audited_with_its_error_and_duration(ops_mcp: 
         return httpx.Response(409, json={"detail": "volume is in use"})
 
     httpx_mock.add_callback(conflict)
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     error = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert error.startswith("remove_volume failed: DELETE /api/agents/0/volumes/data failed: HTTP 409: volume is in use.")
+    assert error.startswith("delete_volume_backup failed: DELETE /api/agents/0/volumes/backups/data failed: HTTP 409: volume is in use.")
     result = audit_entries("operation_result")[-1]
     assert result["success"] is False and result["duration_ms"] == 250
-    assert result["error"] == "DELETE /api/agents/0/volumes/data failed: HTTP 409: volume is in use."
+    assert result["error"] == "DELETE /api/agents/0/volumes/backups/data failed: HTTP 409: volume is in use."
 
 
 @pytest.mark.asyncio
@@ -430,7 +436,7 @@ async def test_agent_token_never_reaches_the_audit_log_or_the_proposal(ops_mcp: 
     httpx_mock.add_response(method="POST", json={"success": True})
     httpx_mock.add_response(method="DELETE", json={"success": True})
     await call_tool(ops_mcp, "start_container", container="web", agent_token="agt-secret-1")  # ungated write
-    proposal = await call_tool(ops_mcp, "remove_volume", name="data", agent_token="agt-secret-2")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data", agent_token="agt-secret-2")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert httpx_mock.get_requests()[-1].headers["X-Arcane-Agent-Token"] == "agt-secret-2"  # still sent to Arcane
     assert "agt-secret" not in json.dumps(audit_entries()) and "agt-secret" not in json.dumps(proposal)
@@ -463,7 +469,7 @@ async def test_failed_ungated_write_is_audited_too(mcp: FastMCP, httpx_mock: Any
 
 @pytest.mark.asyncio
 async def test_reads_and_dry_runs_are_not_audited(ops_mcp: FastMCP, httpx_mock: Any) -> None:
-    httpx_mock.add_response(json={"success": True, "data": {"running": 1}})
+    httpx_mock.add_response(json={"success": True, "data": {"running": 1}}, is_reusable=True)  # the dry run reads the image list
     await call_tool(ops_mcp, "get_container_counts")
     await call_tool(ops_mcp, "prune_images", dry_run=True)
     await call_tool(ops_mcp, "read_audit_log")
@@ -472,7 +478,7 @@ async def test_reads_and_dry_runs_are_not_audited(ops_mcp: FastMCP, httpx_mock: 
 
 @pytest.mark.asyncio
 async def test_gated_tool_is_audited_once_not_also_as_direct(ops_mcp: FastMCP) -> None:
-    await call_tool(ops_mcp, "remove_volume", name="data")
+    await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     assert [(entry["event"], entry["mode"]) for entry in audit_entries()] == [("operation_proposed", "token")]
 
 
@@ -517,12 +523,12 @@ async def test_read_audit_log_returns_the_newest_entries(ops_mcp: FastMCP, httpx
     httpx_mock.add_response(method="POST", json={"success": True}, is_reusable=True)
     for index in range(6):
         await call_tool(ops_mcp, "start_container", container=f"c{index}")
-    await call_tool(ops_mcp, "remove_volume", name="data")
+    await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     result = await call_tool(ops_mcp, "read_audit_log", lines=3)
     assert result["returned"] == 3 and result["log"].endswith("audit.log")
     assert [entry.get("arguments", {}).get("container") for entry in result["items"]] == ["c4", "c5", None]
     proposed = await call_tool(ops_mcp, "read_audit_log", lines=50, event_type="operation_proposed")
-    assert proposed["returned"] == 1 and proposed["items"][0]["action"] == "remove_volume"
+    assert proposed["returned"] == 1 and proposed["items"][0]["action"] == "delete_volume_backup"
     assert "lines must be" in await call_tool_error(ops_mcp, "read_audit_log", lines=0)
 
 
@@ -534,7 +540,7 @@ async def test_read_audit_log_says_when_the_log_goes_to_stderr(
 
     monkeypatch.setenv(audit.ENV_VAR, "stderr")
     audit.reset_audit_log()
-    await call_tool(ops_mcp, "remove_volume", name="data")
+    await call_tool(ops_mcp, "delete_volume_backup", backup_id="data")
     result = await call_tool(ops_mcp, "read_audit_log")
     assert result["log"] == "stderr" and result["items"] == [] and "standard error" in result["note"]
     captured = capsys.readouterr()

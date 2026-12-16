@@ -55,6 +55,9 @@ ARG_OVERRIDES: dict[str, dict[str, Any]] = {
     # `since` must parse as a timestamp and only works with the newest-first order.
     "list_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
     "get_environment_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
+    # The compose file is parsed before anything is proposed: it must be a compose file.
+    "deploy_project": {"compose_content": "services:\n  app:\n    image: dummy-image\n"},
+    "update_project": {"compose_content": "services:\n  app:\n    image: dummy-image\n"},
 }
 
 #: Tools that send no HTTP request at all, with the reason.
@@ -108,21 +111,6 @@ KNOWN_DRIFT: dict[str, dict[str, str]] = {
     "create_container": {
         "body-type:env": "Container.env/environment is an array of KEY=VALUE strings, not one string (review finding 10)",
         "body-type:labels": "Container.labels is an object {key: value}, not a string (review finding 10)",
-    },
-    # The Go decoder still tolerates the legacy booleans, but Huma validates the
-    # published schema (objects) before decoding, so a 422 is expected.
-    "prune_system": {
-        "body-type:containers": "PruneAllRequest.containers is an object {mode: none|stopped|olderThan, until}, not a boolean",
-        "body-type:images": "PruneAllRequest.images is an object {mode: none|dangling|all|olderThan, until}, not a boolean",
-        "body-type:volumes": "PruneAllRequest.volumes is an object {mode: none|anonymous|all}, not a boolean",
-        "body-type:networks": "PruneAllRequest.networks is an object {mode: none|unused|olderThan, until}, not a boolean",
-        "body-type:buildCache": "PruneAllRequest.buildCache is an object {mode: none|unused|all|olderThan, until}, not a boolean",
-    },
-    "remove_image": {
-        "body-unexpected": "DELETE /agents/{id}/images/{imageId} has no request body; 'force' must be a query param (currently ignored)",
-    },
-    "update_container": {
-        "body-unexpected": "POST .../containers/{containerId}/update takes no request body, only ?async= (the '{}' sent is harmless noise)",
     },
 }
 

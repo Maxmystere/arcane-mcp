@@ -80,16 +80,16 @@ async def test_elicit_is_the_default_and_runs_on_yes_in_the_same_call(monkeypatc
     httpx_mock.add_response(method="DELETE", json=OK)
     user = User("yes")
     async with Client(server(monkeypatch, None), elicitation_handler=user) as session:
-        result = await session.call_tool("remove_volume", {"name": "data"})
+        result = await session.call_tool("delete_volume_backup", {"backup_id": "data"})
     assert result.data == OK
-    assert [(r.method, r.url.path) for r in httpx_mock.get_requests()] == [("DELETE", "/api/agents/0/volumes/data")]
+    assert [(r.method, r.url.path) for r in httpx_mock.get_requests()] == [("DELETE", "/api/agents/0/volumes/backups/data")]
     assert len(get_token_store()) == 0  # no token was needed
 
     (message,) = user.messages
     assert message.splitlines()[:3] == [
-        "Arcane: Remove volume (remove_volume)",
-        "Target: volume:data in environment 0",
-        "Request: DELETE /api/agents/0/volumes/data?force=false",
+        "Arcane: Delete volume backup (delete_volume_backup)",
+        "Target: backup:data in environment 0",
+        "Request: DELETE /api/agents/0/volumes/backups/data",
     ]
     assert "cannot be undone" in message and message.endswith("Run it?")
     assert user.schemas[0]["properties"]["value"]["enum"] == ["yes", "no"]
@@ -104,13 +104,13 @@ async def test_elicit_no_means_nothing_happens(monkeypatch: pytest.MonkeyPatch, 
     """Decline, cancel, and an accepted form that says "no" all leave Arcane untouched."""
     user = User(answer)
     async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
-        result = await session.call_tool("remove_volume", {"name": "data"}, raise_on_error=False)
+        result = await session.call_tool("delete_volume_backup", {"backup_id": "data"}, raise_on_error=False)
     assert result.is_error is False
     assert result.data == {
         "status": status,
         "executed": False,
-        "action": "remove_volume",
-        "target": "volume:data",
+        "action": "delete_volume_backup",
+        "target": "backup:data",
         "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
     }
     assert httpx_mock.get_requests() == [] and len(get_token_store()) == 0  # and no token to confirm it anyway
@@ -124,7 +124,7 @@ async def test_elicit_falls_back_to_the_token_flow_for_a_client_without_elicitat
 ) -> None:
     httpx_mock.add_response(method="DELETE", json=OK)
     async with Client(server(monkeypatch, "elicit")) as session:  # no elicitation_handler: capability not advertised
-        proposal = (await session.call_tool("remove_volume", {"name": "data"})).data
+        proposal = (await session.call_tool("delete_volume_backup", {"backup_id": "data"})).data
         assert proposal["status"] == "confirmation_required" and proposal["note"] == FALLBACK_NOTE
         assert httpx_mock.get_requests() == []
         result = await session.call_tool("confirm_operation", {"token": proposal["confirmation_token"]})
@@ -141,7 +141,7 @@ async def test_elicit_falls_back_to_the_token_flow_for_a_client_without_elicitat
 async def test_elicit_falls_back_when_the_client_advertises_elicitation_but_fails(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
     user = User("error")
     async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
-        proposal = (await session.call_tool("remove_volume", {"name": "data"})).data
+        proposal = (await session.call_tool("delete_volume_backup", {"backup_id": "data"})).data
     assert len(user.messages) == 1
     assert proposal["status"] == "confirmation_required" and proposal["note"] == FALLBACK_NOTE
     assert httpx_mock.get_requests() == []
@@ -150,7 +150,7 @@ async def test_elicit_falls_back_when_the_client_advertises_elicitation_but_fail
 @pytest.mark.asyncio
 async def test_elicit_without_an_mcp_session_falls_back_too(monkeypatch: pytest.MonkeyPatch) -> None:
     """``mcp.call_tool`` on the server object (the test helpers, embedding code): nobody can be asked."""
-    proposal = await call_tool(server(monkeypatch, "elicit"), "remove_volume", name="data")
+    proposal = await call_tool(server(monkeypatch, "elicit"), "delete_volume_backup", backup_id="data")
     assert proposal["status"] == "confirmation_required" and proposal["note"] == FALLBACK_NOTE
 
 
@@ -158,9 +158,11 @@ async def test_elicit_without_an_mcp_session_falls_back_too(monkeypatch: pytest.
 async def test_elicit_failure_after_yes_is_an_mcp_error_and_audited(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="DELETE", status_code=409, json={"detail": "volume is in use"})
     async with Client(server(monkeypatch, "elicit"), elicitation_handler=User("yes")) as session:
-        result = await session.call_tool("remove_volume", {"name": "data"}, raise_on_error=False)
+        result = await session.call_tool("delete_volume_backup", {"backup_id": "data"}, raise_on_error=False)
     assert result.is_error is True
-    assert result.content[0].text.startswith("remove_volume failed: DELETE /api/agents/0/volumes/data failed: HTTP 409: volume is in use.")
+    assert result.content[0].text.startswith(
+        "delete_volume_backup failed: DELETE /api/agents/0/volumes/backups/data failed: HTTP 409: volume is in use."
+    )
     assert audit_entries()[-1]["event"] == "operation_result" and audit_entries()[-1]["success"] is False
 
 
@@ -231,7 +233,7 @@ async def test_token_mode_never_asks_even_if_the_client_could_be_asked(monkeypat
     httpx_mock.add_response(method="DELETE", json=OK)
     user = User("yes")
     async with Client(server(monkeypatch, "token"), elicitation_handler=user) as session:
-        proposal = (await session.call_tool("remove_volume", {"name": "data"})).data
+        proposal = (await session.call_tool("delete_volume_backup", {"backup_id": "data"})).data
         assert proposal["status"] == "confirmation_required" and "note" not in proposal
         assert httpx_mock.get_requests() == [] and user.messages == []
         assert (await session.call_tool("confirm_operation", {"token": proposal["confirmation_token"]})).data == OK
@@ -250,20 +252,20 @@ async def test_none_mode_runs_at_once_and_is_still_audited(monkeypatch: pytest.M
     httpx_mock.add_response(method="DELETE", json=OK)
     user = User("no")
     async with Client(server(monkeypatch, "none"), elicitation_handler=user) as session:
-        result = await session.call_tool("remove_volume", {"name": "data"})
+        result = await session.call_tool("delete_volume_backup", {"backup_id": "data"})
     assert result.data == OK and user.messages == []
     assert len(httpx_mock.get_requests()) == 1 and len(get_token_store()) == 0
     proposed, done = audit_entries()
     assert (proposed["event"], done["event"]) == ("operation_proposed", "operation_result")
     assert proposed["mode"] == done["mode"] == "none" and proposed["op"] == done["op"]
-    assert proposed["request"] == "DELETE /api/agents/0/volumes/data?force=false" and done["success"] is True
+    assert proposed["request"] == "DELETE /api/agents/0/volumes/backups/data" and done["success"] is True
 
 
 @pytest.mark.asyncio
 async def test_none_mode_failure_is_an_mcp_error(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="DELETE", status_code=500, text="boom")
-    error = await call_tool_error(server(monkeypatch, "none"), "remove_volume", name="data")
-    assert error.startswith("remove_volume failed: DELETE /api/agents/0/volumes/data failed: HTTP 500: boom.")
+    error = await call_tool_error(server(monkeypatch, "none"), "delete_volume_backup", backup_id="data")
+    assert error.startswith("delete_volume_backup failed: DELETE /api/agents/0/volumes/backups/data failed: HTTP 500: boom.")
     assert [entry["success"] for entry in audit_entries("operation_result")] == [False]
     assert len(httpx_mock.get_requests()) == 1  # not retried
 
