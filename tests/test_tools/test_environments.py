@@ -147,8 +147,7 @@ async def test_get_environment(mcp: Any, httpx_mock: Any) -> None:
         json={"id": "0", "name": "local"},
     )
     result = await call_tool(mcp, "get_environment", env_id="0")
-    assert result["classification"] == "credential_sensitive"
-    assert "warning" in result
+    assert result["secrets_redacted"] == 0 and "classification" not in result
     assert result["data"]["id"] == "0"
 
 

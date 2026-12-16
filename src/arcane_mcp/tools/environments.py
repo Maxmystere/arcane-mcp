@@ -16,7 +16,7 @@ from pydantic import Field
 
 from ..client import agent_collection_path, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick
-from ..safety import propose_operation, sensitive_result, tool
+from ..safety import masked_result, propose_operation, tool
 
 
 def _environment_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -53,9 +53,8 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def get_environment(env_id: str) -> Any:
-        """Get details of one environment (agent) by ID."""
-        result = await api_request("GET", agent_path(env_id))
-        return sensitive_result(result)
+        """Get details of one environment (agent) by ID. Secret-looking values are redacted."""
+        return masked_result(await api_request("GET", agent_path(env_id)))
 
     @tool(mcp)
     async def create_environment(name: str, api_url: str, agent_token: str) -> Any:
@@ -80,7 +79,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def remove_environment(env_id: str) -> Any:
-        """Remove an environment (agent). Requires confirmation via confirmation_token."""
+        """Remove an environment (agent) from Arcane; its Docker host is not touched. Asks for confirmation."""
         return await propose_operation(
             action="remove_environment",
             target=env_id,
@@ -88,4 +87,6 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             env_id=env_id,
             agent_token=None,
+            warning=f"Destructive: removes environment {env_id} from Arcane. Its containers keep running, but Arcane (and this "
+            "server) can no longer manage that host until it is registered again.",
         )
