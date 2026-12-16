@@ -170,9 +170,19 @@ def register(mcp: FastMCP) -> None:
   `ref = await resolve_project(project, env_id, agent_token)`; use `ref.id` in the path. A failed
   or ambiguous resolution is an `{"error", "candidates", "hint"}` result and nothing else is sent.
   Never shorten or guess a project id; Arcane has no name prefix rule.
+  A tool that **changes** a project passes `fresh=True` (the 60 s cache serves reads only); a gated
+  tool that sends no GET of its own also passes `verify=True` (a UUID is checked, so an unknown one
+  gets no token). `confirm_operation` clears the cache after everything it executes.
 - **Response size budget:** `@handle_api_errors` shortens any result above
   `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000; `0` disables) and marks it `truncated` with a
   `hint`; the server also installs `budget.ResponseBudgetMiddleware` for tools without the decorator.
+  Lists lose items, long strings keep head and tail, big dicts lose trailing keys
+  (`"...": "N more keys omitted"`); `confirmation_token` / `operation_hash` are never cut. The budget
+  is per representation (text block and `structuredContent` each).
+- **Streams:** `api_request(..., stream=True)` reports `success: false, incomplete: true` for a body
+  that ends without `{"done": true}` or an error line — never treat "no error" as success.
+- **Long executors** call `safety.report_progress(message)`; `confirm_operation` forwards it as MCP
+  progress notifications.
 - **Multi-step gated operations** register an executor (`safety.register_executor`, see
   `workflows.py`) and call `propose_operation(executor=..., executor_args=...)` — one
   confirmation for all steps.

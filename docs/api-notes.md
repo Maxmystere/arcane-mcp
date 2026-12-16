@@ -247,7 +247,39 @@ redeploy continues), so "update images" = one `deploy?action=redeploy` call; a
 separate `pull` first is only needed to fail fast on pull errors.
 
 `DELETE /agents/{id}/projects/{projectId}` takes an optional body
-`{removeFiles, removeVolumes}`. `DELETE /agents/{id}/containers/{containerId}`
+`{removeFiles, removeVolumes}`. **Without a body `removeFiles` defaults to `true`**
+(`backend/internal/project/handler.go` `DestroyProject`:
+`mo.PointerToOption(kit.FromPtr(input.Body).RemoveFiles).OrElse(true)`), and
+`DestroyProject` then removes the whole project directory
+(`project/service.go:1843-1848`, `RemoveAll` on the project path) after compose
+down; `removeVolumes` defaults to `false`. A client that wants to keep the files
+must send `{"removeFiles": false}`.
+
+`POST /agents/{id}/projects/{projectId}?action=updateservices` is **not** "re-apply
+the compose file": the handler (`handler.go:466-481`) calls
+`UpdateProjectServices(..., ServiceUpdateOptions{Services, DiscoverTags: true})`,
+which looks up newer image tags (`updates.ImageChanges`), **writes them into the
+compose file** (`saveProjectServiceImages`, `service.go:1194-1207`) and then pulls
+and recreates the services (activity type `auto_update`). Optional query parameter
+`services` (`query:"services,explode"`, repeated) limits it to some services.
+
+Image update types (`backend/internal/imageupdate/model.go:65-68`): `digest` (same
+tag, new image), `tag` (a newer tag exists), `local`, `not_pulled`. A successful
+pull clears `hasUpdate` only for `digest` records
+(`image/service.go:589` -> `imageupdate/service.go:963-1040`
+`MarkImageRefUpToDateAfterPull`); a `tag` update needs `updateservices`.
+
+Untracked compose projects: `GET /projects?updates=has_update` appends rows for
+compose projects Arcane found on the host but does not manage, with
+`id: "compose:<name>"` and `isDiscovered: true`
+(`project/children/listing/service.go:474-486`). That value is not a project ID
+(`GET /projects/compose:x` is a 404); only the updater accepts it
+(`updater/service.go:452`, `resourceIds` of `POST /updater/run`).
+
+Project `status` (`project/children/listing/service.go:148-173` `ProjectStatus`):
+`running` only when **every** runtime service is `running`/`up`; `partially running`
+when some are (a one-shot service that exited keeps a project there for good);
+otherwise `stopped` or `unknown`. `DELETE /agents/{id}/containers/{containerId}`
 takes `force` and `volumes` as query params. `DELETE /agents/{id}/images/{imageId}`
 takes `force` as a query param and **no body**.
 

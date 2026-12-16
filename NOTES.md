@@ -481,7 +481,7 @@ are converted afterwards with the same helpers (recipe:
 | `budget.py` | `ResponseBudgetMiddleware`, `install_response_budget(server)` | the same for tools without `@handle_api_errors` |
 | `listing.py` | `fetch_list(path, params=, limit=, start=, compact=, detail=, include_total=, paginated=, ...)` | the one list helper; returns `{total, returned, start, limit, has_more, [next_start], items}` |
 | `listing.py` | `pick`, `nested`, `short_id`, `clip`, `clean_params` | building blocks for compact projectors |
-| `resolve.py` | `resolve_project(ref, env_id)`, `lookup_project`, `suggest_projects`, `project_summary`, `clear_cache`, `clock` | project name or UUID -> `ProjectRef(id, name, matched)` |
+| `resolve.py` | `resolve_project(ref, env_id)`, `lookup_project`, `rank_suggestions`, `check_reference`, `project_summary`, `clear_cache`, `clock` | project name or UUID -> `ProjectRef(id, name, matched)` |
 | `client.py` | `ToolResultError`, `try_api_request` | an exception that carries its tool result; an optional request that returns `(body, error)` |
 | `safety.py` | `register_executor`, `get_executor`, `run_executor`; `propose_operation(executor=, executor_args=)` | named multi-step operations behind one confirmation |
 | `workflows.py` | `run_update_project_images`, `update_timeout()`, `poll_interval()`, `sleep`, `clock` | the pull -> redeploy -> poll executor |
@@ -568,12 +568,11 @@ list tools at this point; it is deleted in the integration step below.
   lookup (keeps `tests/test_path_traversal.py` meaningful for `project`).
   A name is only ever sent as a query value.
 * Cache: 60 s per `(env_id, ref)`, successes only, monotonic clock
-  (`resolve.clock`). `deploy_project`, `remove_project` and a renaming
-  `update_project` clear the whole cache when they are *proposed*. A project
-  deleted and recreated under the same name by someone else within 60 s would
-  give a 404 on the stale id until the entry expires.
-* Rows without an `id` (untracked `isDiscovered` compose projects) are never
-  candidates.
+  (`resolve.clock`). *Corrected in "Phase 3 review fixes" below:* the cache is
+  cleared when a confirmed operation **executes** (not when it is proposed),
+  and tools that change a project never read it.
+* Untracked `isDiscovered` compose projects (ID `compose:<name>` in v3.1.1 —
+  not an empty ID as first assumed, see the review fixes) are never candidates.
 
 ### `update_project_images` — decisions
 
@@ -596,11 +595,13 @@ list tools at this point; it is deleted in the integration step below.
   else. `POST /updater/projects/{id}/check` (forces a registry re-check) is
   **not** called; if Arcane keeps reporting `hasUpdate: true` after the
   redeploy, the run ends as a timeout with `final_status: running`,
-  `update_pending: true` — reported, not papered over. Whether Arcane clears
-  the flag by itself after a redeploy could not be observed (no live server).
+  `update_pending: true` — reported, not papered over. *Answered from the Go
+  source in "Phase 3 review fixes" below:* a successful pull clears the flag
+  for digest updates (`image/service.go:589` ->
+  `imageupdate.MarkImageRefUpToDateAfterPull`).
 * Done = `status == "running"` and `updateInfo.hasUpdate` is not true.
-  `partially running` (e.g. a one-shot service that exits by design) therefore
-  ends as a timeout.
+  *Changed in the review fixes:* a project that was `partially running` before
+  and has the same services down afterwards counts as settled.
 * `ARCANE_MCP_UPDATE_TIMEOUT` (default 300 s) and
   `ARCANE_MCP_UPDATE_POLL_INTERVAL` (default 5 s; not in the brief).
   `workflows.sleep` / `workflows.clock` are module attributes that the autouse
@@ -911,6 +912,58 @@ of the tool result, and of `confirm_operation` for gated tools, must be
   the complete image ID; event order without `sort`; sort column names; the
   comma-separated `status` / `severity` values; the 500-message cap.
 
+## Phase 3 review fixes (after two adversarial reviews)
+
+Every finding was re-checked against the code, the saved spec and the Arcane
+v3.1.1 Go source before it was touched. All 19 were real (two were reported by
+both reviewers).
+
+### Fixed
+
+| # | Finding | What changed | Regression test |
+|---|---|---|---|
+| 1 | Resolve cache cleared at *proposal*, not execution: after two renames a name acted on the wrong project | `confirm_operation` clears the cache after everything it runs (success or failure). Tools that change a project resolve with `fresh=True` (never read the cache), so a rename in the Arcane UI / GitOps within 60 s cannot misdirect a write either. The proposal-time `clear_cache()` calls are gone. | `test_projects.py::test_rename_confirmed_after_a_lookup_does_not_leave_the_old_name_cached`, `::test_mutating_tool_never_trusts_a_cached_name`, `::test_failed_confirmed_operation_clears_the_cache_too` |
+| 2 | `remove_project` deleted the project directory by default | Verified: `project/handler.go` DestroyProject, `RemoveFiles ... .OrElse(true)`; `service.go:1843` `RemoveAll`. New `remove_files=False` / `remove_volumes=False`; the body `{removeFiles, removeVolumes}` is **always** sent; the warning names the project and says what is deleted or kept. | `::test_remove_project_always_sends_remove_files_false_by_default`, `::test_remove_project_deleting_files_and_volumes_is_explicit_and_spelled_out`, `::test_remove_project_body_fields_are_in_the_spec` |
+| 3 | `update_project_services` misdescribed | Verified: `handler.go:466-481` -> `UpdateProjectServices(DiscoverTags: true)` -> `ImageChanges` + `saveProjectServiceImages` (rewrites the compose file), then pull + recreate. Docstring rewritten; optional `services` list (`query:"services,explode"`). **Gating is Phase 4** (see open issues). `update_project_images` now reads `updateType`: `tag` updates are listed in the plan (`not_applied`) and in the result (`remaining_updates`) and are not waited for. | `::test_update_project_services_says_what_the_endpoint_does`, `::test_update_project_services_can_target_services`, `test_update_project_images.py::test_tag_updates_are_reported_not_waited_for` |
+| 4 | Lookups read only the first 100 rows | `_query` follows `pagination.hasNextPage` (10 pages = 1000 rows). If a lookup still is not exhausted, a single match is refused ("Too many projects match ...") instead of trusted. | `test_resolve.py::test_ambiguity_beyond_the_first_page_is_still_found`, `::test_single_match_is_not_trusted_when_the_lookup_could_not_be_read_completely` |
+| 5 | Untracked rows have ID `compose:<name>`, not `""` | Verified: `project/children/listing/service.go:480`. Fixtures corrected. `project_summary` shows such a row without `id` (`discoveredRef` + `note`), in `list_projects` too; a `compose:` reference is refused before any lookup, without fuzzy suggestions. | `test_resolve.py::test_compose_pseudo_id_is_refused_before_any_lookup`, `::test_project_summary_of_an_untracked_compose_project_has_no_id`, `test_project_lists.py::test_untracked_compose_reference_is_refused_without_fuzzy_suggestions` |
+| 6 | Upper-case UUID -> 404; UUID-shaped names; tokens for unknown UUIDs | UUIDs are lower-cased (`uuid.New().String()` is lower-case, `WHERE id = ?`). The gated tools without a GET of their own (`remove_project`, `update_project`, `project_down`, `restart_project`) resolve with `verify=True`: one `GET /projects/{id}`; a 404 falls back to the name lookup and ends in the usual `{error, candidates, hint}`. `find_project` does the same. Read tools still pass a UUID through (one request less; their own 404 is the answer). | `test_resolve.py::test_uppercase_uuid_is_lowercased`, `::test_verified_uuid_*`, `::test_project_named_like_a_uuid_is_found_by_name_when_verified`, `test_projects.py::test_gated_tool_with_an_unknown_uuid_gets_no_token` |
+| 7, 12 | No match for an exact `composeName` of a stopped project; case-insensitive names fail on PostgreSQL; the hint denied what the candidate showed | New last lookup tier `list-scan`: the project list (paged) is compared case-insensitively on `name` / `dirName` / `composeName`. One hit resolves, several are an ambiguity error. It replaces the separate suggestion request, so the request count on the not-found path is unchanged (4). `find_project` uses the same rows. A failing scan surfaces as that HTTP error instead of "no such project". | `test_resolve.py::test_stopped_project_is_found_by_its_compose_name_through_the_list_scan`, `::test_name_differing_in_case_resolves_when_search_is_case_sensitive`, `test_project_lists.py::test_find_project_finds_a_stopped_project_by_its_exact_compose_name` |
+| 8, 15 | A project with a one-shot service always timed out | Settled also when the status is `partially running`, was `partially running` before, and the same services are not running (`workflows._settled`). `ProjectStatus` verified in `project/children/listing/service.go:148-173`. | `test_update_project_images.py::test_project_with_a_one_shot_service_settles_as_partially_running`, `::test_partially_running_with_a_different_service_down_is_not_settled` |
+| 9 | Cut-off / empty / HTML 200 stream counted as success | `parse_stream_response`: a body with neither `{"done": true}` nor an error line is `success: false, incomplete: true` with an explanatory `error` (all stream tools). A single plain `{success, data}` document keeps its own verdict (volume backups answer with plain JSON). The workflow stops before the redeploy. | `test_streaming.py::test_stream_without_done_is_incomplete_not_a_success`, `::test_html_error_page_with_status_200_is_not_a_success`, `test_update_project_images.py::test_cut_off_pull_stream_is_not_a_success_and_nothing_is_redeployed` |
+| 10 | Over-budget proposal lost its `confirmation_token` | `confirmation_token` / `operation_hash` are never shortened; `action`, `target`, `classification` are never dropped; `_last_resort` carries them over. The plan itself is cut by the new dict trimming (`"...": "N more keys omitted"`). | `test_budget.py::test_oversized_proposal_keeps_its_confirmation_token` |
+| 11 | Dict-heavy results became a `preview` of cut-off JSON; a list page could point at itself forever | The generic shrinker now has four stages: long strings (> 256 chars), then trailing entries of the heaviest dicts / lists (marker with the count; `id` / `name` / `status` / `state` / `error` / `success` are kept), then the remaining strings > 64 chars, then top-level keys. 71-character digests are no longer mangled before anything else is tried. The "first item does not fit" case trims the item; should that ever fail, `next_start` skips it. | `test_budget.py::test_dict_heavy_inspect_result_stays_structured`, `::test_first_item_of_many_small_fields_is_trimmed_not_replaced_by_an_empty_page`, `::test_list_page_that_cannot_show_its_first_item_points_past_it` |
+| 13 | Shrinker was O(rounds x size) | Each round handles all the candidates it needs with one serialisation (estimates are conservative), at most 40 rounds per stage. 50,000 entries / 5.7 MB: about 0.1 s instead of about 60 s. | `test_budget.py::test_shrinking_many_small_fields_is_fast` |
+| 14 | `wait=False` / unreadable update state reported plain success; unbounded env values | New `verified` flag (true only when waited, settled and the update state was readable and clear). Unreadable state -> `update_pending: "unknown"` plus a note. `ARCANE_MCP_UPDATE_TIMEOUT` is clamped to 3600 s and rejects `inf` / `nan`; the poll interval is clamped to 1..60 s. `errors` are de-duplicated; httpx's "For more information check: https://developer.mozilla.org/..." suffix is cut from every HTTP error result (`client.error_result`). | `test_update_project_images.py::test_unreadable_update_state_is_reported_as_unknown_not_as_no_update`, `::test_update_timeout_env`, `::test_poll_interval_env_is_never_a_busy_loop`, `::test_wait_false_skips_polling` |
+| 16 | `confirm_operation` silent for minutes | Executors call `safety.report_progress()`; `confirm_operation` takes the FastMCP `Context` (not part of the schema) and forwards each line as an MCP progress notification (`Context.report_progress`, fastmcp 3.3.1 `server/context.py:389`). The proposal's `plan.duration` states the expected duration and names `wait=False`. | `test_update_project_images.py::test_confirm_reports_progress_for_each_stage_and_poll`, `::test_confirm_operation_schema_does_not_expose_the_context` |
+| 17 | `read_audit_log` truncation kept the oldest entries | `fit_to_budget(..., keep="tail")`; `read_audit_log` applies it itself with a hint that names `lines`. | `test_budget.py::test_keep_tail_drops_the_oldest_items`, `::test_real_server_limits_undecorated_tools` |
+| 18 | Truncation marker understated the dropped characters | A string is always re-cut from its original text (`_ShrinkState`), so the marker counts everything that is missing. | `test_budget.py::test_truncation_marker_counts_every_dropped_character` |
+| 19 | Text block + `structuredContent` = twice the budget on the wire | **Documented, not changed**: the budget is per representation (`budget.py` module docstring). The MCP specification asks a server that returns structured content to also return the serialised JSON as text, and which of the two a client shows its model is the client's choice; dropping `structuredContent` would be a protocol-visible change for every tool. Left as a decision for the owner (open issue). | — |
+
+### Decisions and things that could not be verified
+
+* **`remove_project` default is now "keep files and volumes"** (Arcane's own
+  default without a body is to delete the files). Breaking; listed below.
+* **Tag updates.** `MarkImageRefUpToDateAfterPull` (`imageupdate/service.go:963-1040`)
+  only clears project check records with `update_type = digest`, so a `tag`
+  update cannot be cleared by pull + redeploy. Which images get a non-digest
+  policy by default could not be determined (`tagpolicy` lives in an external
+  module) and nothing was observed live. The workflow therefore does not
+  *switch* to `updateservices`; it reports tag updates and points at
+  `update_project_services`. Building `update_project_images` on
+  `?action=updateservices` (it rewrites the compose file) is a product
+  decision left open.
+* **`verify=True` costs one GET** per gated project proposal that is addressed
+  by UUID. `update_project_images` needs none: its `GET .../updates` already
+  fails for an unknown project before a token exists.
+* **`success` with `wait=False` stays `true`** (pull and redeploy succeeded);
+  `verified: false` and the note say that the end state was not looked at.
+* **More than 1000 projects**: the list scan is then incomplete and a
+  reference that only it could resolve is refused with the candidate and a
+  hint to use the ID.
+* Progress notifications were tested with the in-memory FastMCP client; whether
+  a given MCP client resets its request timeout on progress is up to that client.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -1003,3 +1056,33 @@ From Phase 3 integration (list tools of every module):
   were rewritten (shorter); clients that match on description text are affected.
 * `client.paginate_all` is removed (internal).
 
+Added by the Phase 3 review fixes:
+
+* `remove_project` no longer deletes the project directory unless
+  `remove_files=True` is passed (it always sends `{"removeFiles", "removeVolumes"}`;
+  Arcane's default without a body is `removeFiles: true`). New parameters
+  `remove_files`, `remove_volumes`; the proposal carries both.
+* Stream tools (`redeploy_project`, `pull_project_images`, `build_project`,
+  `pull_image`, `build_image`, `update_project_images`): a response without
+  `{"done": true}` or an error line is `success: false, incomplete: true`
+  (was `success: true`).
+* Untracked compose projects in project lists have no `id` any more; the
+  pseudo-ID is `discoveredRef`, with a `note`. A `compose:<name>` reference is
+  refused by every project tool.
+* `update_project_images` result: new `verified`; `update_pending` is
+  `"unknown"` instead of `null` when it could not be read; `remaining_updates`;
+  a project that stays `partially running` as before now succeeds.
+  `ARCANE_MCP_UPDATE_TIMEOUT` is capped at 3600 s, `ARCANE_MCP_UPDATE_POLL_INTERVAL`
+  clamped to 1..60 s.
+* Oversized non-list results are trimmed structurally (`"...": "N more keys omitted"`,
+  `"... [N more items omitted]"`) instead of collapsing into a `preview` string.
+* HTTP error results: `error` no longer ends with httpx's
+  "For more information check: https://developer.mozilla.org/..." line.
+* `read_audit_log`: when the entries exceed the response budget the newest are kept.
+* `resolve_project` (Python API): UUIDs are returned lower-cased; `suggest_projects`
+  is replaced by `rank_suggestions`; new `fresh` / `verify` arguments; `matched`
+  may be `"list-scan"`.
+* The gated project tools `remove_project`, `update_project`, `project_down`,
+  `restart_project` verify a UUID (one extra `GET`) and return
+  `{error, candidates, hint}` for an unknown one instead of a token.
+* `update_project_services`: new optional `services` argument; description rewritten.
