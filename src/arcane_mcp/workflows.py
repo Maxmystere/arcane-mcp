@@ -48,7 +48,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from .client import STREAM_INCOMPLETE, ToolFailure, agent_path, api_request, try_api_request
+from .client import DEFAULT_ENV_ID, STREAM_INCOMPLETE, ToolFailure, agent_path, api_request, try_api_request
 from .listing import clip, nested, short_id
 from .safety import register_executor, report_progress
 
@@ -325,7 +325,7 @@ async def run_redeploy_project(args: dict[str, Any]) -> dict[str, Any]:
     avoids too.
     """
     project_id = str(args["project_id"])
-    env_id = str(args.get("env_id", "0"))
+    env_id = str(args.get("env_id", DEFAULT_ENV_ID))
     name = args.get("project_name")
     await report_progress(f"Redeploying {name or project_id}")
     result = await api_request(
@@ -386,7 +386,7 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
     Progress is reported per stage and per poll (:func:`safety.report_progress`).
     """
     project_id = str(args["project_id"])
-    env_id = str(args.get("env_id", "0"))
+    env_id = str(args.get("env_id", DEFAULT_ENV_ID))
     wait = bool(args.get("wait", True))
     deploy_path = agent_path(env_id, "projects", project_id, "deploy")
     errors: list[str] = []

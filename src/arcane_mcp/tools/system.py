@@ -27,7 +27,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import ToolFailure, agent_path, api_request, try_api_request
+from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
 from ..listing import clip, fetch_list, nested, pick, short_id
 from ..previews import (
     ANONYMOUS_VOLUME_LABEL,
@@ -217,12 +217,12 @@ async def _bulk_extra(what: str, states: str, env_id: str) -> tuple[str, dict[st
 
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
-    async def get_docker_info(env_id: str = "0") -> Any:
+    async def get_docker_info(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get the Docker daemon's information for an environment (version, counts, storage driver, resources)."""
         return await api_request("GET", agent_path(env_id, "system", "docker", "info"))
 
     @tool(mcp)
-    async def get_docker_version(env_id: str = "0") -> Any:
+    async def get_docker_version(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get Docker version for the given environment."""
         return await api_request("GET", agent_path(env_id, "version"))
 
@@ -244,7 +244,7 @@ def register(mcp: FastMCP) -> None:
             Literal["unused", "all", "none"],
             Field(description="none: keep the build cache. unused: records not in use. all: the whole cache."),
         ] = "none",
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         dry_run: Annotated[
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
@@ -305,7 +305,7 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def get_system_health(env_id: str = "0") -> Any:
+    async def get_system_health(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get system health metrics for the given environment."""
         # v3 serves HEAD only on this route (GET 404s) and HEAD has no body,
         # so the status code *is* the answer: 200 = daemon responsive.
@@ -318,12 +318,12 @@ def register(mcp: FastMCP) -> None:
         }
 
     @tool(mcp)
-    async def check_system_upgrade(env_id: str = "0") -> Any:
+    async def check_system_upgrade(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Check if a system upgrade is available for the given environment."""
         return await api_request("GET", agent_path(env_id, "system", "upgrade", "check"))
 
     @tool(mcp)
-    async def trigger_upgrade(env_id: str = "0") -> Any:
+    async def trigger_upgrade(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Upgrade Arcane itself to the newest version (it restarts). Asks for confirmation."""
         # v3 moved system upgrade onto the job system: POST /system/upgrade/jobs
         # returns 202 JSON (an UpgradeJob envelope), not an action stream — the
@@ -341,7 +341,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def start_all_containers(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Start every container that is not running (exited or created). Asks for confirmation."""
         endpoint = agent_path(env_id, "system", "containers")
@@ -359,7 +359,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def start_stopped_containers(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Start every exited container (not ones that were created but never started). Asks for confirmation."""
         endpoint = agent_path(env_id, "system", "containers")
@@ -377,7 +377,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def stop_all_containers(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Stop every container in the environment except Arcane's own. Asks for confirmation."""
         endpoint = agent_path(env_id, "system", "containers")

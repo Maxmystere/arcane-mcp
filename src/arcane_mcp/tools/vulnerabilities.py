@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, pick
 from ..resolve import resolve_image_id
 from ..safety import propose_operation, tool
@@ -45,13 +45,13 @@ def _ignore_summary(item: dict[str, Any]) -> dict[str, Any]:
 
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
-    async def get_vulnerability_summary_all(env_id: str = "0") -> Any:
+    async def get_vulnerability_summary_all(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get the vulnerability counts per severity across all scanned images."""
         return await api_request("GET", agent_path(env_id, "vulnerabilities", "summary"))
 
     @tool(mcp)
     async def list_all_vulnerabilities(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         severity: Annotated[
             str | None, Field(description='CRITICAL, HIGH, MEDIUM, LOW or UNKNOWN; comma-separated, e.g. "CRITICAL,HIGH".')
         ] = None,
@@ -98,7 +98,7 @@ def register(mcp: FastMCP) -> None:
         vulnerability_id: str,
         pkg_name: str,
         reason: str = "",
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Ignore one vulnerability of one image; image_id, vulnerability_id and pkg_name as list_all_vulnerabilities shows them."""
         # v3 keys an ignore record on (imageId, vulnerabilityId, pkgName) and
@@ -115,7 +115,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def list_ignored_vulnerabilities(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         search: Annotated[str | None, Field(description="Substring of the CVE ID, package, version, image ID or reason.")] = None,
         sort: Annotated[Literal["createdAt", "vulnerabilityId"] | None, Field(description="Sort column; default newest first.")] = None,
         order: Order = None,
@@ -140,7 +140,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def unignore_vulnerability(
         ignore_id: Annotated[str, Field(description="The ignore record's id, as list_ignored_vulnerabilities shows it.")],
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Delete a vulnerability ignore record, so the finding counts again. Asks for confirmation."""
         return await propose_operation(
@@ -154,6 +154,6 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def get_scanner_status(env_id: str = "0") -> Any:
+    async def get_scanner_status(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get vulnerability scanner (Trivy) status."""
         return await api_request("GET", agent_path(env_id, "vulnerabilities", "scanner"))

@@ -18,7 +18,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
 from ..previews import ESTIMATE_NOTE, PREVIEW_SCAN, REPORT_ITEMS, category, counted, is_predefined_network, scan
 from ..safety import preview_wanted, propose_operation, register_executor, report_progress, tool
@@ -149,7 +149,7 @@ def _network_summary(item: dict[str, Any]) -> dict[str, Any]:
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def list_networks(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         search: Annotated[str | None, Field(description="Substring of the name, driver or scope.")] = None,
         in_use: Annotated[
             bool | None, Field(description="true: has containers or is a Docker default network; false: unused (prune candidates).")
@@ -179,20 +179,20 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def create_network(name: str, driver: str = "bridge", env_id: str = "0") -> Any:
+    async def create_network(name: str, driver: str = "bridge", env_id: str = DEFAULT_ENV_ID) -> Any:
         """Create a new network in the given environment."""
         payload = {"name": name, "driver": driver}
         return await api_request("POST", agent_path(env_id, "networks"), json=payload)
 
     @tool(mcp)
-    async def inspect_network(network_id: str, env_id: str = "0") -> Any:
+    async def inspect_network(network_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Inspect a specific network."""
         return await api_request("GET", agent_path(env_id, "networks", network_id))
 
     @tool(mcp)
     async def remove_network(
         network_id: Annotated[str, Field(description="Network ID (full or short) or name, as list_networks shows it.")],
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Remove a network. Asks for confirmation, showing its name and the containers connected to it."""
         endpoint = agent_path(env_id, "networks", network_id)
@@ -216,7 +216,7 @@ def register(mcp: FastMCP) -> None:
     async def connect_container_to_network(
         network_id: str,
         container: Annotated[str, Field(description="Container name or ID (full or short).")],
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Connect a container to a network."""
         payload = {"containerId": container}
@@ -226,7 +226,7 @@ def register(mcp: FastMCP) -> None:
     async def disconnect_container_from_network(
         network_id: str,
         container: Annotated[str, Field(description="Container name or ID (full or short).")],
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Disconnect a container from a network."""
         payload = {"containerId": container, "force": False}
@@ -234,7 +234,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def prune_networks(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         dry_run: Annotated[
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
@@ -273,11 +273,11 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def get_network_counts(env_id: str = "0") -> Any:
+    async def get_network_counts(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get network counts for the given environment."""
         return await api_request("GET", agent_path(env_id, "networks", "counts"))
 
     @tool(mcp)
-    async def get_network_topology(env_id: str = "0") -> Any:
+    async def get_network_topology(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get network topology for the given environment."""
         return await api_request("GET", agent_path(env_id, "networks", "topology"))

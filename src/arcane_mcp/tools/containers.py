@@ -27,7 +27,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import ToolFailure, agent_path, api_request
+from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
 from ..safety import RevealSecrets, preview_wanted, propose_operation, register_executor, secret_bearing_result, tool
 
@@ -152,7 +152,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def list_containers(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         search: Annotated[str | None, Field(description="Substring of the name, image, state or status text.")] = None,
         status: Annotated[
             str | None,
@@ -207,7 +207,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def inspect_container(
         container: Container,
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         reveal_secrets: RevealSecrets = False,
     ) -> Any:
         """Get one container's full details: config, env vars, labels, mounts, networks, state. Secret values are redacted."""
@@ -215,17 +215,17 @@ def register(mcp: FastMCP) -> None:
         return secret_bearing_result(result, reveal=reveal_secrets, action="inspect_container", target=container, env_id=env_id)
 
     @tool(mcp)
-    async def start_container(container: Container, env_id: str = "0") -> Any:
+    async def start_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Start a stopped container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "start"})
 
     @tool(mcp)
-    async def stop_container(container: Container, timeout: int = 10, env_id: str = "0") -> Any:
+    async def stop_container(container: Container, timeout: int = 10, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Stop a running container gracefully."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "stop"})
 
     @tool(mcp)
-    async def restart_container(container: Container, timeout: int = 10, env_id: str = "0") -> Any:
+    async def restart_container(container: Container, timeout: int = 10, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Restart a running container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "restart"})
 
@@ -233,7 +233,7 @@ def register(mcp: FastMCP) -> None:
     async def remove_container(
         container: Container,
         force: bool = False,
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Remove a container; force=true also removes a running one. Asks for confirmation."""
         endpoint = agent_path(env_id, "containers", container)
@@ -256,7 +256,7 @@ def register(mcp: FastMCP) -> None:
     async def create_container(
         image: str,
         name: str,
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         command: str | None = None,
         env: str | None = None,
         labels: str | None = None,
@@ -276,7 +276,7 @@ def register(mcp: FastMCP) -> None:
         return await api_request("POST", agent_path(env_id, "containers"), json=payload)
 
     @tool(mcp)
-    async def exec_in_container(container: Container, command: str, env_id: str = "0") -> Any:
+    async def exec_in_container(container: Container, command: str, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Execute a command inside a running container.
 
         NOTE: The Arcane API does not expose a container exec endpoint.
@@ -285,7 +285,7 @@ def register(mcp: FastMCP) -> None:
         raise ToolFailure("Arcane API does not expose a container exec endpoint.", hint=_STUB_HINT)
 
     @tool(mcp)
-    async def get_container_logs(container: Container, tail: int = 100, env_id: str = "0") -> Any:
+    async def get_container_logs(container: Container, tail: int = 100, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Fetch logs from a container.
 
         NOTE: The Arcane API only offers a log file download
@@ -294,7 +294,7 @@ def register(mcp: FastMCP) -> None:
         raise ToolFailure("Logs endpoint not available in Arcane API (only a /logs/download file).", hint=_STUB_HINT)
 
     @tool(mcp)
-    async def get_container_stats(container: Container, env_id: str = "0") -> Any:
+    async def get_container_stats(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get live resource usage stats for a container.
 
         NOTE: The Arcane API does not expose a stats endpoint.
@@ -306,7 +306,7 @@ def register(mcp: FastMCP) -> None:
     async def kill_container(
         container: Container,
         signal: str | None = None,
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Force-kill a running container (SIGKILL). Asks for confirmation."""
         params = {"action": "kill"}
@@ -333,17 +333,17 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def pause_container(container: Container, env_id: str = "0") -> Any:
+    async def pause_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Pause a running container (freeze its processes)."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "pause"})
 
     @tool(mcp)
-    async def unpause_container(container: Container, env_id: str = "0") -> Any:
+    async def unpause_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Unpause a paused container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "unpause"})
 
     @tool(mcp)
-    async def redeploy_container(container: Container, env_id: str = "0") -> Any:
+    async def redeploy_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Pull a container's image, remove the container and create it again with the same configuration. Asks for confirmation."""
         container_id, summary, _ = await _lookup(container, env_id)
         agent_path(env_id, "containers", container_id, "redeploy")  # a bad segment is refused here, before anything is proposed
@@ -359,13 +359,13 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def commit_container(container: Container, repo: str = "", tag: str = "latest", env_id: str = "0") -> Any:
+    async def commit_container(container: Container, repo: str = "", tag: str = "latest", env_id: str = DEFAULT_ENV_ID) -> Any:
         """Commit a container's current state to a new image."""
         payload = {"repo": repo, "tag": tag}
         return await api_request("POST", agent_path(env_id, "containers", container, "commit"), json=payload)
 
     @tool(mcp)
-    async def update_container(container: Container, env_id: str = "0") -> Any:
+    async def update_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Pull the newest image for one container and recreate the container on it. Asks for confirmation."""
         # The update endpoint only matches IDs (module docstring), so a name is looked up first.
         container_id, summary, details = await _lookup(container, env_id)
@@ -383,12 +383,12 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def set_container_auto_update(container: Container, enabled: bool, env_id: str = "0") -> Any:
+    async def set_container_auto_update(container: Container, enabled: bool, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Enable or disable automatic updates for a container."""
         payload = {"enabled": enabled}
         return await api_request("PUT", agent_path(env_id, "containers", container, "autoupdate"), json=payload)
 
     @tool(mcp)
-    async def get_container_counts(env_id: str = "0") -> Any:
+    async def get_container_counts(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get container counts by status (running, stopped, paused, etc.)."""
         return await api_request("GET", agent_path(env_id, "containers", "counts"))

@@ -218,6 +218,45 @@ def agent_path(env_id: str, *segments: str) -> str:
     return api_path("agents", env_id, *segments)
 
 
+# ── Default environment ──
+
+#: The one environment variable that names the environment a tool acts on when
+#: the caller gives no ``env_id``.
+DEFAULT_ENV_VAR = "ARCANE_MCP_DEFAULT_ENV"
+#: Arcane's ID of the local Docker host.
+LOCAL_ENV_ID = "0"
+
+
+class DefaultEnvironmentError(ValueError):
+    """``ARCANE_MCP_DEFAULT_ENV`` is not usable as an environment ID; the server does not start."""
+
+
+def read_default_env_id(environ: Mapping[str, str] | None = None) -> str:
+    """The configured default ``env_id``: ``ARCANE_MCP_DEFAULT_ENV``, or ``"0"`` (the local host) when unset or empty.
+
+    The value becomes a path segment of every request that names no
+    environment, so it is held to :func:`encode_segment`'s rules — and a bad
+    one raises here, at import, instead of failing every later tool call.
+    """
+    value = (os.environ if environ is None else environ).get(DEFAULT_ENV_VAR, "")
+    if value == "":
+        return LOCAL_ENV_ID
+    try:
+        encode_segment(value)
+    except InvalidPathError as exc:
+        reason = str(exc).rpartition(": ")[2]
+        raise DefaultEnvironmentError(
+            f"{DEFAULT_ENV_VAR}={_shown(value)} is not a valid environment ID: {reason} "
+            f'Use an ID from list_environments, or unset it for the local host ("{LOCAL_ENV_ID}").'
+        ) from None
+    return value
+
+
+#: The default of every tool's ``env_id`` argument (and what its schema shows).
+#: Read once, here, when the package is imported — after ``load_dotenv()``.
+DEFAULT_ENV_ID: str = read_default_env_id()
+
+
 def _check_request_path(path: str) -> None:
     """Last line of defence for paths that did not come from the builders.
 

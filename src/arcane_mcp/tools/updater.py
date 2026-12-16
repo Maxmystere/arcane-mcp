@@ -7,7 +7,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request, try_api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, MAX_LIMIT, Detail, Limit, Start, clip, fetch_list, pick, short_id
 from ..safety import propose_operation, tool
 
@@ -137,7 +137,7 @@ def _dry_run_summary(result: dict[str, Any]) -> dict[str, Any]:
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def run_updater(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         dry_run: Annotated[
             bool, Field(description="true: only report what a run would update; nothing is pulled or recreated, no confirmation.")
         ] = False,
@@ -172,7 +172,7 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def get_updater_status(env_id: str = "0") -> Any:
+    async def get_updater_status(env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get what the updater is updating right now, plus the auto-update schedule (cron, next and last run).
 
         `schedule` is null and `schedule_note` says why when the schedule cannot be read.
@@ -210,7 +210,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def get_updater_history(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,

@@ -7,7 +7,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path
+from ..client import DEFAULT_ENV_ID, agent_path
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick, short_id
 from ..safety import tool
 
@@ -28,7 +28,7 @@ def _port_summary(item: dict[str, Any]) -> dict[str, Any]:
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def list_ports(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         search: Annotated[
             str | None, Field(description='Substring of the container name, host IP, port number or protocol, e.g. "8080".')
         ] = None,

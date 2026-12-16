@@ -30,7 +30,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..audit import is_secret_key
-from ..client import ToolFailure, agent_path, api_request, try_api_request
+from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Start, clip, fetch_list, nested, pick
 from ..safety import preview_wanted, propose_operation, tool, unmasked
 
@@ -90,7 +90,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def list_webhooks(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
@@ -114,7 +114,7 @@ def register(mcp: FastMCP) -> None:
         target_type: str,
         action_type: str,
         target_id: str = "",
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Create a webhook that triggers a container, project or updater action.
 
@@ -137,7 +137,7 @@ def register(mcp: FastMCP) -> None:
     async def update_webhook(
         webhook_id: str,
         enabled: bool,
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Enable or disable a webhook."""
         return await api_request(
@@ -149,7 +149,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def delete_webhook(
         webhook_id: Annotated[str, Field(description="Webhook id from list_webhooks.")],
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Delete a webhook; its token stops working for good. Asks for confirmation, showing what the hook triggers."""
         endpoint = agent_path(env_id, "webhooks", webhook_id)

@@ -61,7 +61,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .client import ToolFailure, agent_path, api_request, encode_segment, try_api_request
+from .client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, encode_segment, try_api_request
 from .listing import nested, pick
 
 #: Seconds a successful resolution stays cached.
@@ -232,7 +232,7 @@ class ProjectLookup:
         return "", []
 
 
-async def lookup_project(ref: str, env_id: str = "0", *, thorough: bool = False) -> ProjectLookup:
+async def lookup_project(ref: str, env_id: str = DEFAULT_ENV_ID, *, thorough: bool = False) -> ProjectLookup:
     """Run the name / search / compose-label / list-scan lookups for ``ref``.
 
     Stops after ``?name=`` when that gives exactly one row (the common case:
@@ -303,7 +303,7 @@ def check_reference(ref: str) -> None:
         )
 
 
-async def resolve_project(ref: str, env_id: str = "0", *, fresh: bool = False, verify: bool = False) -> ProjectRef:
+async def resolve_project(ref: str, env_id: str = DEFAULT_ENV_ID, *, fresh: bool = False, verify: bool = False) -> ProjectRef:
     """Return the project ``ref`` names in environment ``env_id``.
 
     ``ref`` is a project name (matched case-insensitively against ``name``,
@@ -411,7 +411,7 @@ async def resolve_project(ref: str, env_id: str = "0", *, fresh: bool = False, v
 _FULL_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-async def resolve_image_id(image: str, env_id: str = "0") -> str:
+async def resolve_image_id(image: str, env_id: str = DEFAULT_ENV_ID) -> str:
     """Return the complete ``sha256:...`` ID for an image reference.
 
     A full ID is returned as is (no request).  Anything else — the short ID

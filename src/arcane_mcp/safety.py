@@ -52,7 +52,16 @@ from pydantic import Field
 
 from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, summarize
 from .budget import fit_to_budget
-from .client import ToolFailure, api_request, describe_failure, handle_api_errors, multipart_fields, request_line, sent_changes
+from .client import (
+    DEFAULT_ENV_ID,
+    ToolFailure,
+    api_request,
+    describe_failure,
+    handle_api_errors,
+    multipart_fields,
+    request_line,
+    sent_changes,
+)
 from .resolve import clear_cache
 
 logger = logging.getLogger(__name__)
@@ -465,7 +474,7 @@ class Operation:
 
     action: str
     target: str
-    env_id: str | None = "0"
+    env_id: str | None = DEFAULT_ENV_ID
     endpoint: str = ""
     method: str = "POST"
     body: dict[str, Any] | None = None
@@ -793,7 +802,7 @@ async def propose_operation(
     method: str = "POST",
     body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
-    env_id: str | None = "0",
+    env_id: str | None = DEFAULT_ENV_ID,
     encoding: str = "json",
     warning: str | None = None,
     extra: dict[str, Any] | None = None,
@@ -1055,7 +1064,7 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
     ``@tool(mcp)`` is the single decorator of a tool::
 
         @tool(mcp)
-        async def get_project(project: str, env_id: str = "0") -> Any:
+        async def get_project(project: str, env_id: str = DEFAULT_ENV_ID) -> Any:
             ...
 
     The function's name is looked up in :data:`TOOLS` (no row, no tool), which
@@ -1114,7 +1123,7 @@ def masked_result(data: Any) -> dict[str, Any]:
     return result
 
 
-def audit_disclosure(action: str, target: str, env_id: str | None = "0") -> None:
+def audit_disclosure(action: str, target: str, env_id: str | None = DEFAULT_ENV_ID) -> None:
     """Record that a read tool handed out unredacted secrets (``reveal_secrets=True``).
 
     A read is on neither audit path (it proposes nothing and sends no changing
@@ -1130,7 +1139,7 @@ def audit_disclosure(action: str, target: str, env_id: str | None = "0") -> None
     )
 
 
-def secret_bearing_result(data: Any, *, reveal: bool, action: str, target: str, env_id: str | None = "0") -> dict[str, Any]:
+def secret_bearing_result(data: Any, *, reveal: bool, action: str, target: str, env_id: str | None = DEFAULT_ENV_ID) -> dict[str, Any]:
     """What a read tool returns for data that can hold credentials — the one place that decides masked or not.
 
     Default: :func:`masked_result`.  With the tool's ``reveal_secrets=True``:

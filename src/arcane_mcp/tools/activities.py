@@ -19,7 +19,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_path, api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_path, api_request
 from ..events import fetch_events
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
 from ..safety import preview_wanted, propose_operation, tool
@@ -105,7 +105,7 @@ EventSort = Annotated[
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def list_activities(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         status: Annotated[
             str | None, Field(description='queued, running, success, failed or cancelled; comma-separated, e.g. "running,queued".')
         ] = None,
@@ -148,7 +148,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def get_activity(
         activity_id: str,
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         tail: Annotated[int, Field(description="How many of the latest log messages to return (max 500).")] = 50,
         detail: Detail = False,
     ) -> Any:
@@ -175,7 +175,7 @@ def register(mcp: FastMCP) -> None:
         return result
 
     @tool(mcp)
-    async def cancel_activity(activity_id: str, env_id: str = "0") -> Any:
+    async def cancel_activity(activity_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Cancel a running background activity."""
         return await api_request(
             "POST",
@@ -185,7 +185,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def clear_activity_history(
-        env_id: str = "0",
+        env_id: str = DEFAULT_ENV_ID,
         dry_run: Annotated[
             bool, Field(description="true: only count what would be deleted. false: delete (asks for confirmation).")
         ] = True,
