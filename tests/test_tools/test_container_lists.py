@@ -122,6 +122,28 @@ async def test_all_filters_and_paging_together(mcp: Any, httpx_mock: Any) -> Non
 
 
 @pytest.mark.asyncio
+async def test_project_filter_is_sent_as_the_compose_project_label(mcp: Any, httpx_mock: Any) -> None:
+    """v3.1.1 has no project parameter on this list; ``label`` (one "key=value") is what filters on it."""
+    httpx_mock.add_response(json=envelope([]))
+    await call_tool(mcp, "list_containers", project="radarr", status="running")
+    assert dict(httpx_mock.get_requests()[0].url.params) == {
+        "label": "com.docker.compose.project=radarr",
+        "status": "running",
+        "start": "0",
+        "limit": "50",
+    }
+    assert not load_spec().accepts_query_param("GET", ROUTE, "project")
+
+
+@pytest.mark.asyncio
+async def test_project_and_label_together_are_refused(mcp: Any, httpx_mock: Any) -> None:
+    """Arcane's label filter takes a single label (``pagination.LabelFilter``, NoSplit), so one of the two would be lost."""
+    result = await call_tool(mcp, "list_containers", project="radarr", label="tier=web")
+    assert "either project or label" in result["error"]
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
 async def test_unset_filters_are_not_sent(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(json=envelope([]))
     await call_tool(mcp, "list_containers")
@@ -223,7 +245,7 @@ async def test_detail_list_is_cut_to_the_budget_with_a_hint(mcp: Any, httpx_mock
     assert result["truncated"] is True
     assert 0 < result["returned"] < 50
     assert result["next_start"] == result["returned"]
-    assert "Filters: search, status, updates, label, standalone." in result["hint"]
+    assert "Filters: search, status, project, updates, label, standalone." in result["hint"]
 
 
 @pytest.mark.asyncio
@@ -272,9 +294,10 @@ async def test_container_tools_take_container_not_container_id(mcp: Any, tool_na
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", [*CONTAINER_TOOLS, "remove_container", "kill_container", "update_container"])
-async def test_docstrings_say_name_or_id(mcp: Any, tool_name: str) -> None:
+async def test_container_argument_is_described_as_name_or_id(mcp: Any, tool_name: str) -> None:
+    """The guidance lives on the parameter (one short schema description), not in every docstring."""
     tool = await mcp.get_tool(tool_name)
-    assert "container name or ID" in " ".join((tool.description or "").split())
+    assert "name or ID" in tool.parameters["properties"]["container"]["description"]
 
 
 @pytest.mark.asyncio

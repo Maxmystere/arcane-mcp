@@ -148,7 +148,7 @@ async def test_connect_and_disconnect_take_container_name_or_id(mcp: Any, httpx_
     tool = await mcp.get_tool(tool_name)
     assert "container" in tool.parameters["properties"]
     assert "container_id" not in tool.parameters["properties"]
-    assert "container name or ID" in (tool.description or "")
+    assert "name or ID" in tool.parameters["properties"]["container"]["description"]
 
     httpx_mock.add_response(method="POST", json={"success": True})
     await call_tool(mcp, tool_name, network_id="net1", container="radarr")

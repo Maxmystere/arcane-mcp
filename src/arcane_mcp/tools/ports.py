@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from ..client import agent_path, handle_api_errors
-from ..listing import DEFAULT_LIMIT, fetch_list, pick, short_id
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick, short_id
 
 _FILTERS_HINT = "Filter: search (container name, host IP, port number or protocol)."
 
@@ -28,33 +29,19 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def list_ports(
         env_id: str = "0",
-        search: str | None = None,
-        sort: str | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        search: Annotated[
+            str | None, Field(description='Substring of the container name, host IP, port number or protocol, e.g. "8080".')
+        ] = None,
+        sort: Annotated[str | None, Field(description="hostPort, containerPort, protocol, containerName, hostIp or isPublished.")] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List container port mappings (compact: hostPort, hostIp, containerPort, protocol, isPublished, containerName, containerId).
+        """List container ports, one item per port; isPublished false means reachable only inside Docker networks.
 
-        One item per port of each container: isPublished true means the port is
-        bound on the host (hostPort / hostIp), false means it is only exposed
-        inside Docker networks. Use it to find which container holds a host
-        port or to check for a free one. `containerName` or `containerId` can
-        be passed as `container` to the container tools.
-
-        Filters (optional, applied by Arcane):
-        - search: substring of the container name, host IP, host port,
-          container port or protocol, e.g. search="8080" to see who uses port
-          8080 or search="radarr" for one container's ports. There is no
-          separate container or protocol filter.
-        - sort / order: hostPort, containerPort, protocol, containerName,
-          hostIp or isPublished, and asc/desc.
-
-        Returns at most `limit` items (default 50) starting at offset `start`,
-        with `total`, `has_more` (and `next_start` when there is more).
-        detail=True returns Arcane's full records.
+        Compact items: hostPort, hostIp, containerPort, protocol, isPublished, containerName, containerId.
         """
         return await fetch_list(
             agent_path(env_id, "ports"),

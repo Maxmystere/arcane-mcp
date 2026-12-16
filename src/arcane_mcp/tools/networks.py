@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from ..client import agent_path, api_request, handle_api_errors
-from ..listing import DEFAULT_LIMIT, fetch_list, pick, short_id
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick, short_id
 from ..safety import propose_operation
 
 _FILTERS_HINT = "Filters: search, in_use, label."
@@ -29,37 +30,23 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def list_networks(
         env_id: str = "0",
-        search: str | None = None,
-        in_use: bool | None = None,
-        label: str | None = None,
-        sort: str | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        search: Annotated[str | None, Field(description="Substring of the name, driver or scope.")] = None,
+        in_use: Annotated[
+            bool | None, Field(description="true: has containers or is a Docker default network; false: unused (prune candidates).")
+        ] = None,
+        label: Annotated[
+            str | None, Field(description='Network label, "key" or "key=value", e.g. com.docker.compose.project=<name>.')
+        ] = None,
+        sort: Annotated[str | None, Field(description="name, driver, scope, created, inUse, subnet or gateway.")] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List Docker networks (compact: short id, name, driver, scope, inUse; isDefault only when true).
+        """List Docker networks (compact: id, name, driver, scope, inUse).
 
-        The `id` of an item can be passed as `network_id` to the other network
-        tools. `counts` gives in-use/unused totals for the environment (not
-        affected by the filters).
-
-        Filters (all optional, combined with AND, applied by Arcane):
-        - search: substring of the network name, driver or scope. Use it when
-          you know part of a name.
-        - in_use: true = networks with a container attached plus Docker's
-          default networks (bridge, host, none); false = unused, non-default
-          networks, i.e. what prune_networks would remove.
-        - label: "key" or "key=value". For the networks of one Compose project
-          use label="com.docker.compose.project=<project name>".
-        - sort / order: name, driver, scope, created, inUse, subnet or gateway,
-          and asc/desc.
-
-        Returns at most `limit` items (default 50) starting at offset `start`,
-        with `total`, `has_more` (and `next_start` when there is more).
-        detail=True returns Arcane's full records (IPAM config, labels,
-        options); prefer inspect_network for one network.
+        An item's id is the `network_id` argument of the other network tools.
         """
         return await fetch_list(
             agent_path(env_id, "networks"),
@@ -101,11 +88,13 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @handle_api_errors
-    async def connect_container_to_network(network_id: str, container: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Connect a container to a network.
-
-        `container` is the container name or ID (full or 12-character short ID from list_containers).
-        """
+    async def connect_container_to_network(
+        network_id: str,
+        container: Annotated[str, Field(description="Container name or ID (full or short).")],
+        env_id: str = "0",
+        agent_token: str | None = None,
+    ) -> Any:
+        """Connect a container to a network."""
         payload = {"containerId": container}
         return await api_request(
             "POST", agent_path(env_id, "networks", network_id), params={"action": "connect"}, json=payload, agent_token=agent_token
@@ -115,14 +104,11 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def disconnect_container_from_network(
         network_id: str,
-        container: str,
+        container: Annotated[str, Field(description="Container name or ID (full or short).")],
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Disconnect a container from a network.
-
-        `container` is the container name or ID (full or 12-character short ID from list_containers).
-        """
+        """Disconnect a container from a network."""
         payload = {"containerId": container, "force": False}
         return await api_request(
             "POST", agent_path(env_id, "networks", network_id), params={"action": "disconnect"}, json=payload, agent_token=agent_token
