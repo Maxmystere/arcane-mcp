@@ -3,7 +3,7 @@
 MCP server that exposes the [Arcane API](https://getarcane.app/api-reference) to AI agents.
 Built with **FastMCP (Python)** and managed with **UV**.
 
-**Status:** Active development. 130 tools across 14 categories covering all major Arcane API endpoints.
+**Status:** Active development. 129 tools across 14 categories (127 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints.
 
 ---
 
@@ -45,7 +45,7 @@ them, so a release means touching both or the page quietly lies about the versio
    `origin` (GitHub).
 2. **Count the tools** (only when tools were added or removed):
    ```bash
-   grep -rh '@mcp.tool()' src/arcane_mcp/tools/*.py | wc -l
+   grep -rh '@tool(mcp)' src/arcane_mcp/tools/*.py | wc -l
    ```
 3. **Site repo** — clone `git@fj.splaq.us:splaq/arcane-mcp-site.git`, then update three places in
    `index.html`: the hero badge, the stats block (`stat-number`), and the architecture caption
@@ -70,21 +70,22 @@ Each tool category is a separate file in `tools/` exporting a `register(mcp: Fas
 
 `client.py` owns the one `httpx.AsyncClient`: `require_client()` lazily creates it from env vars and caches it.
 If `ARCANE_BASE_URL` or `ARCANE_API_KEY` is missing it raises at tool-call time, not at import —
-and `@handle_api_errors` hands that to the agent as an `{"error": ...}` result.
+and `@tool(mcp)` hands that to the agent as an MCP error (`isError: true`) with a hint.
 
 **Tool modules never call `require_client()` or touch `httpx` themselves.** `api_request()` is the
 only caller; a tool module imports the path builders, `api_request` / `try_api_request` and
-`handle_api_errors`, nothing else from `client.py` (lists: `listing.fetch_list`). `tests/test_tool_module_hygiene.py` enforces this.
+`ToolFailure`, nothing else from `client.py` (lists: `listing.fetch_list`; registration and gating:
+`safety.tool` / `safety.propose_operation`). `tests/test_tool_module_hygiene.py` enforces this.
 
 ### Tool pattern
 
 ```python
 from fastmcp import FastMCP
-from ..client import agent_path, api_request, handle_api_errors
+from ..client import agent_path, api_request
+from ..safety import tool
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)   # the only decorator; `my_tool` needs a row in safety.TOOLS
     async def my_tool(thing_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Tool docstring becomes MCP tool description."""
         return await api_request("GET", agent_path(env_id, "some", "resource", thing_id), agent_token=agent_token)
@@ -93,8 +94,22 @@ def register(mcp: FastMCP) -> None:
 - `api_request()` is the only place a tool talks to httpx. It sends the request, calls
   `raise_for_status()` and returns `resp.json()` (`stream=True`: the parsed NDJSON action log;
   `raw=True`: the `httpx.Response`, no status check).
-- `@handle_api_errors` (directly under `@mcp.tool()`) turns every exception into the
-  `{"error", "status_code", "detail"}` result shape. Do not write `try/except` in tools.
+- `@tool(mcp)` (`safety.tool`) is the only way to register a tool. It looks the function's name up
+  in **`safety.TOOLS`** — the one classification table: class `read` / `write` / `destructive`,
+  `idempotent`, `gated`, title — and derives the title and all four MCP hints from the row
+  (`readOnlyHint` is true only for `read`; `openWorldHint` is always false). No row, no tool.
+  It also applies `client.handle_api_errors` and, for non-read tools, the audit wrapper. Never use
+  `@mcp.tool()` or `handle_api_errors` in a tool module.
+- **A failed call is an MCP error**, not a result: any exception becomes a `ToolFailure`
+  (`fastmcp.exceptions.ToolError` → `isError: true`) whose short text is
+  `"<tool> failed: <METHOD> <path> failed: HTTP <status>: <Arcane's text>. Hint: <one line>"`
+  (at most 1500 characters, also bounded by the response budget). Do not write `try/except` in
+  tools and never return `{"error": ...}`; to refuse a call raise
+  `ToolFailure("what is wrong", hint="what to do")` (a plain `ValueError` works too).
+  Exception, decided once: a multi-step executor that ran to its end and partly failed
+  (`update_project_images`) *returns* its summary with `success: false`.
+- **Nothing is retried.** `api_request` sends each request once; a timeout on a change tells the
+  model to check the state first.
 - **Never build a path with an f-string.** `agent_path(env_id, *segments)`,
   `agent_collection_path()` and `api_path(*segments)` percent-encode each segment
   (`quote(seg, safe="")`) and raise `InvalidPathError` before any request is made for a segment
@@ -124,7 +139,12 @@ def register(mcp: FastMCP) -> None:
   tool: a path argument must be refused (no request, no token), any other argument must not change
   the route.
 - `tests/test_tool_module_hygiene.py` — static check that tool modules contain no `httpx`,
-  `require_client`, `raise_for_status`, `try` blocks, hand-built paths or direct token-store use.
+  `require_client`, `raise_for_status`, `try` blocks, hand-built paths, direct token-store /
+  audit-log / `execute_operation` use, and no registration other than a lone `@tool(mcp)`.
+- `tests/test_classification.py` — `safety.TOOLS` against the registry and against what each tool
+  really sends (read = GET/HEAD only, DELETE = destructive, gated = proposes); the 26 / 4 split of
+  the Hermes tools. `tests/test_confirmation.py`, `tests/test_errors.py`, `tests/test_audit.py`,
+  `tests/test_safety.py` — modes, MCP errors, audit log, tokens.
 - `tests/test_budget.py` — property-style check that any result shape fits the response budget.
 - `tests/test_budget_all_tools.py` — drives **every** tool against oversized answers (JSON and
   NDJSON stream): no result, proposal or confirmation may exceed the budget.
@@ -149,7 +169,7 @@ def register(mcp: FastMCP) -> None:
 
 - **`env_id: str = "0"`** on every resource tool (string, NOT int — the API uses UUIDs for remote agents)
 - **`agent_token: str | None = None`** on every resource tool (passed as `X-Arcane-Agent-Token` header for remote agent auth)
-- **Error handling:** always return a dict, never raise — `@handle_api_errors` does it.
+- **Error handling:** results are dicts; failures are raised (`ToolFailure`) and reach the client as MCP errors — `@tool(mcp)` does it.
 - **List tools** take the filters the v3.1.1 spec has (snake_case arguments mapped to the API's
   camelCase names), plus `limit: int = 50`, `start: int = 0`, `detail: bool = False`, and return
   `fetch_list`'s `{total, returned, start, limit, has_more, items}` with **compact** items
@@ -161,32 +181,38 @@ def register(mcp: FastMCP) -> None:
   or two sentences (what it returns, what the item id is for). Per-parameter guidance goes into
   the argument: `search: Annotated[str | None, Field(description="...")] = None`; use
   `listing.Limit` / `Start` / `Detail` / `Order` for the shared ones. No `ge=` / `le=` on tool
-  arguments — a bad value must come back as an `{"error": ...}` result, not a validation error.
+  arguments — a bad value must come back as an MCP error with our own text (`ToolFailure` / `ValueError`
+  in the tool), not as a pydantic validation error.
 - **Container tools take `container`** — a name or ID (full or the 12-character one the lists
   show); Arcane hands it to Docker's inspect. `update_container` resolves it to the ID first
   (`resolve_container_id`) because that endpoint matches IDs only. Scan reports and ignore
   records are keyed by the complete image ID: use `resolve_image_id`.
 - **Project tools take `project: str`** — a name or UUID — and start with
   `ref = await resolve_project(project, env_id, agent_token)`; use `ref.id` in the path. A failed
-  or ambiguous resolution is an `{"error", "candidates", "hint"}` result and nothing else is sent.
+  or ambiguous resolution raises a `ToolFailure` whose text lists the candidates (name, id, status)
+  and a hint; nothing else is sent.
   Never shorten or guess a project id; Arcane has no name prefix rule.
   A tool that **changes** a project passes `fresh=True` (the 60 s cache serves reads only); a gated
   tool that sends no GET of its own also passes `verify=True` (a UUID is checked, so an unknown one
-  gets no token). `confirm_operation` clears the cache after everything it executes.
-- **Response size budget:** `@handle_api_errors` shortens any result above
+  is never proposed). `safety.execute_operation` clears the cache after everything it runs.
+- **Response size budget:** `@tool(mcp)` (`handle_api_errors`) shortens any result above
   `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000; `0` disables) and marks it `truncated` with a
   `hint`; the server also installs `budget.ResponseBudgetMiddleware` for tools without the decorator.
   Lists lose items, long strings keep head and tail, big dicts lose trailing keys
-  (`"...": "N more keys omitted"`); `confirmation_token` / `operation_hash` are never cut. The budget
+  (`"...": "N more keys omitted"`); `confirmation_token` is never cut; error texts are bounded too. The budget
   is per representation (text block and `structuredContent` each).
-- **Streams:** `api_request(..., stream=True)` reports `success: false, incomplete: true` for a body
-  that ends without `{"done": true}` or an error line — never treat "no error" as success.
-- **Long executors** call `safety.report_progress(message)`; `confirm_operation` forwards it as MCP
+- **Streams:** `api_request(..., stream=True)` raises a `ToolFailure` (with the log tail; the parsed
+  stream is `failure.result`) for a stream that reports an error or ends without `{"done": true}` —
+  never treat "no error" as success.
+- **Long executors** call `safety.report_progress(message)`; whoever runs the operation (the gated
+  tool itself in `elicit` / `none` mode, `confirm_operation` in `token` mode) forwards it as MCP
   progress notifications.
 - **Multi-step gated operations** register an executor (`safety.register_executor`, see
   `workflows.py`) and call `propose_operation(executor=..., executor_args=...)` — one
   confirmation for all steps.
-- **Destructive tools** (`remove_*`, `prune_*`) use a three-layer safety system: confirmation tokens (two-step handshake via `confirm_operation()`), dry-run default on prune tools, and structured audit logging to `~/.arcane-mcp-audit.log`.
+- **Gated tools** (every `destructive` row and the `write` rows marked `gated=True`) end with
+  `return await propose_operation(...)`; `ARCANE_MCP_CONFIRM` decides what that does (see
+  "Gated operations" below). Every change — gated or not — is written to the audit log.
 
 ---
 
@@ -201,7 +227,8 @@ src/arcane_mcp/
 ├── listing.py             # fetch_list(): bounded paging, one list shape, compact projection helpers, Limit/Start/Detail/Order
 ├── events.py              # event lists: compact items, newest-first default, client-side `since`
 ├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s); image / container ID lookups
-├── safety.py              # confirmation tokens, propose_operation, named executors, audit log
+├── safety.py              # TOOLS classification table, @tool(mcp), confirmation modes, propose_operation, executors
+├── audit.py               # audit log: redaction, summaries, 5 MB x 3 rotation, temp-dir / stderr fallback, tail
 ├── workflows.py           # multi-step executors run after one confirmation (update_project_images)
 └── tools/
     ├── __init__.py
@@ -210,6 +237,7 @@ src/arcane_mcp/
     ├── environments.py    # 5 tools: list, get, create, update, remove
     ├── images.py          # 19 tools: list, inspect, pull, remove, tag, prune, counts, build, search, upload, history, export, attestations, scan_vulns, get_vulns (paged list), vuln_summary, check_update, check_all_updates, update_summary
     ├── networks.py        # 9 tools: list, create, inspect, remove, connect, disconnect, prune, counts, topology
+    ├── operations.py      # 3 local tools: read_audit_log; confirm_operation, get_operation_status (not in `none` mode)
     ├── ports.py           # 1 tool: list_ports
     ├── projects.py        # 20 tools: list, find_project, projects_with_updates, update_project_images, get, deploy, redeploy, update, remove, counts, down, restart, build, archive, unarchive, pull_images, compose, file, update_services, runtime
     ├── registries.py      # 6 tools: list, create, get, update, delete, test
@@ -247,9 +275,9 @@ is no runtime branching left.
 | `agent_collection_path()` | `/api/agents` (no `env_id`) |
 | `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `registries`) |
 | `await api_request(method, path, params=, json=, files=, stream=, raw=, agent_token=)` | parsed response; raises on failure |
-| `await try_api_request(method, path, ...)` | `(body, None)` or `(None, error result)` — for an optional second call |
+| `await try_api_request(method, path, ...)` | `(body, None)` or `(None, ToolFailure)` — for an optional second call |
 | `await listing.fetch_list(path, params=, limit=, start=, compact=, detail=, ...)` | `{total, returned, start, limit, has_more, items}` — what every list tool returns |
-| `await resolve.resolve_project(ref, env_id)` | `ProjectRef(id, name, matched)` for a project name or UUID; raises an error result otherwise |
+| `await resolve.resolve_project(ref, env_id)` | `ProjectRef(id, name, matched)` for a project name or UUID; raises `ToolFailure` (candidates + hint) otherwise |
 | `await events.fetch_events(path, severity=, event_type=, since=, ...)` | `fetch_list` for the two event lists: newest first, client-side `since` |
 | `await resolve.resolve_image_id(ref, env_id)` / `resolve_container_id(ref, env_id)` | the complete Docker ID, for the endpoints that need one (scan reports, ignore records, container update) |
 
@@ -308,45 +336,64 @@ The compose text lives in `composeContent` **inside the `project` part** — the
 `compose` field on any version. Optional `files` parts are real uploads referenced by
 `manifest.fileChanges[].uploadIndex`. Success is `200`, not `201`.
 
-Confirmation tokens carry an `encoding` (`"json"` or `"multipart"`) so `confirm_operation()` replays
-the body correctly; `multipart` bodies must be a flat `dict[str, str]`.
+A gated operation carries an `encoding` (`"json"`, `"multipart"` or `"stream"`) so it is sent
+correctly once approved; `multipart` bodies must be a flat `dict[str, str]`.
 
 
 ---
 
-## Destructive Operations — Safety Pattern
+## Gated operations — confirmation modes and audit
 
-Any tool that removes, prunes, force-stops, or overwrites must:
+A gated tool does nothing mutating itself. It builds the request and ends with
+`return await propose_operation(...)` (`safety.py`); the mode decides what happens:
 
-Destructive and high-risk writes do **not** execute on call. They propose, then require a second call.
+| `ARCANE_MCP_CONFIRM` | What `propose_operation` does | Who approves |
+|---|---|---|
+| `elicit` (default) | asks the user through MCP elicitation (`ctx.elicit`, summary of action, target, request, warning, plan) and on "yes" runs the operation in the same call; "no" / cancel returns `{"status": "declined" \| "cancelled", "executed": false}`. A client without elicitation gets the token flow with a `note`. | the human |
+| `token` | returns `{"status": "confirmation_required", "confirmation_token", ...}`; `confirm_operation(token)` runs it (once, within 120 s). | the same agent — a second look, **not** human approval |
+| `none` | runs it immediately. | the MCP client (e.g. Hermes asks per call) |
 
-1. The tool ends with `return await propose_operation(...)` (`safety.py`) — the one place a
-   confirmation token is created — passing the action, target, fully-built endpoint (`agent_path`),
-   method, body, params, `encoding`, and optionally a custom `warning` and `extra` response keys.
-2. It returns the proposal dict: `confirmation_token`, `operation_hash`, `classification`,
-   `warning`, `target`, `action` — plus the `extra` keys (`risk_level`, `plan` for compose). Nothing is sent.
-3. The caller then invokes `confirm_operation(token=..., operation_hash=...)`, which consumes the
-   token, re-checks the resource hash, replays the request, and writes the audit events.
+- An unknown value fails closed: `server.py` refuses to start, and a gated tool reached anyway
+  raises before anything is stored, asked or sent.
+- `confirm_operation` / `get_operation_status` are registered only when a token can be issued
+  (not in `none` mode). There is no `operation_hash`: the token alone identifies the stored operation.
+- `safety.execute_operation` is the one place a gated operation runs (request or named executor,
+  progress, audit, cache clear). Tool modules never call it (hygiene guard).
+- Preview for whoever approves: `extra={"plan": ...}` / `{"preview": ...}` / `project_name` — shown
+  in the elicitation text (bounded, redacted) and merged into a token proposal. `warning=` says what
+  is lost; do not put confirmation instructions in it (they depend on the mode).
 
-Example shape from `projects.py`:
 ```python
-@mcp.tool()
-@handle_api_errors
-async def remove_project(project: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-    """Remove a Compose project. project: name or UUID."""
-    ref = await resolve_project(project, env_id, agent_token)
+@tool(mcp)
+async def remove_volume(name: str, force: bool = False, env_id: str = "0", agent_token: str | None = None) -> Any:
+    """Remove a volume by name; its data is deleted. Asks for confirmation."""
     return await propose_operation(
-        action="remove_project",
-        target=ref.id,
-        endpoint=agent_path(env_id, "projects", ref.id),
+        action="remove_volume",                 # the tool's name = its row in safety.TOOLS
+        target=f"volume:{name}",
+        endpoint=agent_path(env_id, "volumes", name),
         method="DELETE",
+        params={"force": str(force).lower()},
         env_id=env_id,
         agent_token=agent_token,
     )
 ```
 
-Tokens live in memory, expire after 120 s, and are bound to the operation hash (which covers action,
-target, body and params) — changing any argument invalidates the token.
+**Audit log** (`audit.py`): `operation_proposed`, `operation_approved` / `operation_declined`,
+`operation_result` (`success`, `duration_ms`, short `result` / `error`) for every gated operation in
+every mode; an ungated write is one `operation_result` with `mode: "direct"` (written by
+`@tool(mcp)`). Entries are summaries, never bodies or logs; values of keys matching
+token / password / secret / key / authorization / credential and `KEY=value` strings for such names
+are `[redacted]`. `ARCANE_MCP_AUDIT_LOG` names the file (default `~/.arcane-mcp-audit.log`,
+`stderr` or `-` for standard error); an unwritable location falls back to
+`<tmp>/arcane-mcp-audit.log`, then stderr — a tool call never fails because of the log, and stdout
+is never written. Rotation: 5 MB × 3 files.
+
+**Tests:** `call_tool` (result), `call_tool_error` (the MCP error text), `call_tool_any` (either),
+`audit_entries(event)`; the autouse fixture sets `ARCANE_MCP_CONFIRM=token` and a per-test audit
+file. `tests/test_classification.py` drives every tool and checks its row against the HTTP methods
+it sends and against whether it proposes (`PENDING_GATING` lists rows whose tool is not converted
+yet — it must end up empty); `tests/test_confirmation.py` covers the three modes with the in-memory
+client; `tests/test_errors.py` the error texts; `tests/test_audit.py` the log.
 
 ---
 

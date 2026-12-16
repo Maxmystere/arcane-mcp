@@ -964,6 +964,192 @@ both reviewers).
 * Progress notifications were tested with the in-memory FastMCP client; whether
   a given MCP client resets its request timeout on progress is up to that client.
 
+## Phase 4 core — classification table, MCP errors, audit log, confirmation modes
+
+Scope: brief Phase 4 items 1, 3, 4, 5, 6 and `HERMES.md` items 1 (annotations),
+3 (errors) and 5 (audit log). Not in this step (feature agents): gating of the
+individual tools (4.2), secret redaction in inspect results (4.7), the compose
+plan (4.8), prune previews (4.9). The recipe for them is `SAFETY.md` in the
+session scratchpad; the same rules are in `AGENTS.md` ("Tool pattern", "Gated
+operations").
+
+Commits: `37e478d` (table + annotations), `5f4eabb` (MCP errors), `740576e`
+(audit module), `221e66f` (modes, audit wiring) and the follow-ups after them
+(mode-neutral descriptions + guard, docs).
+
+### What exists now
+
+* **`safety.TOOLS`** — one row per tool (129: 59 read, 39 write, 31
+  destructive; 33 gated). `ToolSpec(cls, title, idempotent, gated)`.
+  `safety.tool(mcp)` is the only registration decorator: it looks the function
+  name up (no row → `KeyError`, nothing registered), passes `title=` and
+  `annotations=annotations_for(spec)` to `mcp.tool(...)`, applies
+  `handle_api_errors` and, for non-read rows, the direct-write audit wrapper.
+  This was the least repetitive mechanism FastMCP 3.3.1 offers (`mcp.tool`
+  takes `title` / `annotations` keywords, `fastmcp/server/server.py:1635`);
+  `ParamSpec` keeps mypy strict happy without an ignore.
+* **Annotations**: all four hints always explicit; `readOnlyHint = (cls is
+  READ)`, `destructiveHint = (cls is DESTRUCTIVE)`, `idempotentHint` from the
+  row, `openWorldHint=False` everywhere. The title is `Tool.title`, not
+  repeated inside the annotations.
+* **`client.ToolFailure`** (a `fastmcp.exceptions.ToolError`): FastMCP passes
+  it through and the MCP layer answers `CallToolResult(isError=True,
+  content=[text])` (checked on the wire in
+  `test_errors.py::test_a_failed_call_is_an_mcp_error_on_the_wire`).
+  `describe_failure` maps every exception to one; `handle_api_errors` prefixes
+  `"<tool> failed: "`.
+* **`audit.py`** — `AuditLog.write/tail`, `summarize`, `redact`, rotation,
+  fallbacks. `safety._audit` writes the gated events; `safety._audited_directly`
+  the ungated ones.
+* **Modes** — `safety.confirm_mode()`, `propose_operation` (tools call it as before), `execute_operation` (the one
+  place an operation runs: request or executor, progress, audit, resolve-cache
+  clear), `confirm_proposed` (body of `confirm_operation`).
+  `tools/operations.py` registers `confirm_operation` /
+  `get_operation_status` only when `token_tools_enabled()`.
+
+### Decisions
+
+* **Classes are read / write / destructive**, not the brief's four. "Credential
+  sensitive" is not a class of *effect* and has no MCP hint; results that can
+  carry secrets are still wrapped by `sensitive_result` (label
+  `credential_sensitive`), and Phase 5 handles credential arguments.
+* **`readOnlyHint=True` only for tools that send GET / HEAD or nothing.**
+  `check_all_image_updates` (POST), `scan_image_vulnerabilities`,
+  `test_registry` (POST) are `write` although they "only look". The four stub
+  tools that would write if implemented (`exec_in_container`,
+  `trigger_webhook`, `create_volume_directory`, `upload_to_volume`) are
+  `write`, `delete_volume_file` is `destructive`; `get_container_logs` /
+  `get_container_stats` are `read`. `read_audit_log` and
+  `get_operation_status` are local reads.
+* **`openWorldHint=False` for every tool**, also pull / search (the brief
+  suggested true for registry access): the server itself only ever talks to the
+  configured Arcane instance, and for the Hermes deployment a single consistent
+  value was decided.
+* **Deviation from the brief's destructive list: `build_project`,
+  `build_image`, `pull_image`, `pull_project_images` are `write`, not
+  destructive, and not gated.** Checked in the Go source: `BuildProjectServices`
+  (`project/service.go:2027`) only calls `composeCoordinator.BuildServices`,
+  `PullProjectImages` (`:1934`) only pulls; neither recreates a container nor
+  deletes anything. `archive_project` only sets `is_archived` and refuses a
+  running project (`:1280-1313`). Destructive by semantics although the name
+  does not say so (reasons and sources in
+  `test_classification.py::MUST_BE_DESTRUCTIVE`): `kill_container`,
+  `redeploy_container`, `update_container`, `deploy_project`, `update_project`,
+  `update_project_images`, `update_project_services`, `redeploy_project`,
+  `project_down`, `restore_volume_backup`, `stop_all_containers`,
+  `trigger_upgrade`, `run_updater`, `unignore_vulnerability`.
+* **Gated = every destructive row + `restart_project`,
+  `start_all_containers`, `start_stopped_containers`** (they were gated
+  before). `confirm_operation` is destructive (it runs whatever was proposed)
+  and is the only ungated destructive row.
+* **Unknown `ARCANE_MCP_CONFIRM` value: error, not "strictest mode".**
+  `server.py` calls `confirm_mode()` at import, so the server does not start;
+  a gated tool on a server built some other way raises `ConfigurationError`
+  before anything is stored, asked or sent
+  (`test_safety.py::test_unknown_confirm_mode_fails_closed`,
+  `::test_server_does_not_start_with_an_unknown_mode`,
+  `::test_gated_tool_with_an_unknown_mode_does_nothing`). Unset / empty = `elicit`.
+* **Elicitation**: `ctx.elicit(message, response_type=["yes", "no"])` — a
+  typed choice, not the deprecated `None` form; only an *accepted* `"yes"`
+  runs. "Unsupported" (→ token flow with a `note`) is: no MCP session
+  (`mcp.call_tool` on the server object), capability not advertised, or the
+  client answering the request with an `McpError`. The message is at most 2000
+  characters, each `extra` value 700, values pass `audit.summarize` (redacted).
+  One narrow `# type: ignore[arg-type]` on the `elicit` call: mypy sees only
+  the first overload of `Context.elicit` in fastmcp 3.3.1.
+* **Token mode** has no `operation_hash`. The token is 16 hex characters from
+  `secrets`, valid once, 120 s (`TOKEN_TTL`). The proposal says in `next_step`
+  that the second call is a check for the agent, not approval by the user.
+* **`none` mode** still writes `operation_proposed` and `operation_result`
+  (no `operation_approved`: nobody approved inside this server).
+* **Errors — when a failure is still a result.** Decided once: a *single*
+  request that fails, including one action stream that reports an error or is
+  cut off, is an MCP error (the text carries the last 5 log lines and the
+  activity id). A *multi-step executor that ran to its end* and partly failed
+  (`update_project_images`: pull ok, redeploy failed; timeout while polling)
+  returns its summary with `success: false` — the model needs to know which
+  steps happened — and is audited as failed. An executor that raises is an MCP
+  error. User decline / cancel is a result (`executed: false`), not an error.
+* **Error text**: `"<tool> failed: <METHOD> <path> failed: HTTP <status>:
+  <Arcane's text>. Candidates: ... Hint: ..."`, at most 1500 characters
+  (`MAX_ERROR_CHARS`) and never more than the response budget (`ToolFailure.__str__`
+  → `budget.fit_error_text`; the middleware bounds errors of undecorated tools,
+  `test_errors.py::test_middleware_bounds_errors_of_tools_without_the_decorator`).
+  The path is shown without query string; headers never. Arcane's text comes
+  from Huma problem documents (`detail` + `errors[].message`) or
+  `{"error"|"message"}`; an HTML page is quoted short.
+* **Never retried**: `api_request` sends once; httpx has no retry configured.
+  A timeout / broken connection on a POST / PUT / PATCH / DELETE says the
+  outcome is unknown and to check first
+  (`test_errors.py::test_a_failed_change_is_sent_exactly_once`,
+  `::test_timeout_of_a_change_says_the_outcome_is_unknown_and_is_not_retried`).
+* **Audit of ungated writes** (HERMES item 5: "record the four action tools").
+  `@tool(mcp)` installs a per-call list (`client.sent_changes`); `api_request`
+  appends every non-GET/HEAD request line; if the call did not go through the
+  confirmation path, one `operation_result` with `mode: "direct"` is written.
+  So `restart_container`, `start_container`, `pull_project_images` and (until
+  it is gated) `redeploy_project` are audited now, without any code in the tools.
+* **Audit entries** are bounded at 4000 characters; `result` is
+  `summarize(result)` (strings 200 chars, lists first / last 3, dicts 24 keys,
+  depth 6). Confirmation tokens are not logged; events of one operation share
+  `op`, a random id that grants nothing. The body is never logged, only a
+  summary of it as `arguments`. Redaction is by key name (token, password,
+  passwd, passphrase, secret, key, authorization, credential — substring, any
+  case, any depth), by `NAME=value` / `NAME: value` inside strings, and URL
+  user-info. Known over-redaction: any key *containing* `key` (e.g.
+  `keyword`) is redacted — accepted for a log.
+* **Audit destination**: configured path → `<tempfile.gettempdir()>/arcane-mcp-audit.log`
+  → stderr; a failed destination is not tried again in that process. The file
+  is opened with `O_NOFOLLOW`, mode `0600` (the fallback is in a shared
+  directory). `read_audit_log` returns `{"log", "returned", "items"}` and a
+  `note` when the log goes to stderr (nothing can be read back then).
+* **Tool descriptions are mode-neutral** ("Asks for confirmation."); a guard
+  refuses "confirmation token" / "confirm_operation" in any description outside
+  the two token tools.
+
+### Guards
+
+* `tests/test_classification.py` — table ⇔ registry; title + four hints per
+  tool, also on the wire; read rows send only GET / HEAD and never propose;
+  any tool that sends an unsafe method is not read; `remove_` / `prune_` /
+  `delete_` / `clear_` names, every tool that sends DELETE and
+  `MUST_BE_DESTRUCTIVE` are destructive; every destructive row is gated; a
+  tool proposes exactly when its row says gated, except `PENDING_GATING`; the
+  26 read / 4 action Hermes tools (`readOnlyHint is True` / `is False`).
+* `tests/test_tool_module_hygiene.py` — additionally: a lone `@tool(mcp)` is
+  the only registration, no `mcp.tool`, no `handle_api_errors`, no
+  `get_audit_log` / `AuditLog` / `execute_operation` / `confirm_proposed` /
+  token store in a resource module.
+* `tests/test_confirmation.py` (modes through `fastmcp.Client`),
+  `tests/test_safety.py` (mode parsing, token store, proposal shape, audit of
+  each path), `tests/test_errors.py`, `tests/test_audit.py`.
+* `tests/conftest.py`: `call_tool_error`, `call_tool_any`, `audit_entries`;
+  autouse `isolated_safety_state` (per-test audit file and token store,
+  `ARCANE_MCP_CONFIRM=token`).
+
+### Open after Phase 4 core
+
+* `PENDING_GATING` (must be emptied by the gating step): `redeploy_project`,
+  `redeploy_container`, `update_container`, `update_project_services` — rows
+  say gated, the tools still send directly (they are audited as `direct`);
+  `delete_volume_file` is a stub that Phase 6 removes.
+* `pull_project_images` is `write` and ungated (the brief's 4.2 says "decide
+  per spec semantics": it only pulls). The gating step may still decide to
+  gate it by setting `gated=True` on the row.
+* A read tool that reveals secrets on request (4.7 `reveal_secrets=True`) is
+  not covered by either audit path; `SAFETY.md` §6 says how to add it.
+* `agent_token` is still an argument and travels in `Operation.agent_token` /
+  `executor_args`; it is redacted from proposals, elicitation text and audit
+  entries (`test_safety.py::test_agent_token_never_reaches_the_audit_log_or_the_proposal`).
+  Phase 5 removes it.
+* `README.md`, `CHANGELOG.md`, `.skills/arcane-mcp/SKILL.md` still describe
+  `operation_hash`, `classify_tool` and the old error shape (Phase 8).
+  `server.py` still logs "Registered 14 tool modules" and is named
+  `opencode-arcane-mcp` (Phase 8).
+* Not verifiable without a client: how Hermes / mcp-proxy render an
+  `isError` result and an elicitation request; whether a given client shows
+  the `title`. Elicitation was exercised with FastMCP's in-memory client only.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -1086,3 +1272,50 @@ Added by the Phase 3 review fixes:
   `restart_project` verify a UUID (one extra `GET`) and return
   `{error, candidates, hint}` for an unknown one instead of a token.
 * `update_project_services`: new optional `services` argument; description rewritten.
+
+From Phase 4 core:
+
+* **Failed calls are MCP errors.** A tool call that fails returns
+  `isError: true` with one short text (`"<tool> failed: ... Hint: ..."`)
+  instead of a result `{"error", "status_code", "detail"}`. This includes HTTP
+  errors, transport errors, a missing configuration, refused IDs, unresolved
+  projects (the candidates are in the text), the "not supported" stub tools,
+  and a single action stream (`pull_image`, `build_image`, `build_project`,
+  `pull_project_images`, `redeploy_project`) that reports an error or is cut
+  off (was a result with `success: false`). `update_project_images` still
+  returns its summary with `success: false` when a step failed.
+* **`ARCANE_MCP_CONFIRM`** (new; `elicit` | `token` | `none`, default
+  `elicit`): gated tools now ask the user through MCP elicitation and run in
+  the same call; clients without elicitation get the token flow. An unknown
+  value stops the server from starting.
+* **`operation_hash` is gone**: not in proposals, not an argument of
+  `confirm_operation(token)`.
+* **Proposal shape**: `{"status": "confirmation_required", "confirmation_token",
+  "expires_in_seconds", "action", "target", "classification", "warning",
+  "next_step", ...extra}`; `classification` is `write` or `destructive` (was
+  `reversible_write` / `destructive_write`). A declined elicitation returns
+  `{"status": "declined" | "cancelled", "executed": false, ...}`.
+* **Removed tool: `classify_tool`.** `confirm_operation` and
+  `get_operation_status` are not registered with `ARCANE_MCP_CONFIRM=none`.
+  `get_operation_status` returns `{valid, expires_in_seconds, action, target,
+  classification, request}`.
+* **Every tool has a title and explicit annotations** (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint=false`); clients that
+  act on annotations (approval prompts, replays) behave differently.
+* **Audit log format**: events `operation_proposed`, `operation_approved`,
+  `operation_declined`, `operation_result` with `op`, `action`, `target`,
+  `env_id`, `classification`, `mode`, `success`, `duration_ms`, short `result`
+  / `error`; no full responses, no tokens, secrets redacted. Ungated writes
+  are logged too (`mode: "direct"`). The file is rotated at 5 MB (3 files),
+  created with mode 0600, and falls back to the temp dir, then stderr, when
+  the configured location is not writable; `ARCANE_MCP_AUDIT_LOG=stderr` / `-`.
+* **`read_audit_log`** returns `{"log", "returned", "items"}` (at most 1000
+  entries, read from the end of the file).
+* **`trigger_webhook`** (stub) no longer echoes the hook token.
+* Descriptions of the gated tools no longer mention confirmation tokens.
+* Python API: `handle_api_errors` raises `ToolFailure`; `try_api_request`
+  returns `(None, ToolFailure)`; `resolve_project` raises `ToolFailure`;
+  `safety.ToolClass` values are `read` / `write` / `destructive`;
+  `compute_operation_hash`, `compute_resource_hash` and `CLASSIFICATION_LABELS` are removed, `AuditLog`
+  moved to `arcane_mcp.audit`; tools are registered with
+  `safety.tool(mcp)`.
