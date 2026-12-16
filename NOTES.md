@@ -794,6 +794,9 @@ in `LIST_TOOLS` or justified in `OTHER_LIST_READERS`; both tables are strict.
 
 ### Measured result sizes — the 30 tools of the `HERMES.md` deployment
 
+(State after Phase 3. The current table, with the annotation values of each
+tool, is in "Phase 4 — integration".)
+
 `uv run python -m tests.hermes_report` (asserted in
 `tests/test_hermes_tools.py`). Arcane is mocked with records generated from the
 v3.1.1 response schemas (`tests/payloads.py`): **every** optional field
@@ -1129,6 +1132,10 @@ Commits: `37e478d` (table + annotations), `5f4eabb` (MCP errors), `740576e`
 
 ### Open after Phase 4 core
 
+(The first three points were closed by "Phase 4 — integration" below: the
+pending set is empty, `pull_project_images` stays ungated, and reveals are
+audited as `secrets_revealed`.)
+
 * `PENDING_GATING` (must be emptied by the gating step): `redeploy_project`,
   `redeploy_container`, `update_container`, `update_project_services` — rows
   say gated, the tools still send directly (they are audited as `direct`);
@@ -1149,6 +1156,263 @@ Commits: `37e478d` (table + annotations), `5f4eabb` (MCP errors), `740576e`
 * Not verifiable without a client: how Hermes / mcp-proxy render an
   `isError` result and an elicitation request; whether a given client shows
   the `title`. Elicitation was exercised with FastMCP's in-memory client only.
+
+## Phase 4 — integration (gating, previews, secrets, compose plan; all tools in all modes)
+
+Scope: the rest of brief Phase 4 (4.2 gating, 4.7 secrets in results, 4.8
+compose plan, 4.9 prune previews, 4.10 tests) on top of "Phase 4 core", plus
+the Hermes scenario. Four feature agents changed the tool modules; this step
+reviewed and unified their work, added the cross-cutting guards and committed
+it per concern.
+
+### What exists now
+
+* **Every gated row proposes.** `PENDING_GATING` is gone from
+  `tests/test_classification.py`; the only tools that cannot be driven to a
+  proposal are the stubs in `NO_REQUEST_TOOLS` (they refuse first; Phase 6
+  removes them). 129 tools: 59 read, 40 write, 30 destructive; 33 ask for
+  confirmation. `docs/tool-classification.md` is generated from the table
+  (`safety.classification_document()`); a test fails when they differ. The
+  README (Phase 8) should include or link it — brief 4.2 "document the table".
+* **Newly gated:** `redeploy_project`, `update_project_services`,
+  `redeploy_container`, `update_container`. `pull_project_images` and
+  `build_project` stay ungated writes (Phase 4 core decision: they only pull /
+  build).
+* **`src/arcane_mcp/previews.py`** — one vocabulary for previews. A *category*
+  is `{count, [count_is_minimum], [reclaimable_bytes, reclaimable], items,
+  [items_omitted]}`; `prune_images` / `prune_volumes` / `prune_networks`
+  return one (plus `notes`, `next_step`), `prune_system` one per kind under
+  `would_remove` (plus `mode` and a one-line `summary`). `PREVIEW_SCAN` (500
+  records read), `PREVIEW_ITEMS` / `REPORT_ITEMS` (10 listed), `human_size`,
+  `byte_count`, and Docker's rules (`is_dangling_image`,
+  `is_anonymous_volume`, `is_predefined_network`) exist once. The four agents
+  had three copies of `_human` / `_bytes`, two of the dangling test, two of the
+  anonymous label and two different item keys (`images` / `volumes` /
+  `networks` vs `items`).
+* **`safety.preview_wanted()`** replaces eleven copies of
+  `confirm_mode() is not ConfirmMode.NONE`: a gated tool fetches a preview only
+  when somebody will read it. In `none` mode it sends exactly its one changing
+  request (so an unknown target is the 404 of that request). `dry_run` always
+  previews.
+* **Secrets in results — masked by default, in one place.** `@tool(mcp)`
+  passes every result through `audit.mask_secrets` (`safety._mask_output`):
+  strings under secret-looking keys, `NAME=value` strings with such a name,
+  secret-looking lines in `composeContent` / `envContent` / `content`
+  (`audit.TEXT_KEYS`), URL user-info. `confirmation_token` is exempt. A result
+  that carries a credential on purpose is marked `safety.unmasked(...)`
+  (`reveal_secrets=True`, the token of a new webhook, registry records).
+  Read tools over env vars / compose files have `reveal_secrets`
+  (`safety.RevealSecrets`, `secret_bearing_result`): `inspect_container`,
+  `inspect_image`, `get_project`, `get_project_compose`, `get_project_file`,
+  `get_project_runtime`, `read_volume_file`. Their default result is
+  `{secrets_redacted, note?, data}` with Arcane's `{success, data}`
+  envelope taken off; a reveal is one `secrets_revealed` audit entry.
+  `get_environment` is masked without a reveal option.
+* **`safety.refuse_masked_content`**: `deploy_project` / `update_project`
+  refuse compose content that still contains `[redacted]` — otherwise "read
+  (masked), edit, save" would overwrite every secret with the placeholder.
+* **Compose plan** (`compose.py`, `yaml.safe_load`), **short stream
+  summaries** (`workflows.action_summary`), **`run_updater(dry_run=...)`** —
+  as the project agent's report describes; details in the module docstrings
+  and `docs/api-notes.md` §updater.
+* **Name previews for `remove_container` / `kill_container`** (one inspect
+  when a preview is wanted): the confirmation says `'radarr' (4f9a1c2b3d4e)`
+  and whether it is running.
+
+### Guards added in this step
+
+* `tests/test_gated_modes.py` — every gated row × `none` / `token` / `elicit`
+  accept / decline / cancel (161 cases), generated from the table.
+* `tests/test_no_secret_leaks.py` — every tool against answers generated from
+  the spec's schemas with a credential planted in every secret-looking field,
+  env list, label map and file text, and with planted credential arguments;
+  token and none mode, compact and `detail`. Nothing planted may be in the
+  audit file, a proposal, an elicitation text or (except
+  `RETURNS_A_CREDENTIAL`) a result. This found real leaks that the per-tool
+  work had missed: labels in `inspect_volume` / `inspect_network` /
+  `create_volume`, `get_docker_info`, the `Project` record that
+  `update_project` returns after confirmation (compose file with env values),
+  and list values under secret-looking keys. That is why masking moved into
+  `@tool(mcp)`.
+* `tests/test_hermes_scenario.py` — see below.
+* `tests/test_previews.py`, more cases in `tests/test_mask_secrets.py`,
+  `tests/test_audit.py` (linear-time redaction).
+
+### Decisions and deviations
+
+* **`deploy_project` is `write` (gated), title "Create project"** — not
+  destructive as the brief's list and the Phase 4 core table had it. Verified
+  in `project/service.go` `CreateProject` (`:1480-1560`): it creates a unique
+  directory, writes the files and stores the project with status stopped;
+  nothing is started and nothing existing is overwritten. It still asks for
+  confirmation because the stored file is what the next deploy executes.
+  Consequence for clients: `destructiveHint` is now false for it.
+* **Blanket masking over-masks by design**: a label or env *name* that
+  contains `key` / `token` (e.g. `traefik.http.routers.keycloak.rule`) has its
+  value hidden, as do Docker's `Swarm...SigningCAKey` and a job's
+  `settingsKey`. `reveal_secrets=True` exists on the inspect tools; for other
+  tools there is no way to see such a value through this server. Registry
+  records keep `awsAccessKeyId` (Phase 3 decision) through `unmasked`.
+  Our own result keys must not look secret: the compose diff's `keys` became
+  `settings`.
+* **Masked by name only.** A secret in free text under a neutral key (a
+  `command` line with `--password hunter2`, a log line, an activity message)
+  is not recognised. Separate argv items are not either.
+* **`get_project_compose` no longer returns the file as it is.** An agent that
+  wants to edit a compose file must read it with `reveal_secrets=true`; the
+  note in the masked result and the refusal in `update_project` both say so.
+* **`redeploy_project` / `redeploy_container` / `prune_images` /
+  `prune_volumes` / `prune_networks` run as named executors** although each is
+  one request, so that every mode returns a short report instead of a log or a
+  record with env vars. Their audit / elicitation request line is
+  `steps: <name>` rather than the POST path.
+* **`run_updater`** sends `automatic=true` by default (an agent's finding:
+  `updater/handler.go:55` — without it a manual run also updates containers
+  the operator excluded); `include_excluded=True` restores the old behaviour.
+  `dry_run=True` is Arcane's own dry run: a direct, audited POST, not a GET
+  preview.
+* **`resolve.resolve_container_id` is deleted** (no tool used it any more;
+  `update_container` gets the ID from the inspect call it makes for its
+  preview).
+* **Previews are estimates and say so.** Not locked against changes between
+  preview and prune; shared image layers are counted in full for dangling
+  images; networks used only by stopped containers are not listed although
+  Docker prunes them; the build cache has a size but no list.
+
+### Bug found while integrating: quadratic redaction
+
+`audit.redact_text` (used for every audit entry, every error text and the
+compose diff) rescanned long runs of name characters from every position:
+20 KB of `a.a.a.` took 11 s, 100 KB of one letter 8 s. Both patterns are
+bounded now (`_NAME` at most 128 characters on either side of the secret word,
+the URL scheme starts at a boundary); 200 KB takes milliseconds.
+Regression: `tests/test_audit.py::test_redaction_is_linear_in_the_length_of_the_text`.
+An unbroken identifier of more than 128 characters before the secret word is
+no longer recognised as one name (the match starts at a later word boundary
+inside it, if there is one).
+
+### Test suite run time
+
+`uv run pytest --durations=25` showed no slow test but a slow *fixture*: every
+test built a FastMCP server with 130 tools, i.e. 130 pydantic schemas, 0.16 s
+each time — about 470 s of the 472 s suite. `tests/conftest.py` now builds the
+tool objects of each module once per session (`_module_tools`) and adds them
+to each test's fresh server; `operations` is still registered for real
+(mode-dependent). 472 s → about 100 s with 520 more tests. Two tests were
+slow on their own: the redaction regexes above (8 s), and a 50 KB exception
+message that FastMCP renders through rich's traceback logger (21 s; the test
+uses 5 KB now). Left alone: `find_project` in `test_budget_all_tools.py`
+(12 s + 10 s — it reads 26 pages of 500 KB by design).
+
+### The Hermes deployment (`ARCANE_MCP_CONFIRM=none`)
+
+`tests/test_hermes_scenario.py`, through the in-memory MCP client:
+
+* 127 tools, no `confirm_operation` / `get_operation_status`; on the wire the
+  26 read tools have `readOnlyHint: true`, the 4 action tools `false`;
+  `openWorldHint: false` everywhere.
+* Each action tool runs in the one call: exactly one POST, sent once; no
+  confirmation text in the result. Result sizes with the full-size fixtures:
+  `restart_container` 489, `start_container` 489, `pull_project_images` 1,030,
+  `redeploy_project` 1,027 characters (limit in the test: 1,500).
+* Audit: `restart_container`, `start_container`, `pull_project_images` write
+  one `operation_result` with `mode: "direct"`; `redeploy_project` (gated)
+  writes `operation_proposed` + `operation_result` with `mode: "none"`.
+* Read-only container: without `ARCANE_MCP_AUDIT_LOG` and with a home
+  directory that cannot be written, the entries are in
+  `<tmp>/arcane-mcp-audit.log` and `read_audit_log` reads them back.
+* Errors: 404 / 401 / 500 / connection refused / timeout on
+  `restart_container` are `isError: true`, at most 400 characters, start with
+  `restart_container failed: POST /api/agents/0/containers/radarr`, carry the
+  status, Arcane's text and one hint, never the API key, and the request is
+  sent once. With Arcane down every one of the 30 tools answers with `isError`.
+
+Annotations, default result and measured size of the 30 tools
+(`uv run python -m tests.hermes_report`; same fixtures as the Phase 3 table,
+which this one replaces):
+
+| tool | class | readOnly | destructive | idempotent | openWorld | answer | 1.0 result (chars) | default result now (chars) | what the default result holds | schema (chars) |
+|---|---|:-:|:-:|:-:|:-:|---|---:|---:|---|---:|
+| `list_containers` | read | yes | no | yes | no | list | 1,921,915 | 13,145 | 50 of 300 items | 2,239 |
+| `get_container_counts` | read | yes | no | yes | no | object | 149 | 149 |  | 304 |
+| `list_images` | read | yes | no | yes | no | list | 2,341,557 | 19,880 | 42 of 500 items, cut by the budget (has_more, next_start) | 1,746 |
+| `get_image_counts` | read | yes | no | yes | no | object | 162 | 162 |  | 283 |
+| `list_networks` | read | yes | no | yes | no | list | 402,353 | 7,690 | 50 of 120 items | 1,397 |
+| `get_network_counts` | read | yes | no | yes | no | object | 65 | 65 |  | 283 |
+| `list_ports` | read | yes | no | yes | no | list | 239,141 | 9,865 | 50 of 600 items | 1,182 |
+| `list_volumes` | read | yes | no | yes | no | list | 853,271 | 4,665 | 50 of 300 items | 1,526 |
+| `get_volume_counts` | read | yes | no | yes | no | object | 65 | 65 |  | 299 |
+| `get_volume_sizes` | read | yes | no | yes | no | list | 51,941 | 3,390 | 50 of 300 items | 634 |
+| `list_projects` | read | yes | no | yes | no | list | 464,548 | 13,714 | 40 of 40 items | 2,089 |
+| `get_project_counts` | read | yes | no | yes | no | object | 140 | 140 |  | 294 |
+| `get_docker_info` | read | yes | no | yes | no | object | 10,082 | 10,043 |  | 335 |
+| `check_image_update` | read | yes | no | yes | no | object | 1,834 | 1,834 |  | 367 |
+| `get_image_update_summary` | read | yes | no | yes | no | object | 109 | 109 |  | 285 |
+| `get_updater_status` | read | yes | no | yes | no | object | 251 | 459 |  | 423 |
+| `get_updater_history` | read | yes | no | yes | no | list | 606,901 | 19,229 | 24 of unknown total items, cut by the budget (has_more, next_start) | 740 |
+| `get_image_vulnerabilities` | read | yes | no | yes | no | list | 3,041,263 | 15,396 | 50 of 2000 items | 1,516 |
+| `get_vulnerability_summary` | read | yes | no | yes | no | object | 709 | 709 |  | 422 |
+| `get_vulnerability_summary_all` | read | yes | no | yes | no | object | 181 | 181 |  | 317 |
+| `list_all_vulnerabilities` | read | yes | no | yes | no | list | 3,713,593 | 19,912 | 40 of 2000 items, cut by the budget (has_more, next_start) | 1,882 |
+| `list_ignored_vulnerabilities` | read | yes | no | yes | no | list | 169,401 | 19,735 | 42 of 200 items, cut by the budget (has_more, next_start) | 1,179 |
+| `get_scanner_status` | read | yes | no | yes | no | object | 72 | 72 |  | 279 |
+| `list_activities` | read | yes | no | yes | no | list | 704,771 | 19,788 | 40 of 300 items, cut by the budget (has_more, next_start) | 1,690 |
+| `get_activity` | read | yes | no | yes | no | object | 845,772 | 14,502 | latest 50 of 500 log messages | 615 |
+| `list_events` | read | yes | no | yes | no | list | 589,001 | 19,980 | 48 of 300 items, cut by the budget (has_more, next_start) | 1,679 |
+| `restart_container` | write | no | no | no | no | object | 489 | 489 |  | 416 |
+| `start_container` | write | no | no | yes | no | object | 489 | 489 |  | 370 |
+| `pull_project_images` | write | no | no | no | no | stream | 128,190 | 1,030 | summary: the last 5 of 300 log lines, each clipped | 542 |
+| `redeploy_project` | destructive | no | yes | no | no | stream | 128,190 | 1,027 | summary: the last 5 of 300 log lines, each clipped | 540 |
+| **30 tools** | | | | | | | 16,216,605 | 217,914 | largest: 19,980 | 25,873 |
+
+Changes against the Phase 3 table: the two stream tools return a summary
+(19,710 → about 1,030 characters); `get_docker_info` lost 39 characters to
+masked fields; `list_projects` is 13,714 (Phase 3 review fixes added fields).
+The worst-case default output of a single tool is 19,980 characters
+(`list_events`), under the 20,000 budget and far under the client's 50,000.
+
+### Brief Phase 4, item by item
+
+| item | state |
+|---|---|
+| 4.1 annotations, title, one table, guard | done in core (`37e478d`); `deploy_project` reclassified here |
+| 4.2 gating consistency | done; `pull_project_images` deliberately ungated (only pulls); table documented in `docs/tool-classification.md`, README in Phase 8 |
+| 4.3 modes elicit / token / none | done in core; every gated tool × every mode in `tests/test_gated_modes.py` |
+| 4.4 dead resource-change detection | deleted in core (no `resource_hash` / `inspect_endpoint` left in `src`) |
+| 4.5 `classify_tool`, `__import__("time")` | deleted in core |
+| 4.6 audit events, summaries, redaction, rotation, tail | done in core; leak guard over all tools here |
+| 4.7 redact env values unless `reveal_secrets` | done, and wider than asked: every tool result is masked by default |
+| 4.8 compose plan with `yaml.safe_load`, risks, diff | done (`compose.py`, `tests/test_compose.py`) |
+| 4.9 prune previews | done for images, volumes, networks, system, activity history; build cache is size only and says so |
+| 4.10 tests per mode, audit, redaction, rotation, compose, previews | done |
+| HERMES 1 annotations | done; values pinned in `tests/test_hermes_scenario.py` |
+| HERMES 3 errors as `isError` with short text | done in core; scenario test here |
+| HERMES 5 audit default / fallback, the four action tools, no secrets | done |
+
+### Open after Phase 4
+
+* `agent_token` is still a tool argument (Phase 5). It is redacted in
+  proposals, elicitation texts and audit entries; the leak guard plants it.
+* Stubs (`exec_in_container`, `get_container_logs`, `get_container_stats`,
+  `trigger_webhook`, the three volume workspace writes) still exist (Phase 6).
+  `trigger_webhook`'s text says the route was removed in v3; it exists in
+  v3.1.1 as a hidden, token-authenticated route
+  (`backend/internal/webhook/module.go:40-49`) — Phase 6 decides.
+* `KNOWN_DRIFT` still lists `stop_container` / `restart_container` timeout,
+  `create_container`, `commit_container`, `create_network`, `search_images`,
+  `pull_image`, `build_image`, `tag_image` (Phase 6). Fixed here because the
+  safety work needed them: `prune_system` body, `update_container` body,
+  `remove_image` `force`, `prune_images` mode.
+* `run_updater`'s real run returns Arcane's `UpdaterResult` as it is (bounded
+  by the budget only).
+* `remove_volume` turns container IDs into names from one page of 100
+  containers; users beyond that are shown as short IDs.
+* README, CHANGELOG, SKILL.md still describe 1.0 (Phase 8).
+* Not verifiable without a live Arcane or a real client: that Huma accepts the
+  mode-object prune bodies; that `inUse=false` selects exactly what Docker's
+  prunes remove; the anonymous-volume label on real lists; the item list of a
+  real updater dry run; how a client renders a 2,000-character elicitation;
+  how Hermes / mcp-proxy show an `isError` result.
 
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
@@ -1319,3 +1583,64 @@ From Phase 4 core:
   `compute_operation_hash`, `compute_resource_hash` and `CLASSIFICATION_LABELS` are removed, `AuditLog`
   moved to `arcane_mcp.audit`; tools are registered with
   `safety.tool(mcp)`.
+
+From Phase 4 integration:
+
+* **Newly asking for confirmation:** `redeploy_project`,
+  `update_project_services`, `redeploy_container`, `update_container`.
+* **Secrets are masked in every tool result** (`[redacted]`): values under
+  secret-looking keys, `NAME=value` strings, secret-looking lines of compose /
+  `.env` / file content, URL passwords — also with `detail=True`.
+* **New result shape `{secrets_redacted, note?, data}`** (the record directly
+  under `data`, without Arcane's `{success, data}` envelope) and a new
+  `reveal_secrets` argument on `inspect_container`, `inspect_image`,
+  `get_project`, `get_project_compose`, `get_project_file`,
+  `get_project_runtime`, `read_volume_file`; `get_environment` returns the
+  same shape without the option. With `reveal_secrets=true` the result is
+  `{classification, warning, data}` and the call is audited.
+* **`deploy_project` / `update_project`** refuse invalid YAML, a compose file
+  without services and content that contains `[redacted]`; their proposals
+  carry a computed `risk_level`, `risks`, `changes`, `diff`, `rename` and a
+  new `plan` shape. `update_project` without arguments is an error.
+  `deploy_project` is annotated `destructiveHint: false`.
+* **`redeploy_project`, `pull_project_images`, `build_project`** return a
+  short summary (`success`, `action`, `project`, `activityId`, `log_lines`,
+  `log_tail`, `warnings`) instead of the parsed stream (`logs`, `done`).
+  `redeploy_container` returns `{success, replaced, container}` instead of
+  `ContainerDetails`.
+* **`prune_system`**: `images` / `volumes` / `build_cache` are mode strings
+  (`dangling|all|none`, `anonymous|all|none`, `unused|all|none`), no longer
+  booleans; the default no longer prunes all unused images; the request body
+  is the spec's mode objects.
+* **`prune_images`** has `mode` (`dangling` default | `all`) and always sends
+  it — 1.x sent no body, which Arcane reads as "all unused images".
+* **Dry runs are real previews** with a new shape (`dry_run`, `count`,
+  `reclaimable_bytes`, `reclaimable`, `items`, `items_omitted`, `notes`,
+  `next_step`; `prune_system`: `would_remove` per kind):
+  `prune_images`, `prune_volumes`, `prune_networks`, `prune_system`,
+  `clear_activity_history` (`would_delete`). The executed `prune_images` /
+  `prune_volumes` / `prune_networks` return `{success, deleted_count,
+  space_reclaimed, deleted, ...}` instead of Arcane's envelope.
+* **`remove_image`** sends `force` as a query parameter (the JSON body was
+  ignored by Arcane, so `force=True` never worked).
+* **Gated tools send GETs before proposing** (not in `none` mode):
+  `remove_image`, `remove_volume`, `remove_network`, `remove_container`,
+  `kill_container`, `restore_volume_backup`, `delete_webhook`,
+  `delete_registry`, the three bulk container actions, the prunes; an unknown
+  image / volume / network / container / registry is an error at that point.
+  Their proposals carry extra keys (`image`, `volume`, `network`, `container`,
+  `backup`, `webhook`, `registry`, `would_remove`, `count`).
+* **`run_updater`** sends `automatic=true` by default (containers excluded
+  from updates are left alone; `include_excluded=True` for the old behaviour)
+  and has `dry_run`.
+* **Registries**: `get_registry`, `create_registry`, `update_registry` return
+  the record without credential fields; `update_registry` without fields is an
+  error. **Webhooks**: `list_webhooks(detail=True)` no longer returns
+  `tokenPrefix`; `create_webhook` returns a flat record with `token` and `note`.
+* **Audit log**: one more event, `secrets_revealed` (a read with `reveal_secrets=true`).
+* New runtime dependency `pyyaml`.
+* Python API: `resolve.resolve_container_id` is removed; `safety.sensitive_result`
+  marks its result unmasked; new `safety.secret_bearing_result`, `masked_result`,
+  `unmasked`, `preview_wanted`, `refuse_masked_content`, `classification_document`;
+  new modules `arcane_mcp.previews` and `arcane_mcp.compose`;
+  `projects._parse_compose_plan` is gone.

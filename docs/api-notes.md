@@ -464,8 +464,49 @@ an activity ID (activities of type `auto_update` are the cross-reference:
 | `updateApplied` | boolean |  |
 | `updateAvailable` | boolean |  |
 
-`UpdaterOptions.dryRun` exists: `POST /updater/run` with `{"dryRun": true}` is the
-API's own preview of what an updater run would do (not verified live).
+#### What `dryRun` really does (read in the source, not observed live)
+
+`POST /agents/{id}/updater/run` with `{"dryRun": true}` is a preview that pulls
+nothing and recreates nothing. Evidence, Arcane v3.1.1 and its updater engine
+`kit.getarcane.app/updater` v0.12.4 (`backend/go.mod:102`):
+
+| Where | What happens with `DryRun` |
+|---|---|
+| `backend/internal/updater/handler.go:50-56` | body field is passed on as `UpdaterOptions.DryRun` |
+| `backend/internal/updater/service.go:358-364` (`applyBatch`) | handed to the engine: `s.engine.ApplyPending(ctx, updater.Options{Force, DryRun, IgnoreSettingsExclusions})` |
+| engine `types.go:16-18` | "DryRun reports what would be updated without pulling or recreating anything." |
+| engine `apply.go:133-136` (`applyUpdatePlan`, image-wide records) | `if opts.DryRun { return StatusSkipped, "" }` — before `ImagePuller.PullImage`; nothing becomes `StatusUpdated`, so `RestartContainersUsingOldImages` is not reached and no record is cleared (`!plan.pulled`) |
+| engine `targeted.go:306-317` (`pullTargetPlans`, container / tag records) | each planned container is reported as `StatusSkipped` with `UpdateAvailable: true`, `OldImage`, `NewImage`, and un-marked for restart; `targeted.go:111` skips `executeRestartPlans`; `targeted.go:132` skips `ClearImageUpdateRecord` |
+| engine `container.go:103-113` (`UpdateContainer`, only with `resourceIds`) | reported as `StatusSkipped` before the pull |
+| `service.go:374-379` | the orphaned-record cleanup is skipped |
+
+So in a dry-run result an item with `status: "skipped"`, **no `error`** and a
+`newImages.main` is something a real run would update (`updateAvailable` is
+`true` on the container path and unset on the image-wide path); an item that is
+`skipped` **with** an `error` is one the run leaves alone, the `error` being the
+reason (excluded, unmanaged, immutable reference ...). `updated` / `restarted`
+are 0.
+
+It is not free of side effects on Arcane's side, which is why the tool does not
+treat it as a read: it takes the update lock (`acquireUpdate`, a run in
+progress makes it fail), starts an `auto_update` activity with metadata
+`{"dryRun": true}` (`service.go:266-276`), writes two `auto-update` events
+(`service.go:344-351`, `:381-390`) and **one updater-history row per item**
+(`RunRecorder.RecordUpdateRun`, engine `results.go:42-47` →
+`service.go:1803-1819`) with status `skipped`.
+
+`automatic` (query, boolean): `IgnoreSettingsExclusions: !input.Automatic`
+(`handler.go:55`). **Without `automatic=true` a manual run also updates
+containers that are excluded from updates** (opt-out label, settings
+exclusions) — engine `types.go:19-22`, `apply.go:34` (`usedImages(...,
+exclusionPolicy(!opts.IgnoreSettingsExclusions))`). The scheduled job honours
+them. `run_updater` therefore sends `automatic=true` unless
+`include_excluded=True`.
+
+Not verified without a live Arcane: the exact item list a dry run returns for a
+real host (the mapping above is from the code paths), and how long a dry run
+takes (the targeted path inspects every container and may query registries for
+tag selection).
 
 ## 4. Prune
 
@@ -481,9 +522,9 @@ API's own preview of what an updater run would do (not verified live).
 * **`images/prune` with no body and no `dangling` query prunes ALL unused images**,
   not just dangling ones: the mode falls through to
   `Ternary(input.Dangling, "dangling", "all")` with `Dangling` defaulting to false
-  (`backend/internal/image/handler.go:481-496`). The current `prune_images` tool
-  sends neither, so it is `docker image prune -a`. Send `{"mode": "dangling"}` (or
-  `?dangling=true`) for the conservative behaviour.
+  (`backend/internal/image/handler.go:481-496`). The 1.x `prune_images` tool
+  sent neither, so it was `docker image prune -a`. Since Phase 4 the tool always
+  sends `{"mode": "dangling" | "all"}` (default `dangling`).
 * `volumes/prune` removes **unused anonymous volumes only** (Docker's default
   without `all`), skipping Arcane-internal volumes
   (`backend/internal/volume/service.go:601-607`). Named volumes are pruned only
@@ -497,7 +538,16 @@ API's own preview of what an updater run would do (not verified live).
   `none|unused|olderThan`; buildCache `none|unused|all|olderThan`. The Go decoder
   still tolerates legacy booleans (`types/system.go:402-560`) but the published
   schema says object and Huma validates the schema first, so the booleans the
-  current `prune_system` tool sends are expected to be rejected.
+  1.x `prune_system` tool sent are expected to be rejected. Since Phase 4 the tool
+  sends mode objects and leaves out every category that is not selected.
+* The manual `POST /system/prune` does not wait: it starts a background activity
+  and answers `{success, activityId}` at once
+  (`backend/internal/system/children/prune/service.go`); what was removed is in
+  that activity.
+* `POST /api/webhooks/trigger/{token}` still exists in v3.1.1 as a hidden,
+  token-authenticated route (`backend/internal/webhook/module.go:40-49`,
+  `Hidden: true`), so it is not in the published spec. The `trigger_webhook`
+  stub says the route was removed; Phase 6 decides whether to implement it.
 
 `PruneAllResult`:
 

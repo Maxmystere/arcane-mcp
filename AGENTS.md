@@ -98,8 +98,28 @@ def register(mcp: FastMCP) -> None:
   in **`safety.TOOLS`** — the one classification table: class `read` / `write` / `destructive`,
   `idempotent`, `gated`, title — and derives the title and all four MCP hints from the row
   (`readOnlyHint` is true only for `read`; `openWorldHint` is always false). No row, no tool.
-  It also applies `client.handle_api_errors` and, for non-read tools, the audit wrapper. Never use
-  `@mcp.tool()` or `handle_api_errors` in a tool module.
+  It also applies `client.handle_api_errors`, the secret mask (next point) and, for non-read
+  tools, the audit wrapper. Never use `@mcp.tool()` or `handle_api_errors` in a tool module.
+  `docs/tool-classification.md` is the table as a document (generated; a test keeps it in step).
+- **No secret reaches the model by default.** `@tool(mcp)` passes *every* result — results,
+  proposals, lists with `detail=True` — through `audit.mask_secrets`: a string under a
+  secret-looking key (`token`, `password`, `secret`, `key`, `authorization`, `credential` anywhere
+  in the name), a `NAME=value` string with such a name, secret-looking lines inside
+  `composeContent` / `envContent` / `content`, and `user:pw@` in URLs become `[redacted]`. So a
+  new tool that just returns Arcane's answer leaks nothing. Consequences:
+  - A read tool whose data carries env vars or compose files takes
+    `reveal_secrets: RevealSecrets = False` and returns
+    `secret_bearing_result(body, reveal=reveal_secrets, action="<tool>", target=..., env_id=...)`:
+    `{secrets_redacted, note?, data}` by default, the real values plus a `secrets_revealed` audit
+    entry on request (`inspect_container`, `inspect_image`, `get_project`, `get_project_compose`,
+    `get_project_file`, `get_project_runtime`, `read_volume_file`).
+  - A result that must carry a credential says so: `safety.unmasked({...})` (the token of a new
+    webhook; registry records, which `registries.py` filters field by field). The list of such
+    tools is `RETURNS_A_CREDENTIAL` in `tests/test_no_secret_leaks.py`.
+  - Do not name a result key `key`, `keys`, `token` ... unless it holds one (it would be masked);
+    `confirmation_token` is the one exception.
+  - `deploy_project` / `update_project` call `refuse_masked_content(compose_content, ...)`: a file
+    that still contains `[redacted]` is a masked copy and is not saved.
 - **A failed call is an MCP error**, not a result: any exception becomes a `ToolFailure`
   (`fastmcp.exceptions.ToolError` → `isError: true`) whose short text is
   `"<tool> failed: <METHOD> <path> failed: HTTP <status>: <Arcane's text>. Hint: <one line>"`
@@ -143,8 +163,21 @@ def register(mcp: FastMCP) -> None:
   audit-log / `execute_operation` use, and no registration other than a lone `@tool(mcp)`.
 - `tests/test_classification.py` — `safety.TOOLS` against the registry and against what each tool
   really sends (read = GET/HEAD only, DELETE = destructive, gated = proposes); the 26 / 4 split of
-  the Hermes tools. `tests/test_confirmation.py`, `tests/test_errors.py`, `tests/test_audit.py`,
-  `tests/test_safety.py` — modes, MCP errors, audit log, tokens.
+  the Hermes tools; `docs/tool-classification.md` equals the table. `tests/test_confirmation.py`,
+  `tests/test_errors.py`, `tests/test_audit.py`, `tests/test_safety.py` — modes, MCP errors, audit
+  log, tokens.
+- `tests/test_gated_modes.py` — **every** gated row of the table in `none` / `token` / `elicit`
+  (accept, decline, cancel): what is sent when, and the audit events of each path.
+- `tests/test_no_secret_leaks.py` — **every** tool against an Arcane whose answers are full of
+  planted credentials, and with planted credential arguments: none may show up in a result, a
+  proposal, an elicitation text or the audit file. A tool that hands a credential out on purpose
+  must be listed in `RETURNS_A_CREDENTIAL`.
+- `tests/test_hermes_scenario.py` — the `ARCANE_MCP_CONFIRM=none` deployment: the four action
+  tools run in one call with short, audited results; the audit log lands in the temp dir when the
+  home directory is not writable; failures are `isError` with a short text; the annotation values
+  of the 30 tools.
+- `tests/test_compose.py` (the compose plan and diff), `tests/test_previews.py` (the preview
+  vocabulary), `tests/test_mask_secrets.py`, and per module `tests/test_tools/test_*_safety.py`.
 - `tests/test_budget.py` — property-style check that any result shape fits the response budget.
 - `tests/test_budget_all_tools.py` — drives **every** tool against oversized answers (JSON and
   NDJSON stream): no result, proposal or confirmation may exceed the budget.
@@ -160,7 +193,9 @@ def register(mcp: FastMCP) -> None:
 - `tests/test_acceptance_phase3.py` — the "radarr" scenario on 40 full-size projects.
 - `tests/payloads.py` — full-size example records generated from the spec's response schemas.
 - `tests/conftest.py` — autouse fixtures clear the project-resolution cache and replace
-  `workflows.sleep` / `clock` so no test waits. The `mcp` fixture registers every resource module (`RESOURCE_MODULES`);
+  `workflows.sleep` / `clock` so no test waits. Tool objects are built once per session and added
+  to each test's fresh server (`_module_tools`; building 130 pydantic schemas per test was most of
+  the suite's run time — it takes about 100 s now). The `mcp` fixture has every resource module (`RESOURCE_MODULES`);
   `operations` is added per test with `register_operations(mcp)`; `full_mcp` /
   `build_full_server()` is every tool module plus the budget middleware. There is no API-version pinning:
   the server speaks v3 only and `ARCANE_API_VERSION` is not read anywhere.
@@ -184,9 +219,10 @@ def register(mcp: FastMCP) -> None:
   arguments — a bad value must come back as an MCP error with our own text (`ToolFailure` / `ValueError`
   in the tool), not as a pydantic validation error.
 - **Container tools take `container`** — a name or ID (full or the 12-character one the lists
-  show); Arcane hands it to Docker's inspect. `update_container` resolves it to the ID first
-  (`resolve_container_id`) because that endpoint matches IDs only. Scan reports and ignore
-  records are keyed by the complete image ID: use `resolve_image_id`.
+  show); Arcane hands it to Docker's inspect. `update_container` / `redeploy_container` inspect
+  the container first (`containers._lookup`): that is their confirmation preview and yields the
+  full ID the update endpoint needs. Scan reports and ignore records are keyed by the complete
+  image ID: use `resolve_image_id`.
 - **Project tools take `project: str`** — a name or UUID — and start with
   `ref = await resolve_project(project, env_id, agent_token)`; use `ref.id` in the path. A failed
   or ambiguous resolution raises a `ToolFailure` whose text lists the candidates (name, id, status)
@@ -213,6 +249,12 @@ def register(mcp: FastMCP) -> None:
 - **Gated tools** (every `destructive` row and the `write` rows marked `gated=True`) end with
   `return await propose_operation(...)`; `ARCANE_MCP_CONFIRM` decides what that does (see
   "Gated operations" below). Every change — gated or not — is written to the audit log.
+- **Stream actions return a summary, not the log**: `pull_project_images`, `build_project`,
+  `redeploy_project` return `workflows.action_summary(...)` — `{success, action, project,
+  activityId, log_lines, log_tail (last 5), warnings}`; the whole log is `get_activity(activityId)`.
+- **Compose content is parsed before anything else** (`compose.compose_plan`, `yaml.safe_load`):
+  invalid YAML or a file without services is refused in every mode; the proposal carries
+  `risk_level`, `risks`, and for `update_project` the `changes` / `diff` against the current file.
 
 ---
 
@@ -226,10 +268,12 @@ src/arcane_mcp/
 ├── budget.py              # response size budget (ARCANE_MCP_MAX_RESPONSE_CHARS) + FastMCP middleware
 ├── listing.py             # fetch_list(): bounded paging, one list shape, compact projection helpers, Limit/Start/Detail/Order
 ├── events.py              # event lists: compact items, newest-first default, client-side `since`
-├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s); image / container ID lookups
-├── safety.py              # TOOLS classification table, @tool(mcp), confirmation modes, propose_operation, executors
-├── audit.py               # audit log: redaction, summaries, 5 MB x 3 rotation, temp-dir / stderr fallback, tail
-├── workflows.py           # multi-step executors run after one confirmation (update_project_images)
+├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s); image ID lookup
+├── safety.py              # TOOLS classification table, @tool(mcp) (mask, errors, audit), confirmation modes, propose_operation, executors
+├── audit.py               # audit log: redaction + mask_secrets (one name list), summaries, 5 MB x 3 rotation, temp-dir / stderr fallback, tail
+├── previews.py            # the vocabulary of prune / remove previews: category(), scan(), human_size(), Docker's dangling / anonymous / predefined rules
+├── compose.py             # compose_plan() (services, images, ports, mounts, risks) and compose_diff() for deploy / update proposals
+├── workflows.py           # executors run after one confirmation (update_project_images, redeploy_project) and action_summary()
 └── tools/
     ├── __init__.py
     ├── activities.py      # 7 tools: list_activities, get_activity, cancel_activity, clear_activity_history, list_events, get_environment_events, delete_event
@@ -359,9 +403,27 @@ A gated tool does nothing mutating itself. It builds the request and ends with
   (not in `none` mode). There is no `operation_hash`: the token alone identifies the stored operation.
 - `safety.execute_operation` is the one place a gated operation runs (request or named executor,
   progress, audit, cache clear). Tool modules never call it (hygiene guard).
-- Preview for whoever approves: `extra={"plan": ...}` / `{"preview": ...}` / `project_name` — shown
+- Preview for whoever approves: `extra={"plan": ...}` / `{"would_remove": ...}` / `project_name` — shown
   in the elicitation text (bounded, redacted) and merged into a token proposal. `warning=` says what
-  is lost; do not put confirmation instructions in it (they depend on the mode).
+  is lost, naming the thing (`'radarr' (4f9a1c2b3d4e)`); do not put confirmation instructions in it
+  (they depend on the mode).
+- **Previews** are built from GETs before `propose_operation` and only `if preview_wanted():` — in
+  `none` mode nobody inside this server reads one, so the tool sends exactly its one changing
+  request. A mandatory lookup (the inspect of `remove_volume`, `update_container`) doubles as the
+  existence check: an unknown target is that request's 404 and nothing is proposed.
+- **`dry_run=True` is the default of every prune tool** and returns a real preview from GETs
+  (never audited): one `previews.category(...)` — `{count, [count_is_minimum],
+  [reclaimable_bytes, reclaimable], items (10 at most), [items_omitted]}` plus `notes` and
+  `next_step` — for `prune_images` / `prune_volumes` / `prune_networks`, one per kind under
+  `would_remove` for `prune_system`. At most 500 records are read per kind. What cannot be listed
+  (build cache) says so. Use the helpers in `previews.py`; do not re-implement Docker's rules.
+- `run_updater(dry_run=True)` is different: it is Arcane's own dry run, a POST that pulls and
+  recreates nothing but leaves an activity and "skipped" history rows, so it is sent directly and
+  audited as `direct` (default `dry_run=False`). `run_updater` sends `automatic=true` unless
+  `include_excluded=True` — without it a manual run also updates containers excluded from updates.
+- An executed operation whose answer is large or carries env vars returns a short report through a
+  small executor registered next to the tool (`prune_images`, `prune_volumes`, `prune_networks`,
+  `redeploy_container`): `{success, deleted_count, space_reclaimed, deleted: [first 10]}`.
 
 ```python
 @tool(mcp)
@@ -381,7 +443,7 @@ async def remove_volume(name: str, force: bool = False, env_id: str = "0", agent
 **Audit log** (`audit.py`): `operation_proposed`, `operation_approved` / `operation_declined`,
 `operation_result` (`success`, `duration_ms`, short `result` / `error`) for every gated operation in
 every mode; an ungated write is one `operation_result` with `mode: "direct"` (written by
-`@tool(mcp)`). Entries are summaries, never bodies or logs; values of keys matching
+`@tool(mcp)`); `reveal_secrets=True` on a read is one `secrets_revealed` entry. Entries are summaries, never bodies or logs; values of keys matching
 token / password / secret / key / authorization / credential and `KEY=value` strings for such names
 are `[redacted]`. `ARCANE_MCP_AUDIT_LOG` names the file (default `~/.arcane-mcp-audit.log`,
 `stderr` or `-` for standard error); an unwritable location falls back to
@@ -391,8 +453,8 @@ is never written. Rotation: 5 MB × 3 files.
 **Tests:** `call_tool` (result), `call_tool_error` (the MCP error text), `call_tool_any` (either),
 `audit_entries(event)`; the autouse fixture sets `ARCANE_MCP_CONFIRM=token` and a per-test audit
 file. `tests/test_classification.py` drives every tool and checks its row against the HTTP methods
-it sends and against whether it proposes (`PENDING_GATING` lists rows whose tool is not converted
-yet — it must end up empty); `tests/test_confirmation.py` covers the three modes with the in-memory
+it sends and against whether it proposes; `tests/test_gated_modes.py` drives every gated row in
+each mode; `tests/test_confirmation.py` covers the three modes in detail with the in-memory
 client; `tests/test_errors.py` the error texts; `tests/test_audit.py` the log.
 
 ---
