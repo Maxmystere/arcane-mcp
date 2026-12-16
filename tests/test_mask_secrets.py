@@ -125,13 +125,14 @@ def test_file_text_under_a_text_key_loses_secret_assignments_only() -> None:
     assert count == 2 and "hunter2" not in str(masked) and "abc" not in str(masked)
     assert masked["composeContent"] == compose.replace("hunter2", "[redacted]")
     assert masked["envContent"] == "API_TOKEN=[redacted]\nPORT=80\n"
-    # The same text under any other key is one value, not a file.
-    assert audit.mask_secrets({"description": compose})[0] == {"description": compose}
+    # A text of several lines is a file under any key (``compose``, ``data``, ``output`` ...).
+    assert audit.mask_secrets({"description": compose})[0] == {"description": compose.replace("hunter2", "[redacted]")}
 
 
 def test_strings_in_a_list_under_a_secret_key_are_masked() -> None:
-    masked, count = audit.mask_secrets({"tokens": ["a", "b"], "names": ["a"], "secrets": [{"name": "db"}]})
-    assert masked == {"tokens": ["[redacted]", "[redacted]"], "names": ["a"], "secrets": [{"name": "db"}]} and count == 2
+    masked, count = audit.mask_secrets({"tokens": ["a", "b"], "names": ["a"], "sshKeys": [{"name": "db", "meta": {"n": 1}}]})
+    assert masked == {"tokens": ["[redacted]", "[redacted]"], "names": ["a"], "sshKeys": [{"name": "db", "meta": {"n": 1}}]}
+    assert count == 2
 
 
 def test_every_tool_result_is_masked_unless_marked() -> None:
@@ -164,3 +165,113 @@ def test_a_masked_file_cannot_be_written_back() -> None:
     with pytest.raises(ToolFailure, match="masked copy") as caught:
         safety.refuse_masked_content("services:\n  a:\n    environment:\n      - DB_PASSWORD=[redacted]\n", "compose file")
     assert "reveal_secrets=true" in str(caught.value)
+
+
+# ── Phase 4 review: what the mask missed ──
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "DB_PASS",
+        "MYSQL_ROOT_PASS",
+        "SMTP_PASS",
+        "MYSQL_PWD",
+        "dbPwd",
+        "pwd",
+        "REDIS_AUTH",
+        "auth",
+        "registryAuth",
+        "auths",
+        "cookie",
+        "DSN",
+    ],
+)
+def test_more_spellings_of_a_secret_name(name: str) -> None:
+    """Regression: ``*_PASS`` (named in the brief), ``PWD`` and ``AUTH`` names were not on the list."""
+    assert audit.is_secret_key(name)
+    assert mask_secrets({"env": [f"{name}=hunter2"], "labels": {name: "hunter2"}})[0] == {
+        "env": [f"{name}={REDACTED}"],
+        "labels": {name: REDACTED},
+    }
+    assert "hunter2" not in audit.redact_text(f"{name}=hunter2")
+
+
+@pytest.mark.parametrize(
+    "name", ["PWD", "OLDPWD", "bypass", "passthrough", "compass", "authType", "authMethod", "author", "secrets_redacted"]
+)
+def test_names_that_only_look_alike_are_kept(name: str) -> None:
+    assert not audit.is_secret_key(name)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("redis://:hunter2@redis:6379/0", "redis://[redacted]@redis:6379/0"),
+        ("https://ghp_hunter2@github.com/o/r.git", "https://[redacted]@github.com/o/r.git"),
+        ("postgres://app:hunter2@with@signs@db/app", "postgres://[redacted]@db/app"),
+        ("https://example.com/users/me@example.com", "https://example.com/users/me@example.com"),
+        ("http://host:8080/path?mail=a@b", "http://host:8080/path?mail=a@b"),
+    ],
+)
+def test_url_credentials_without_a_user_or_without_a_colon(url: str, expected: str) -> None:
+    """Regression: only ``user:password@`` was recognised, and a password containing ``@`` kept its tail."""
+    assert audit.redact_text(url) == expected
+    assert audit.redact_inline(f"clone of {url} failed") == f"clone of {expected} failed"
+    assert mask_secrets({"env": [f"REDIS_URL={url}"]})[0] == {"env": [f"REDIS_URL={expected}"]}
+
+
+def test_multi_line_values_are_redacted_whole() -> None:
+    """Regression: only the first line of a block scalar / PEM key was replaced; the key body stayed."""
+    compose = (
+        "services:\n  a:\n    image: x\n    environment:\n"
+        "      SSH_PRIVATE_KEY: |\n        -----BEGIN OPENSSH PRIVATE KEY-----\n        b3BlbnNzaC1rZXktdjEAAAAA\n"
+        "        -----END OPENSSH PRIVATE KEY-----\n"
+        "      DB_PASSWORD: >-\n        hunter2\n        continued\n\n"
+        "      TZ: UTC\n  keycloak:\n    image: kc\n"
+    )
+    masked = mask_secrets({"composeContent": compose})[0]["composeContent"]
+    assert masked == (
+        "services:\n  a:\n    image: x\n    environment:\n"
+        "      SSH_PRIVATE_KEY: [redacted]\n      DB_PASSWORD: [redacted]\n\n"
+        "      TZ: UTC\n  keycloak:\n    image: kc\n"
+    )
+    assert audit.redact_text(compose) == masked
+    # One env entry whose value has several lines, and a quoted multi-line value in a .env file.
+    assert audit.redact("TLS_KEY=-----BEGIN PRIVATE KEY-----\nMIIEhunter2keybody\n-----END") == "TLS_KEY=[redacted]"
+    assert mask_secrets(["DB_PASS=line one\nline two"])[0] == ["DB_PASS=[redacted]"]
+    assert audit.redact_text('A=1\nDB_PASS="line one\nline two"\nB=2') == "A=1\nDB_PASS=[redacted]\nB=2"
+    # A PEM private key is a secret wherever it stands; a certificate is not.
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEhunter2\n-----END RSA PRIVATE KEY-----"
+    assert mask_secrets({"note": f"cert: {pem} end"})[0] == {"note": "cert: [redacted] end"}
+    certificate = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    assert mask_secrets({"ca": certificate})[0] == {"ca": certificate}
+
+
+def test_secrets_inside_ordinary_strings_and_below_secret_keys() -> None:
+    """Regression: the mask was weaker than the audit redaction (assignments in prose, dicts, JSON, numbers)."""
+    cases: list[tuple[Any, Any]] = [
+        ({"message": "Setting DB_PASSWORD=hunter2 done"}, {"message": "Setting DB_PASSWORD=[redacted] done"}),
+        ({"log_tail": ["RUN echo NPM_TOKEN=hunter2 > ~/.npmrc"]}, {"log_tail": ["RUN echo NPM_TOKEN=[redacted] > ~/.npmrc"]}),
+        ({"cmd": "mysql --password hunter2 -h db"}, {"cmd": "mysql --password [redacted] -h db"}),
+        ({"line": 'got {"password":"hunter2"} back'}, {"line": 'got {"password":"[redacted]"} back'}),
+        ({"line": "api_key: hunter2 rejected"}, {"line": "api_key: [redacted] rejected"}),
+        ({"header": "Authorization: Bearer hunter2"}, {"header": "Authorization: [redacted]"}),
+        ({"credentials": {"user": "bob", "pass": "hunter2"}}, {"credentials": {"user": REDACTED, "pass": REDACTED}}),
+        ({"secrets": {"db": "hunter2"}}, {"secrets": {"db": REDACTED}}),
+        ({"secrets": [{"name": "db", "value": "hunter2"}]}, {"secrets": [{"name": REDACTED, "value": REDACTED}]}),
+        ({"apiKeys": {"ci": "hunter2"}}, {"apiKeys": {"ci": REDACTED}}),
+        ({"config": '{"password": "hunter2", "n": 1}'}, {"config": '{"password": "[redacted]", "n": 1}'}),
+        ({"password": 12345678}, {"password": REDACTED}),
+    ]
+    for value, expected in cases:
+        assert mask_secrets(value)[0] == expected, value
+    # Prose stays prose, numbers about a secret stay numbers, JSON without secrets is not re-formatted.
+    for value in (
+        {"error": "invalid token: expired"},
+        {"error": "API key: not found"},
+        {"TOKEN_TTL": 30, "passkeyCount": 2, "tokenTtlSeconds": 3600},
+        {"config": '{"a":  1}'},
+        {"env": ["PWD=/app", "PATH=/usr/bin"]},
+    ):
+        assert mask_secrets(value) == (value, 0), value
