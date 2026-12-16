@@ -401,8 +401,10 @@ def test_process_wide_log_follows_the_environment_after_a_reset(monkeypatch: pyt
         "key " * 50_000,
         "http://" + "u" * 200_000,
         "x://" * 50_000,
+        ("x" * 400 + " the key is here\n") * 1000,  # log lines: a long run and a secret word in each
+        ("https://" + "h" * 300 + "/path token=abc ") * 2000,
     ],
-    ids=["run", "dotted", "words", "url-user", "schemes"],
+    ids=["run", "dotted", "words", "url-user", "schemes", "log-lines", "urls"],
 )
 def test_redaction_is_linear_in_the_length_of_the_text(text: str) -> None:
     """Regression: the patterns rescanned a long run from every position (20 KB of ``a.a.`` took 11 s, 100 KB of ``y`` 8 s).

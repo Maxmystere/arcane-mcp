@@ -94,8 +94,11 @@ _STRONG_KEY = re.compile(_STRONG_WORDS, re.IGNORECASE)
 _NAME = r"[A-Za-z0-9_.-]{0,128}"
 #: A secret-looking name.  It starts where a run of name characters starts — one start per run, which is
 #: what keeps the search linear — and may be long before the word (a dotted label name), up to 512 characters.
-_NAME_START = r"(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_-])[A-Za-z0-9_.-]{0,384}"
-_SECRET_NAME = rf"[\"']?{_NAME_START}{_NAME}(?:{_SECRET_WORDS}){_NAME}[\"']?"
+_NAME_START = r"(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_-])"
+#: The part of a name before the secret word.  One quantifier only: two in a row over the same
+#: characters would try every split of a long run (400 x's took 6 ms per log line).
+_NAME_PREFIX = r"[A-Za-z0-9_.-]{0,512}"
+_SECRET_NAME = rf"[\"']?{_NAME_START}{_NAME_PREFIX}(?:{_SECRET_WORDS}){_NAME}[\"']?"
 #: ``NAME=value`` / ``NAME: value`` where NAME contains a secret word; the value runs to the end of the line.
 _SECRET_ASSIGNMENT = re.compile(rf"(?im)(?P<name>{_SECRET_NAME})(?P<sep>[ \t]*[=:][ \t]*)(?P<value>[^\r\n]+)")
 #: The same at the start of a line of a file (after indentation and a YAML list dash): the line whose
@@ -105,7 +108,7 @@ _KEY_LINE = re.compile(rf"(?i)^(?P<indent>[ \t]*(?:-[ \t]+)?)(?P<name>{_SECRET_N
 _INLINE_ASSIGNMENT = re.compile(rf"(?i)(?P<name>{_SECRET_NAME})(?P<sep>=)(?P<value>\"[^\"\r\n]{{0,1024}}\"|'[^'\r\n]{{0,1024}}'|[^\s]+)")
 #: ... ``"name": "value"`` (JSON inside a longer line) ...
 _INLINE_JSON_PAIR = re.compile(
-    rf"(?i)(?P<name>\\?[\"']{_NAME_START}{_NAME}(?:{_SECRET_WORDS}){_NAME}\\?[\"'])(?P<sep>\s*:\s*)(?P<value>\\?\"(?:[^\"\\\r\n]|\\.){{0,1024}}\")"
+    rf"(?i)(?P<name>\\?[\"']{_NAME_START}{_NAME_PREFIX}(?:{_SECRET_WORDS}){_NAME}\\?[\"'])(?P<sep>\s*:\s*)(?P<value>\\?\"(?:[^\"\\\r\n]|\\.){{0,1024}}\")"
 )
 #: ... ``name: value`` for a name that is more than a bare word (``api_key: x``; not "invalid token: expired") ...
 _INLINE_COLON = re.compile(
