@@ -12,15 +12,32 @@ import json
 from typing import Any
 
 import pytest
+from fastmcp import Client
 
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.conftest import audit_entries, build_full_server, call_tool, call_tool_error, register_operations
+from tests.test_confirmation import User
 
 
 @pytest.fixture
 def ops_mcp(mcp: Any) -> Any:
     """MCP instance with the safety tools registered (for confirm_operation)."""
     return register_operations(mcp)
+
+
+NETWORKS = "http://localhost:3552/api/agents/0/networks"
+
+
+def inspected_network(**fields: Any) -> dict[str, Any]:
+    """``GET .../networks/{id}``: a compose network nothing is connected to unless told otherwise."""
+    record: dict[str, Any] = {"id": "abcdef0123456789" * 4, "name": "media_default", "driver": "bridge", "containersList": []}
+    record.update(fields)
+    return {"success": True, "data": record}
+
+
+def changes(httpx_mock: Any) -> list[Any]:
+    """The requests that are not reads."""
+    return [request for request in httpx_mock.get_requests() if request.method not in ("GET", "HEAD")]
 
 
 @pytest.mark.asyncio
@@ -58,22 +75,28 @@ async def test_inspect_network(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_remove_network_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
-    """remove_network returns a proposal and touches no endpoint."""
+    """remove_network returns a proposal with what it found; it only reads."""
+    httpx_mock.add_response(url=f"{NETWORKS}/net1", method="GET", json=inspected_network())
     result = await call_tool(mcp, "remove_network", network_id="net1")
     assert result["action"] == "remove_network"
     assert result["target"] == "network:net1"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert "warning" in result
-    assert httpx_mock.get_requests() == []
+    assert result["network"] == {"id": "abcdef012345", "name": "media_default", "driver": "bridge", "connected_containers": 0}
+    assert result["warning"] == (
+        "Removes network 'media_default' (abcdef012345). No running container is connected; "
+        "containers configured for it fail to start until it exists again."
+    )
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
 
 
 @pytest.mark.asyncio
 async def test_remove_network_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     """remove_network executes the DELETE after confirm_operation."""
     httpx_mock.add_response(method="DELETE", json={"message": "removed"})
+    httpx_mock.add_response(method="GET", json=inspected_network())
     proposal = await call_tool(ops_mcp, "remove_network", network_id="net1")
-    assert httpx_mock.get_requests() == []
+    assert changes(httpx_mock) == []
 
     result = await call_tool(
         ops_mcp,
@@ -82,7 +105,7 @@ async def test_remove_network_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     )
     assert result == {"message": "removed"}
 
-    request = httpx_mock.get_requests()[0]
+    (request,) = changes(httpx_mock)
     assert request.method == "DELETE"
     assert request.url.path == "/api/agents/0/networks/net1"
     assert request.content == b""
@@ -116,12 +139,179 @@ async def test_disconnect_container(mcp: Any, httpx_mock: Any) -> None:
     assert json.loads(request.content) == {"containerId": "c1", "force": False}
 
 
+UNUSED = {"inUse": "false", "sort": "name", "order": "asc", "start": "0", "limit": "100"}
+
+
+def unused_network(name: str, index: int = 0, **fields: Any) -> dict[str, Any]:
+    record: dict[str, Any] = {"id": f"{index:02x}" * 32, "name": name, "driver": "bridge", "scope": "local", "inUse": False}
+    record.update(fields)
+    return record
+
+
+def listed(rows: list[dict[str, Any]], has_next: bool = False) -> dict[str, Any]:
+    return {"success": True, "data": rows, "pagination": {"hasNextPage": has_next, "totalItems": len(rows)}}
+
+
 @pytest.mark.asyncio
-async def test_prune_networks_dry_run(mcp: Any, httpx_mock: Any) -> None:
-    """prune_networks defaults to a dry run and touches no endpoint."""
+async def test_prune_networks_dry_run_lists_what_would_go(mcp: Any, httpx_mock: Any) -> None:
+    """Regression (review finding 11): the dry run was a canned warning that previewed nothing.
+
+    It lists the networks no container uses; Docker's built-in ones never
+    appear, whatever the list says about them.
+    """
+    rows = [
+        unused_network("old_default", 1),
+        unused_network("bridge", 2, isDefault=True),
+        unused_network("host", 3, driver="host"),  # by name, should a server not flag it
+        unused_network("scratch", 4, driver="macvlan"),
+    ]
+    httpx_mock.add_response(url=NETWORKS, method="GET", match_params=UNUSED, json=listed(rows))
     result = await call_tool(mcp, "prune_networks")
-    assert result["dry_run"] is True
-    assert httpx_mock.get_requests() == []
+
+    assert result["dry_run"] is True and result["action"] == "prune_networks"
+    assert result["count"] == 2
+    assert result["items"] == [
+        {"id": "010101010101", "name": "old_default", "driver": "bridge"},
+        {"id": "040404040404", "name": "scratch", "driver": "macvlan"},
+    ]
+    assert any("stopped containers" in note for note in result["notes"])
+    assert "dry_run=false" in result["next_step"]
+    assert "confirmation_token" not in result
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
+    assert audit_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_prune_networks_dry_run_is_bounded(mcp: Any, httpx_mock: Any) -> None:
+    """700 unused networks: five pages are read, ten are listed, and the count says it is a minimum."""
+    import httpx
+
+    from arcane_mcp import budget
+    from arcane_mcp.previews import PREVIEW_ITEMS, PREVIEW_SCAN
+
+    def page(request: Any) -> Any:
+        start = int(request.url.params["start"])
+        rows = [unused_network(f"net-{index:04d}", index % 256) for index in range(start, min(start + 100, 700))]
+        return httpx.Response(200, json=listed(rows, has_next=start + 100 < 700))
+
+    httpx_mock.add_callback(page, method="GET", is_reusable=True)
+    result = await call_tool(mcp, "prune_networks")
+    assert len(httpx_mock.get_requests()) == PREVIEW_SCAN // 100
+    assert result["count"] == PREVIEW_SCAN and result["count_is_minimum"] is True
+    assert len(result["items"]) == PREVIEW_ITEMS
+    assert result["items_omitted"] == PREVIEW_SCAN - PREVIEW_ITEMS
+    assert len(json.dumps(result)) < budget.max_response_chars() // 4
+
+
+@pytest.mark.asyncio
+async def test_prune_networks_dry_run_reports_a_failed_read_as_an_error(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="GET", status_code=500, json={"detail": "docker is down"})
+    error = await call_tool_error(mcp, "prune_networks")
+    assert error.startswith("prune_networks failed: GET /api/agents/0/networks failed: HTTP 500")
+
+
+@pytest.mark.asyncio
+async def test_prune_networks_proposal_carries_the_preview(ops_mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=NETWORKS, method="GET", match_params=UNUSED, json=listed([unused_network("old_default", 1)]))
+    proposal = await call_tool(ops_mcp, "prune_networks", dry_run=False)
+    assert proposal["confirmation_token"] and proposal["target"] == "unused networks"
+    assert proposal["warning"].endswith("Right now 1 unused network(s) are listed.")
+    assert proposal["would_remove"]["items"] == [{"id": "010101010101", "name": "old_default", "driver": "bridge"}]
+    assert changes(httpx_mock) == []
+
+    deleted = [f"net-{index}" for index in range(23)]
+    httpx_mock.add_response(
+        url=f"{NETWORKS}/prune",
+        method="POST",
+        json={"success": True, "data": {"networksDeleted": deleted, "spaceReclaimed": 0, "activityId": "act-2"}},
+    )
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result == {"success": True, "deleted_count": 23, "deleted": deleted[:10], "deleted_omitted": 13, "activity_id": "act-2"}
+    (request,) = changes(httpx_mock)
+    assert (request.method, request.url.path, request.content) == ("POST", "/api/agents/0/networks/prune", b"")
+    assert [entry["event"] for entry in audit_entries()] == ["operation_proposed", "operation_approved", "operation_result"]
+
+
+@pytest.mark.asyncio
+async def test_prune_networks_in_none_mode_reads_nothing_first(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(url=f"{NETWORKS}/prune", method="POST", json={"success": True, "data": {"networksDeleted": None}})
+    result = await call_tool(mcp, "prune_networks", dry_run=False)
+    assert result == {"success": True, "deleted_count": 0, "deleted": []}
+    assert [request.method for request in httpx_mock.get_requests()] == ["POST"]
+    assert [entry["event"] for entry in audit_entries()] == ["operation_proposed", "operation_result"]
+
+
+@pytest.mark.asyncio
+async def test_prune_networks_rejects_a_bad_env_id_before_reading(mcp: Any, httpx_mock: Any) -> None:
+    for dry_run in (True, False):
+        assert "Invalid path segment" in await call_tool_error(mcp, "prune_networks", env_id="..", dry_run=dry_run)
+    assert httpx_mock.get_requests() == [] and len(get_token_store()) == 0
+
+
+# ── remove_network: what the confirmation shows ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_remove_network_preview_names_the_connected_containers(mcp: Any, httpx_mock: Any) -> None:
+    endpoints = [{"id": f"{index:02x}" * 32, "name": f"app-{index}", "ipv4Address": "172.18.0.2/16"} for index in range(12)]
+    httpx_mock.add_response(url=f"{NETWORKS}/net1", method="GET", json=inspected_network(containersList=endpoints))
+    proposal = await call_tool(mcp, "remove_network", network_id="net1")
+    assert proposal["network"]["connected_containers"] == 12
+    assert proposal["network"]["connected"] == [f"app-{index}" for index in range(10)]
+    assert proposal["network"]["connected_omitted"] == 2
+    assert "12 container(s) are connected (app-0, app-1," in proposal["warning"]
+    assert proposal["warning"].endswith("Docker refuses to remove a network with connected containers; disconnect or stop them first.")
+    assert "172.18" not in json.dumps(proposal)
+
+
+@pytest.mark.asyncio
+async def test_remove_network_preview_reads_the_containers_map_too(mcp: Any, httpx_mock: Any) -> None:
+    """Docker's own inspect shape: ``containers`` keyed by container ID."""
+    by_id = {"aa" * 32: {"name": "radarr"}, "bb" * 32: {}}
+    httpx_mock.add_response(method="GET", json=inspected_network(containersList=None, containers=by_id))
+    proposal = await call_tool(mcp, "remove_network", network_id="net1")
+    assert proposal["network"]["connected"] == ["radarr", "bbbbbbbbbbbb"]
+
+
+@pytest.mark.asyncio
+async def test_remove_network_says_a_builtin_network_cannot_go(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="GET", json=inspected_network(name="bridge"))
+    proposal = await call_tool(mcp, "remove_network", network_id="bridge")
+    assert proposal["network"]["predefined"] is True
+    assert proposal["warning"].endswith("It is one of Docker's built-in networks; Docker refuses to remove those.")
+
+
+@pytest.mark.asyncio
+async def test_remove_network_of_an_unknown_network_proposes_nothing(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=f"{NETWORKS}/nope", method="GET", status_code=404, json={"detail": "network not found"})
+    error = await call_tool_error(mcp, "remove_network", network_id="nope")
+    assert error.startswith("remove_network failed: GET /api/agents/0/networks/nope failed: HTTP 404")
+    assert len(get_token_store()) == 0 and audit_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_remove_network_asks_the_user_with_the_preview(httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``elicit`` mode: the user sees the name and who is connected; yes runs the DELETE in the same call."""
+    monkeypatch.delenv("ARCANE_MCP_CONFIRM")
+    httpx_mock.add_response(method="GET", json=inspected_network(containersList=[{"id": "aa" * 32, "name": "radarr"}]))
+    httpx_mock.add_response(url=f"{NETWORKS}/net1", method="DELETE", json={"message": "removed"})
+    user = User("yes")
+    async with Client(build_full_server(), elicitation_handler=user) as session:
+        result = await session.call_tool("remove_network", {"network_id": "net1"})
+    assert result.data == {"message": "removed"}
+    assert "media_default" in user.messages[0] and "radarr" in user.messages[0]
+    assert [entry["event"] for entry in audit_entries()] == ["operation_proposed", "operation_approved", "operation_result"]
+
+
+@pytest.mark.asyncio
+async def test_remove_network_without_confirmation_mode_is_one_request(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(url=f"{NETWORKS}/net1", method="DELETE", json={"message": "removed"})
+    assert await call_tool(mcp, "remove_network", network_id="net1") == {"message": "removed"}
+    assert [request.method for request in httpx_mock.get_requests()] == ["DELETE"]
+    done = audit_entries("operation_result")[-1]
+    assert (done["action"], done["target"], done["mode"], done["success"]) == ("remove_network", "network:net1", "none", True)
 
 
 @pytest.mark.asyncio
@@ -229,7 +419,9 @@ async def test_remove_network_replays_the_encoded_path(ops_mcp: Any, httpx_mock:
     ``network:../containers/abc`` and then sent ``DELETE /api/agents/0/containers/abc``.
     """
     httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "network not found"})
+    httpx_mock.add_response(method="GET", json=inspected_network())
     proposal = await call_tool(ops_mcp, "remove_network", network_id="up/containers/abc")
+    assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/0/networks/up%2Fcontainers%2Fabc"  # the preview read too
     assert proposal["target"] == "network:up/containers/abc"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
@@ -237,7 +429,7 @@ async def test_remove_network_replays_the_encoded_path(ops_mcp: Any, httpx_mock:
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result
-    requests = httpx_mock.get_requests()
+    requests = changes(httpx_mock)
     assert len(requests) == 1
     assert requests[0].method == "DELETE"
     assert requests[0].url.raw_path == b"/api/agents/0/networks/up%2Fcontainers%2Fabc"
