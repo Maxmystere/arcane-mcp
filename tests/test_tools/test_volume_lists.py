@@ -119,7 +119,7 @@ async def test_tool_arguments_are_the_filters_plus_paging(mcp: Any, tool_name: s
         expected.add("name")
     assert set(tool.parameters["properties"]) == expected
     for argument in filters:
-        assert argument in (tool.description or ""), f"{argument} is not explained in the docstring"
+        assert tool.parameters["properties"][argument].get("description"), f"{argument} has no parameter description"
 
 
 # ── list_volumes ───────────────────────────────────────────────────────

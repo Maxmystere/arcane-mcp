@@ -18,7 +18,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from ..client import agent_path, api_request, handle_api_errors
-from ..listing import DEFAULT_LIMIT, fetch_list, pick
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Start, fetch_list, pick
 from ..safety import propose_operation
 
 #: Fields dropped from listed webhooks even with ``detail=True``.  v3.1.1's list
@@ -64,21 +64,14 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def list_webhooks(
         env_id: str = "0",
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List webhooks (compact items: id, name, targetType, targetName or targetId, actionType, enabled, lastTriggeredAt).
+        """List webhooks (compact: id, name, targetType, targetName or targetId, actionType, enabled, lastTriggeredAt).
 
-        Pass an item's `id` to update_webhook (enable/disable) or delete_webhook.
-        Arcane has no filters for this list and returns all webhooks in one
-        response; `limit` (default 50) and `start` only choose which part of it is
-        returned here. `total` is the number of webhooks; when has_more is true,
-        call again with start=next_start.
-        detail=True returns the full records (createdAt, targetId, the masked
-        tokenPrefix). A webhook's token is shown once by create_webhook and
-        cannot be read back; no list output contains it.
+        Arcane has no filters for this list; a webhook's token is never part of it.
         """
         return await fetch_list(
             agent_path(env_id, "webhooks"),

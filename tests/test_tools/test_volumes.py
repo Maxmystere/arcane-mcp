@@ -168,12 +168,27 @@ async def test_prune_volumes_proposal(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_volume_counts_and_sizes(mcp: Any, httpx_mock: Any) -> None:
-    """Counts and sizes read their own v3 sub-paths."""
+    """Counts and sizes read their own v3 sub-paths; sizes come back as a compact list."""
     httpx_mock.add_response(url=f"{BASE}/counts", method="GET", json={"inUse": 2, "total": 5})
-    httpx_mock.add_response(url=f"{BASE}/sizes", method="GET", json={"data": []})
+    rows = [
+        {"name": "data", "size": 4096, "refCount": 1, "environmentId": "0", "environmentName": "Local"},
+        {"name": "old", "size": 0, "refCount": 0},
+    ]
+    httpx_mock.add_response(url=f"{BASE}/sizes", method="GET", json={"success": True, "data": rows}, is_reusable=True)
 
     assert await call_tool(mcp, "get_volume_counts") == {"inUse": 2, "total": 5}
-    assert await call_tool(mcp, "get_volume_sizes") == {"data": []}
+    assert await call_tool(mcp, "get_volume_sizes") == {
+        "total": 2,
+        "returned": 2,
+        "start": 0,
+        "limit": 50,
+        "has_more": False,
+        "items": [{"name": "data", "size": 4096, "refCount": 1}, {"name": "old", "size": 0, "refCount": 0}],
+    }
+    # The endpoint has no paging: the window is cut here and no query parameter is sent.
+    window = await call_tool(mcp, "get_volume_sizes", limit=1, start=1, detail=True)
+    assert (window["items"], window["total"], window["has_more"]) == ([rows[1]], 2, False)
+    assert all(not request.url.query for request in httpx_mock.get_requests())
 
 
 @pytest.mark.asyncio
