@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from typing import Any, ParamSpec
@@ -29,6 +30,7 @@ import httpx
 from dotenv import load_dotenv
 from fastmcp.exceptions import ToolError
 
+from .audit import redact_inline, redact_text
 from .budget import fit_error_text, fit_to_budget
 
 logger = logging.getLogger(__name__)
@@ -364,13 +366,14 @@ _STREAM_TAIL_LINES = 5
 def stream_failure(method: str, path: str, result: Mapping[str, Any]) -> ToolFailure:
     """The failure for an action stream that reported an error or was cut off (see :func:`parse_stream_response`)."""
     logs = [str(line) for line in result.get("logs") or [] if str(line).strip()]
-    tail = " | ".join(_clip(line, 160) for line in logs[-_STREAM_TAIL_LINES:])
+    # Build logs echo what a Dockerfile runs: redact each line before it is cut (a cut URL hides its "@").
+    tail = " | ".join(_clip(redact_inline(line), 160) for line in logs[-_STREAM_TAIL_LINES:])
     activity = f" Activity {result['activityId']}." if result.get("activityId") else ""
     if result.get("incomplete"):
         message = f"{method} {path}: {STREAM_INCOMPLETE}{activity}"
         hint = None
     else:
-        reason = _clip(str(result.get("error") or "no reason given"), 300)
+        reason = _clip(redact_inline(str(result.get("error") or "no reason given")), 300)
         message = f"{method} {path}: Arcane reported that the action failed: {reason}.{activity}"
         hint = "The action ran and did not complete; do not assume a partial result. get_activity shows the full log."
     if tail:
@@ -437,10 +440,15 @@ class ToolFailure(ToolError):  # noqa: N818 — a failed call, named for what th
         super().__init__(message)
 
     def __str__(self) -> str:
-        """The error text: ``<prefix><message> Candidates: ... Hint: ...``, at most :data:`MAX_ERROR_CHARS`."""
-        parts = [self.prefix + self.message.strip()]
+        """The error text: ``<prefix><message> Candidates: ... Hint: ...``, at most :data:`MAX_ERROR_CHARS`.
+
+        An error text is not a tool *result*, so the result mask never sees it:
+        the message and the candidates are redacted here
+        (:func:`arcane_mcp.audit.redact_inline`), whoever built them.
+        """
+        parts = [self.prefix + redact_inline(self.message.strip())]
         if self.candidates:
-            parts.append("Candidates: " + "; ".join(_candidate_text(c) for c in self.candidates) + ".")
+            parts.append(redact_inline("Candidates: " + "; ".join(_candidate_text(c) for c in self.candidates) + "."))
         if self.hint:
             parts.append("Hint: " + self.hint.strip())
         return fit_error_text(" ".join(parts), MAX_ERROR_CHARS)
@@ -492,7 +500,7 @@ def _upstream_text(resp: httpx.Response) -> str:
     except ValueError:
         body = None
     if not isinstance(body, dict):
-        return _clip(resp.text, _MAX_UPSTREAM_TEXT)
+        return _clip(redact_inline(resp.text), _MAX_UPSTREAM_TEXT)
     data = body.get("data")
     nested_message = data.get("message") if isinstance(data, dict) else None
     main = next(
@@ -510,7 +518,7 @@ def _upstream_text(resp: httpx.Response) -> str:
     text = main
     if fields:
         text = f"{main} ({'; '.join(fields)})" if main else "; ".join(fields)
-    return _clip(text or resp.text, _MAX_UPSTREAM_TEXT)
+    return _clip(redact_inline(text or resp.text), _MAX_UPSTREAM_TEXT)  # redacted before it is cut
 
 
 def _request_label(exc: httpx.HTTPError) -> tuple[str, str]:
@@ -542,7 +550,7 @@ def describe_failure(exc: BaseException) -> ToolFailure:
     if isinstance(exc, httpx.HTTPStatusError):
         resp = exc.response
         method, path = _request_label(exc)
-        logger.warning("HTTP %s on %s %s: %s", resp.status_code, method, path, _clip(resp.text, 500))
+        logger.warning("HTTP %s on %s %s: %s", resp.status_code, method, path, _clip(redact_text(resp.text), 500))
         upstream = _upstream_text(resp)
         message = f"{method} {path} failed: HTTP {resp.status_code}" + (f": {upstream}" if upstream else f" {resp.reason_phrase}".rstrip())
         hint = STATUS_HINTS.get(resp.status_code) or (_HINT_5XX if resp.status_code >= 500 else None)
@@ -550,7 +558,7 @@ def describe_failure(exc: BaseException) -> ToolFailure:
     if isinstance(exc, httpx.HTTPError):
         method, path = _request_label(exc)
         changes = method not in ("", "GET", "HEAD")
-        logger.warning("%s on %s %s: %s", type(exc).__name__, method, path, exc)
+        logger.warning("%s on %s %s: %s", type(exc).__name__, method, path, redact_inline(str(exc)))
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
             return ToolFailure(
                 f"{method} {path} failed: could not connect to Arcane ({type(exc).__name__}); nothing was sent.",
@@ -564,7 +572,7 @@ def describe_failure(exc: BaseException) -> ToolFailure:
                 else "Retry, narrow the request, or raise ARCANE_HTTP_TIMEOUT (seconds) in the server's environment.",
             )
         return ToolFailure(
-            f"{method} {path} failed: {type(exc).__name__}: {_clip(str(exc), _MAX_UPSTREAM_TEXT)}.",
+            f"{method} {path} failed: {type(exc).__name__}: {_clip(redact_inline(str(exc)), _MAX_UPSTREAM_TEXT)}.",
             hint=_HINT_UNKNOWN_OUTCOME if changes else "Check the connection to Arcane (ARCANE_BASE_URL), then retry.",
         )
     if isinstance(exc, NotConfiguredError):
@@ -579,8 +587,10 @@ def describe_failure(exc: BaseException) -> ToolFailure:
         )
     if isinstance(exc, ValueError):
         return ToolFailure(_clip(str(exc), MAX_ERROR_CHARS) or type(exc).__name__)
-    logger.error("Unexpected error: %s", exc, exc_info=exc)
-    return ToolFailure(f"{type(exc).__name__}: {_clip(str(exc), _MAX_UPSTREAM_TEXT)}")
+    # The frames, not ``exc_info``: a rendered traceback repeats the exception's message unredacted.
+    frames = "".join(traceback.format_tb(exc.__traceback__))
+    logger.error("Unexpected error: %s: %s\n%s", type(exc).__name__, redact_inline(str(exc)), frames)
+    return ToolFailure(f"{type(exc).__name__}: {_clip(redact_inline(str(exc)), _MAX_UPSTREAM_TEXT)}")
 
 
 def handle_api_errors(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:

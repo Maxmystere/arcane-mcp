@@ -54,10 +54,22 @@ URL_SECRET = "s3cr3t-from-a-url-03ce"
 #: Planted in tool arguments.
 ARGUMENT_SECRET = "s3cr3t-from-an-argument-e61a"
 COMPOSE_SECRET = "s3cr3t-from-compose-content-2f9d"
-ANSWER_SECRETS = (FIELD_SECRET, ENV_SECRET, LABEL_SECRET, FILE_SECRET, URL_SECRET)
-ALL_SECRETS = (*ANSWER_SECRETS, ARGUMENT_SECRET, COMPOSE_SECRET)
+#: Planted in the spellings the first version of the mask missed (Phase 4 review).
+PASS_SECRET = "s3cr3t-from-a-pass-name-4b1d"
+PEM_SECRET = "s3cr3tFromAKeyBody77aa"
+PROSE_SECRET = "s3cr3t-from-a-message-c0de"
+#: Planted in Arcane's *error* answers and failing action streams.
+ERROR_SECRET = "s3cr3t-from-an-error-19f7"
+ANSWER_SECRETS = (FIELD_SECRET, ENV_SECRET, LABEL_SECRET, FILE_SECRET, URL_SECRET, PASS_SECRET, PEM_SECRET, PROSE_SECRET)
+ALL_SECRETS = (*ANSWER_SECRETS, ARGUMENT_SECRET, COMPOSE_SECRET, ERROR_SECRET)
 
-FILE_TEXT = f"services:\n  app:\n    image: nginx\n    environment:\n      - DB_PASSWORD={FILE_SECRET}\n      API_TOKEN: {FILE_SECRET}\n"
+FILE_TEXT = (
+    f"services:\n  app:\n    image: nginx\n    environment:\n      - DB_PASSWORD={FILE_SECRET}\n      API_TOKEN: {FILE_SECRET}\n"
+    f"      SMTP_PASS: {PASS_SECRET}\n      SSH_PRIVATE_KEY: |\n        -----BEGIN OPENSSH PRIVATE KEY-----\n        {PEM_SECRET}\n"
+    "        -----END OPENSSH PRIVATE KEY-----\n"
+)
+#: Fields that hold prose (a log line, a message): a secret can sit inside the sentence.
+PROSE_KEYS = {"message", "messages", "description", "error", "log", "logs", "output"}
 COMPOSE_ARGUMENT = f"services:\n  app:\n    image: nginx\n    environment:\n      - DB_PASSWORD={COMPOSE_SECRET}\n"
 ENV_KEYS = {"env", "Env"}
 LABEL_MAPS = {"labels", "Labels"}
@@ -86,13 +98,25 @@ def plant(value: Any, key: str | None = None) -> Any:
         return out
     if isinstance(value, list):
         if key in ENV_KEYS:
-            return ["TZ=UTC", f"API_TOKEN={ENV_SECRET}", f"DATABASE_URL=postgres://app:{URL_SECRET}@db/app"]
+            return [
+                "TZ=UTC",
+                f"API_TOKEN={ENV_SECRET}",
+                f"DATABASE_URL=postgres://app:{URL_SECRET}@db/app",
+                f"MYSQL_ROOT_PASS={PASS_SECRET}",
+                f"MYSQL_PWD={PASS_SECRET}",
+                f"REDIS_AUTH={PASS_SECRET}",
+                f"REDIS_URL=redis://:{URL_SECRET}@redis:6379",
+                f"GIT_REMOTE=https://{URL_SECRET}@github.com/o/r.git",
+                f"TLS_KEY=-----BEGIN PRIVATE KEY-----\n{PEM_SECRET}\n-----END PRIVATE KEY-----",
+            ]
         return [plant(child, key) for child in value]
     if isinstance(value, str):
         if key in audit.TEXT_KEYS:
             return FILE_TEXT
         if is_secret_key(key) and key not in IDENTIFIERS:
             return FIELD_SECRET
+        if key in PROSE_KEYS:
+            return f"Step 3: RUN echo NPM_TOKEN={PROSE_SECRET} > ~/.npmrc (from https://ci:{URL_SECRET}@git.example.com/x)"
     return value
 
 
@@ -161,9 +185,11 @@ def found(text: str, secrets: tuple[str, ...] = ALL_SECRETS) -> list[str]:
 def test_the_planted_answers_really_carry_the_secrets() -> None:
     """The guard is only worth something if the tools are handed secrets: check the fixtures, not the tools."""
     container = json.loads(_answer("GET", "/agents/{id}/containers/{containerId}", False) or b"{}")
-    assert found(json.dumps(container), ANSWER_SECRETS) == [ENV_SECRET, LABEL_SECRET, URL_SECRET]
+    assert found(json.dumps(container), ANSWER_SECRETS) == [ENV_SECRET, LABEL_SECRET, URL_SECRET, PASS_SECRET, PEM_SECRET, PROSE_SECRET]
     project = json.loads(_answer("GET", "/agents/{id}/projects/{projectId}", False) or b"{}")
     assert FILE_SECRET in json.dumps(project)
+    activity = json.loads(_answer("GET", "/agents/{id}/activities/{activityId}", False) or b"{}")
+    assert PROSE_SECRET in json.dumps(activity)
     registries = json.loads(_answer("GET", "/registries", True) or b"[]")
     assert FIELD_SECRET in json.dumps(registries)
 
@@ -202,6 +228,70 @@ async def test_no_tool_leaks_a_secret(
     assert found("".join(texts), (ARGUMENT_SECRET, COMPOSE_SECRET)) == [], f"{tool_name} echoes a credential argument"
     if tool_name not in RETURNS_A_CREDENTIAL:
         assert found("".join(texts)) == [], f"{tool_name} hands a planted secret to the model"
+
+
+ERROR_DETAIL = (
+    f"pull failed: Get https://deploy:{ERROR_SECRET}@registry.example.com/v2/: denied; REGISTRY_PASSWORD={ERROR_SECRET} "
+    f"(tried https://{ERROR_SECRET}@ghcr.io and DB_PASS={ERROR_SECRET})"
+)
+FAILING_STREAM = "\n".join(
+    json.dumps(line)
+    for line in (
+        {"type": "activity", "activityId": "a1"},
+        {"log": f"#5 RUN echo NPM_TOKEN={ERROR_SECRET} > ~/.npmrc"},
+        {"log": f"fatal: could not read from https://oauth2:{ERROR_SECRET}@gitlab.example.com/" + "x" * 300},
+        {"error": f"build failed: exit 1 (DB_PASSWORD={ERROR_SECRET})"},
+    )
+)
+
+
+def failing_arcane(kind: str) -> Any:
+    """An Arcane whose every changing request fails, with credentials in the error text or in the failing stream."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.method in ("GET", "HEAD"):
+            if kind == "status-on-reads" and not (request.url.path.endswith("/projects") and "name" in request.url.params):
+                return httpx.Response(500, json={"title": "Internal Server Error", "status": 500, "detail": ERROR_DETAIL})
+            return poisoned_arcane(request)
+        if kind == "stream":
+            return httpx.Response(200, content=FAILING_STREAM.encode(), headers={"content-type": "application/x-json-stream"})
+        return httpx.Response(500, json={"title": "Internal Server Error", "status": 500, "detail": ERROR_DETAIL})
+
+    return answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["status", "status-on-reads", "stream"])
+@pytest.mark.parametrize("tool_name", sorted(set(TOOL_SCHEMAS) - TOKEN_TOOLS))
+async def test_no_error_text_leaks_a_secret(
+    tool_name: str, kind: str, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Regression: an MCP error text is not a result, so the result mask never saw it.
+
+    Arcane's error text (a registry URL with its login) and the last lines of
+    a failed build log reached the model as they were; the same text was
+    logged to stderr.
+    """
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, "none")
+    httpx_mock.add_callback(failing_arcane(kind), is_reusable=True)
+    with caplog.at_level("DEBUG"):
+        text = await text_of(build_full_server(), tool_name, arguments(tool_name, detail=False))
+    assert found(text) == [], f"{tool_name}: the error text holds a planted secret"
+    assert found(audit_text(tmp_path)) == [], f"{tool_name}: the audit log holds a planted secret"
+    assert found(caplog.text) == [], f"{tool_name}: a log record holds a planted secret"
+
+
+def test_the_failing_answers_reach_the_error_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """... and the guard above is not vacuous: the error text is built from the planted answer."""
+    from arcane_mcp.client import describe_failure, stream_failure
+
+    request = httpx.Request("POST", "http://arcane.test/api/agents/0/images/pull")
+    response = httpx.Response(500, json={"detail": ERROR_DETAIL}, request=request)
+    text = str(describe_failure(httpx.HTTPStatusError("boom", request=request, response=response)))
+    assert "pull failed: Get https://[redacted]@registry.example.com/v2/: denied; REGISTRY_PASSWORD=[redacted]" in text
+    stream = {"success": False, "error": f"exit 1 (DB_PASSWORD={ERROR_SECRET})", "logs": [f"https://oauth2:{ERROR_SECRET}@gitlab/x"]}
+    text = str(stream_failure("POST", "/api/agents/0/projects/p/deploy", stream))
+    assert "DB_PASSWORD=[redacted]" in text and "https://[redacted]@gitlab/x" in text and ERROR_SECRET not in text
 
 
 def test_the_exceptions_are_real_tools() -> None:
