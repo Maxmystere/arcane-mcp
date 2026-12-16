@@ -9,6 +9,7 @@ import pytest
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, register_operations
+from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents"
 
@@ -25,7 +26,7 @@ async def test_list_environments(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(
         url=BASE,
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "50"},
         json={
             "data": [{"id": "0", "name": "local"}, {"id": "uuid-1", "name": "remote"}],
             "pagination": {"hasNextPage": False, "totalItems": 2},
@@ -33,32 +34,108 @@ async def test_list_environments(mcp: Any, httpx_mock: Any) -> None:
         },
     )
     result = await call_tool(mcp, "list_environments")
-    assert len(result["data"]) == 2
+    assert result["items"] == [{"id": "0", "name": "local"}, {"id": "uuid-1", "name": "remote"}]
+    assert result["total"] == 2 and result["returned"] == 2 and result["has_more"] is False
 
     request = httpx_mock.get_requests()[0]
     assert request.url.path == "/api/agents"
-    assert request.url.params["start"] == "0"
-    assert request.url.params["limit"] == "100"
+    assert dict(request.url.params) == {"start": "0", "limit": "50"}
+
+
+ENVIRONMENT_FILTERS = {"search": "nas", "environment_type": "agent,websocket", "sort": "name", "order": "desc"}
+ENVIRONMENT_API_NAMES = {"environment_type": "type"}
+
+FULL_ENVIRONMENT: dict[str, Any] = {
+    "id": "5f0c1c8e-1111-4222-8333-444455556666",
+    "name": "nas",
+    "apiUrl": "https://nas.example:3553",
+    "status": "online",
+    "enabled": True,
+    "connected": False,
+    "agentTransport": "websocket",
+    "lastSeen": "2026-12-14T08:00:00Z",
+    "lastHeartbeat": "2026-12-14T08:00:00Z",
+    "agentCapabilities": ["exec", "stats"],
+    "agentHost": {"hostname": "nas", "os": "linux", "kernel": "6.12", "cpus": 8},
+    "agentMTLSCertificate": {"subject": "CN=nas", "notAfter": "2027-01-01T00:00:00Z", "fingerprint": "ab" * 32},
+    "agentTunnelStats": {"bytesIn": 1, "bytesOut": 2},
+    "agentSessionId": "session-1",
+}
+
+
+@pytest.mark.parametrize("param", ["search", "type", "sort", "order", "start", "limit"])
+def test_every_list_environments_filter_exists_in_the_v311_spec(param: str) -> None:
+    assert load_spec().accepts_query_param("GET", "/agents", param)
+
+
+def test_list_environments_exposes_every_filter_the_spec_has() -> None:
+    sent = {ENVIRONMENT_API_NAMES.get(name, name) for name in ENVIRONMENT_FILTERS}
+    assert set(load_spec().query_params("GET", "/agents")) == {*sent, "start", "limit"}
 
 
 @pytest.mark.asyncio
-async def test_list_environments_follows_pages(mcp: Any, httpx_mock: Any) -> None:
-    """list_environments keeps paging while hasNextPage is true."""
+@pytest.mark.parametrize(("argument", "value"), list(ENVIRONMENT_FILTERS.items()))
+async def test_each_environment_filter_reaches_the_query_string(mcp: Any, httpx_mock: Any, argument: str, value: str) -> None:
+    httpx_mock.add_response(json={"data": [], "pagination": {"hasNextPage": False, "totalItems": 0}})
+    await call_tool(mcp, "list_environments", **{argument: value})
+    params = dict(httpx_mock.get_requests()[0].url.params)
+    assert params == {ENVIRONMENT_API_NAMES.get(argument, argument): value, "start": "0", "limit": "50"}
+
+
+@pytest.mark.asyncio
+async def test_list_environments_compact_and_detail(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(
+        json={"data": [FULL_ENVIRONMENT, {}], "pagination": {"hasNextPage": False, "totalItems": 2}},
+        is_reusable=True,
+    )
+    compact = await call_tool(mcp, "list_environments")
+    assert compact["items"] == [
+        {
+            "id": FULL_ENVIRONMENT["id"],
+            "name": "nas",
+            "apiUrl": "https://nas.example:3553",
+            "status": "online",
+            "enabled": True,
+            "connected": False,
+            "agentTransport": "websocket",
+            "lastSeen": "2026-12-14T08:00:00Z",
+        },
+        {},
+    ]
+    detail = await call_tool(mcp, "list_environments", detail=True)
+    assert detail["items"] == [FULL_ENVIRONMENT, {}]
+
+
+@pytest.mark.asyncio
+async def test_list_environments_paging(mcp: Any, httpx_mock: Any) -> None:
+    """limit/start are forwarded; has_more and next_start tell the agent how to go on."""
     httpx_mock.add_response(
         url=BASE,
         method="GET",
-        match_params={"start": "0", "limit": "100"},
-        json={"data": [{"id": "0"}], "pagination": {"hasNextPage": True}, "success": True},
+        match_params={"start": "2", "limit": "1"},
+        json={"data": [{"id": "uuid-3"}], "pagination": {"hasNextPage": True, "totalItems": 5}, "success": True},
     )
-    httpx_mock.add_response(
-        url=BASE,
-        method="GET",
-        match_params={"start": "1", "limit": "100"},
-        json={"data": [{"id": "uuid-1"}], "pagination": {"hasNextPage": False}, "success": True},
-    )
-    result = await call_tool(mcp, "list_environments")
-    assert [e["id"] for e in result["data"]] == ["0", "uuid-1"]
-    assert len(httpx_mock.get_requests()) == 2
+    result = await call_tool(mcp, "list_environments", limit=1, start=2)
+    assert result == {"total": 5, "returned": 1, "start": 2, "limit": 1, "has_more": True, "next_start": 3, "items": [{"id": "uuid-3"}]}
+    assert len(httpx_mock.get_requests()) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_environments_detail_is_cut_to_the_budget(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARCANE_MCP_MAX_RESPONSE_CHARS", "1500")
+    rows = [{**FULL_ENVIRONMENT, "id": f"env-{i}"} for i in range(20)]
+    httpx_mock.add_response(json={"data": rows, "pagination": {"hasNextPage": False, "totalItems": 20}})
+    result = await call_tool(mcp, "list_environments", detail=True)
+    assert result["truncated"] is True
+    assert 0 < result["returned"] < 20
+    assert "Filters: search, environment_type" in result["hint"]
+
+
+@pytest.mark.asyncio
+async def test_list_environments_rejects_a_bad_limit(mcp: Any, httpx_mock: Any) -> None:
+    result = await call_tool(mcp, "list_environments", limit=0)
+    assert "limit" in result["error"]
+    assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio

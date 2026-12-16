@@ -39,25 +39,20 @@ def _page(data: list[dict[str, Any]], has_next: bool = False) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_list_activities_paginates(mcp: Any, httpx_mock: Any) -> None:
-    """list_activities walks every page of the v3 collection."""
+async def test_list_activities_stops_at_the_limit(mcp: Any, httpx_mock: Any) -> None:
+    """list_activities asks for one bounded page (it used to merge every page); lists are in test_activity_event_lists.py."""
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/activities",
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "1", "includeTotal": "true"},
         json=_page([{"id": "act1"}], has_next=True),
     )
-    httpx_mock.add_response(
-        url="http://localhost:3552/api/agents/0/activities",
-        method="GET",
-        match_params={"start": "1", "limit": "100"},
-        json=_page([{"id": "act2"}]),
-    )
 
-    result = await call_tool(mcp, "list_activities")
+    result = await call_tool(mcp, "list_activities", limit=1)
 
-    assert [activity["id"] for activity in result["data"]] == ["act1", "act2"]
-    assert len(httpx_mock.get_requests()) == 2
+    assert [activity["id"] for activity in result["items"]] == ["act1"]
+    assert result["has_more"] is True and result["next_start"] == 1
+    assert len(httpx_mock.get_requests()) == 1
 
 
 @pytest.mark.asyncio
@@ -117,24 +112,20 @@ async def test_clear_activity_history_needs_confirm(mcp: Any, httpx_mock: Any) -
 
 
 @pytest.mark.asyncio
-async def test_list_events_paginates(mcp: Any, httpx_mock: Any) -> None:
-    """list_events reads the global /api/events collection, page by page."""
+async def test_list_events_reads_the_global_collection(mcp: Any, httpx_mock: Any) -> None:
+    """list_events reads one bounded page of /api/events, newest first."""
     httpx_mock.add_response(
         url="http://localhost:3552/api/events",
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "1", "includeTotal": "true", "sort": "timestamp", "order": "desc"},
         json=_page([{"id": "ev1"}], has_next=True),
     )
-    httpx_mock.add_response(
-        url="http://localhost:3552/api/events",
-        method="GET",
-        match_params={"start": "1", "limit": "100"},
-        json=_page([{"id": "ev2"}]),
-    )
 
-    result = await call_tool(mcp, "list_events")
+    result = await call_tool(mcp, "list_events", limit=1)
 
-    assert [event["id"] for event in result["data"]] == ["ev1", "ev2"]
+    assert [event["id"] for event in result["items"]] == ["ev1"]
+    assert result["has_more"] is True
+    assert len(httpx_mock.get_requests()) == 1
 
 
 @pytest.mark.asyncio
@@ -143,12 +134,12 @@ async def test_get_environment_events_uses_agent_route(mcp: Any, httpx_mock: Any
     httpx_mock.add_response(
         url="http://localhost:3552/api/events/agent/env-42",
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "50", "includeTotal": "true", "sort": "timestamp", "order": "desc"},
         json=_page([{"id": "ev1"}]),
     )
     result = await call_tool(mcp, "get_environment_events", environment_id="env-42")
 
-    assert [event["id"] for event in result["data"]] == ["ev1"]
+    assert [event["id"] for event in result["items"]] == ["ev1"]
     assert httpx_mock.get_requests()[0].url.path == "/api/events/agent/env-42"
 
 

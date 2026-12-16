@@ -9,20 +9,59 @@ actually listing.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
-from ..client import agent_collection_path, agent_path, api_request, handle_api_errors, paginate_all
+from ..client import agent_collection_path, agent_path, api_request, handle_api_errors
+from ..listing import DEFAULT_LIMIT, fetch_list, pick
 from ..safety import ToolClass, propose_operation
+
+
+def _environment_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact environment: the id every other tool takes as env_id, and whether it is reachable."""
+    return pick(item, "id", "name", "apiUrl", "status", "enabled", "connected", "agentTransport", "lastSeen")
 
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
-    async def list_environments() -> Any:
-        """List all environments (agents): the local agent plus every remote agent (every page)."""
-        return await paginate_all(agent_collection_path())
+    async def list_environments(
+        search: str | None = None,
+        environment_type: str | None = None,
+        sort: str | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        start: int = 0,
+        detail: bool = False,
+    ) -> Any:
+        """List environments (agents) (compact: id, name, apiUrl, status, enabled, connected).
+
+        An environment is one Docker host Arcane manages: the local one
+        (id "0") plus every remote agent. The `id` is what the other tools
+        take as env_id. Use this to find a host's id by name or to see which
+        hosts are offline.
+
+        Filters (all optional, combined with AND, applied by Arcane):
+        - search: substring of the name or API URL.
+        - environment_type: how the environment is connected: http, agent,
+          websocket or grpc; comma-separated for several.
+        - sort / order: column (name, apiUrl, status, enabled) and asc/desc.
+
+        Paging: returns at most `limit` items (default 50) starting at `start`,
+        with total, returned, has_more (and next_start when there is more).
+        detail=True returns the full records (agent host info, tunnel
+        statistics, mTLS certificate details) — prefer get_environment for one.
+        """
+        return await fetch_list(
+            agent_collection_path(),
+            params={"search": search, "type": environment_type, "sort": sort, "order": order},
+            limit=limit,
+            start=start,
+            compact=_environment_summary,
+            detail=detail,
+            filters_hint="Filters: search, environment_type.",
+        )
 
     @mcp.tool()
     @handle_api_errors
