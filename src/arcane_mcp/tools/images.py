@@ -104,7 +104,7 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Remove image by id. Requires confirmation token to execute."""
+        """Remove image by id. Asks for confirmation."""
         return await propose_operation(
             action="remove_image",
             target=image_id,
@@ -128,11 +128,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def prune_images(env_id: str = "0", dry_run: bool = True, agent_token: str | None = None) -> Any:
-        """Prune unused Docker images. Destructive; use dry_run=False and confirmation token to execute.
-
-        When dry_run=True (default), returns a dry-run warning without creating a
-        confirmation token. Set dry_run=False to get a confirmation token for execution.
-        """
+        """Prune unused Docker images. Destructive; use dry_run=False and confirm to execute."""
         if dry_run:
             return {
                 "dry_run": True,

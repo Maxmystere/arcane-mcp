@@ -72,7 +72,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def remove_network(network_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Remove a network. Destructive; requires confirmation token."""
+        """Remove a network. Asks for confirmation."""
         return await propose_operation(
             action="remove_network",
             target=f"network:{network_id}",

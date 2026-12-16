@@ -1,10 +1,11 @@
 """Multi-step operations that run after one confirmation.
 
-A gated tool normally stores a single HTTP request that ``confirm_operation``
-replays.  A workflow is several requests with decisions in between; it is
-registered with :func:`arcane_mcp.safety.register_executor` under a name, and
-the proposal stores ``{"executor": <name>, "executor_args": {...}}`` instead of
-a request.  Importing this module registers the executors.
+A gated tool normally hands ``safety.propose_operation`` a single HTTP request
+that is sent once the operation is approved (how depends on
+``ARCANE_MCP_CONFIRM``).  A workflow is several requests with decisions in
+between; it is registered with :func:`arcane_mcp.safety.register_executor`
+under a name, and the operation stores ``executor=<name>, executor_args={...}``
+instead of a request.  Importing this module registers the executors.
 
 ``update_project_images`` — why three steps when ``redeploy`` already pulls:
 Arcane's ``RedeployProject`` pulls the project's images first but **swallows a

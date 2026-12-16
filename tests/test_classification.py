@@ -131,6 +131,18 @@ def test_a_tool_without_a_row_cannot_be_registered() -> None:
     assert asyncio.run(server.list_tools()) == []
 
 
+def test_descriptions_do_not_promise_a_confirmation_token() -> None:
+    """How a gated tool is confirmed depends on ``ARCANE_MCP_CONFIRM``; a description must not name one mode's mechanics."""
+    token_tools = {"confirm_operation", "get_operation_status"}
+    wrong = sorted(
+        name
+        for name, tool in REGISTERED.items()
+        if name not in token_tools
+        and any(phrase in (tool.description or "").lower() for phrase in ("confirmation token", "confirm_operation"))
+    )
+    assert wrong == []
+
+
 # ── destructive class ──────────────────────────────────────────────────
 
 

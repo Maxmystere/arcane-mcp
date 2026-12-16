@@ -143,7 +143,7 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Remove a container. Requires confirmation token to execute."""
+        """Remove a container. Asks for confirmation."""
         return await propose_operation(
             action="remove_container",
             target=container,
@@ -212,7 +212,7 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Force-kill a running container. Requires confirmation token to execute."""
+        """Force-kill a running container (SIGKILL). Asks for confirmation."""
         params = {"action": "kill"}
         if signal:
             params["signal"] = signal

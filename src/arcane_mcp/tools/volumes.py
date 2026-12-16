@@ -156,7 +156,7 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Remove a volume by name. Destructive; requires confirmation token."""
+        """Remove a volume by name; its data is deleted. Asks for confirmation."""
         return await propose_operation(
             action="remove_volume",
             target=f"volume:{name}",
@@ -269,7 +269,7 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Restore a volume backup. Destructive; requires confirmation token."""
+        """Restore a volume backup over the volume's current contents. Asks for confirmation."""
         return await propose_operation(
             action="restore_volume_backup",
             target=f"volume:{volume_name}/backup:{backup_id}",
@@ -286,7 +286,7 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Delete a volume backup. Destructive; requires confirmation token."""
+        """Delete a volume backup. Asks for confirmation."""
         return await propose_operation(
             action="delete_volume_backup",
             target=f"backup:{backup_id}",
