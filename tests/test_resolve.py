@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from arcane_mcp import resolve
-from arcane_mcp.client import InvalidPathError, handle_api_errors
+from arcane_mcp.client import InvalidPathError, ToolResultError, handle_api_errors
 from arcane_mcp.resolve import ProjectRef, ProjectResolutionError, project_summary, resolve_project
 from tests.spec_utils import load_spec
 
@@ -24,28 +24,43 @@ PROJECTS: list[dict[str, Any]] = [
 ]
 
 
-def arcane(projects: list[dict[str, Any]], *, labels: dict[str, str] | None = None) -> Any:
+def arcane(projects: list[dict[str, Any]], *, labels: dict[str, str] | None = None, case_sensitive_search: bool = False) -> Any:
     """A callback that answers ``GET /projects`` like Arcane v3.1.1 does.
 
     ``name`` is exact and case-sensitive on the name column; ``search`` is a
-    case-insensitive substring over name and dirName (not composeName);
+    substring over name and dirName (not composeName) — case-insensitive as on
+    SQLite, or case-sensitive as on PostgreSQL (``case_sensitive_search``);
     ``label=com.docker.compose.project=<x>`` matches via ``labels``
-    (``{compose project name: project id}``).
+    (``{compose project name: project id}``).  A project that is fetched by ID
+    (``GET /projects/{id}``) is answered too, and lists are paged with
+    ``start`` / ``limit`` and ``pagination.hasNextPage``.
     """
 
+    def fold(text: str) -> str:
+        return text if case_sensitive_search else text.lower()
+
     def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/api/agents/0/projects" and "/projects/" in request.url.path:
+            wanted = request.url.path.rsplit("/", 1)[1]
+            for project in projects:
+                if project["id"] == wanted:
+                    return httpx.Response(200, json={"success": True, "data": project})
+            return httpx.Response(404, json={"detail": "project not found"})
         params = request.url.params
         rows = projects
         if "name" in params:
             rows = [p for p in rows if p["name"] in params["name"].split(",")]
         if "search" in params:
-            term = params["search"].lower()
-            rows = [p for p in rows if term in p["name"].lower() or term in str(p.get("dirName", "")).lower()]
+            term = fold(params["search"])
+            rows = [p for p in rows if term in fold(p["name"]) or term in fold(str(p.get("dirName", "")))]
         if "label" in params:
             key, _, value = params["label"].partition("=")
             assert key == "com.docker.compose.project"
             rows = [p for p in rows if (labels or {}).get(value) == p["id"]]
-        return httpx.Response(200, json={"success": True, "data": rows, "pagination": {"hasNextPage": False, "totalItems": len(rows)}})
+        start, limit = int(params.get("start", 0)), int(params.get("limit", 20))
+        page = rows[start : start + limit]
+        more = start + limit < len(rows)
+        return httpx.Response(200, json={"success": True, "data": page, "pagination": {"hasNextPage": more, "totalItems": len(rows)}})
 
     return respond
 
@@ -68,8 +83,55 @@ def test_lookup_parameters_exist_in_the_spec(param: str) -> None:
 @pytest.mark.asyncio
 async def test_uuid_passes_through_without_a_request(httpx_mock: Any) -> None:
     assert await resolve_project(RADARR) == ProjectRef(id=RADARR, name=None, matched="uuid")
-    assert await resolve_project(RADARR.upper()) == ProjectRef(id=RADARR.upper(), name=None, matched="uuid")
     assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_uppercase_uuid_is_lowercased(httpx_mock: Any) -> None:
+    """Arcane IDs are lower-case and ``WHERE id = ?`` is case-sensitive: an upper-case UUID would be a 404."""
+    upper = "ABCDEF12-ABCD-4ABC-8ABC-ABCDEFABCDEF"
+    assert await resolve_project(upper) == ProjectRef(id=upper.lower(), name=None, matched="uuid")
+    assert httpx_mock.get_requests() == []
+
+
+# ── verify=True: gated tools check a UUID before they hand out a token ─
+
+
+@pytest.mark.asyncio
+async def test_verified_uuid_costs_one_get_and_learns_the_name(httpx_mock: Any) -> None:
+    httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
+    assert await resolve_project(RADARR.upper(), verify=True) == ProjectRef(id=RADARR, name="radarr", matched="uuid")
+    assert [r.url.path for r in httpx_mock.get_requests()] == [f"/api/agents/0/projects/{RADARR}"]
+
+
+@pytest.mark.asyncio
+async def test_verified_uuid_that_does_not_exist_is_a_resolution_error_not_a_token(httpx_mock: Any) -> None:
+    httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
+    ghost = "99999999-9999-4999-8999-999999999999"
+    with pytest.raises(ProjectResolutionError) as caught:
+        await resolve_project(ghost, verify=True)
+    result = caught.value.result
+    assert set(result) == {"error", "candidates", "hint"}
+    assert result["error"] == f"No project matches {ghost!r} in environment 0."
+    assert f"No project has the ID {ghost!r}" in result["hint"]
+
+
+@pytest.mark.asyncio
+async def test_project_named_like_a_uuid_is_found_by_name_when_verified(httpx_mock: Any) -> None:
+    """A UUID-shaped *name*: the ID lookup is a 404, the name lookup finds it."""
+    odd_name = "11111111-2222-4333-8444-555555555555"
+    httpx_mock.add_callback(arcane([*PROJECTS, {"id": "44444444-4444-4444-8444-444444444444", "name": odd_name}]), is_reusable=True)
+    ref = await resolve_project(odd_name, verify=True)
+    assert ref == ProjectRef(id="44444444-4444-4444-8444-444444444444", name=odd_name, matched="name")
+
+
+@pytest.mark.asyncio
+async def test_verify_surfaces_a_server_error_instead_of_guessing(httpx_mock: Any) -> None:
+    httpx_mock.add_response(status_code=502, text="bad gateway")
+    with pytest.raises(ToolResultError) as caught:
+        await resolve_project(RADARR, verify=True)
+    assert caught.value.result["status_code"] == 502
+    assert len(httpx_mock.get_requests()) == 1
 
 
 @pytest.mark.asyncio
@@ -117,6 +179,80 @@ async def test_compose_project_label_is_the_documented_fallback(httpx_mock: Any)
 
 
 @pytest.mark.asyncio
+async def test_stopped_project_is_found_by_its_compose_name_through_the_list_scan(httpx_mock: Any) -> None:
+    """The brief's case: project ``sync-in`` with composeName ``ar-sync-in``, not running.
+
+    ``?search=`` does not look at compose_project_name and the label filter
+    needs running containers, so only the scan of the project list finds it.
+    """
+    httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)  # no labels: nothing is running
+    assert await resolve_project("ar-sync-in") == ProjectRef(id=SYNC, name="sync-in", matched="list-scan")
+    assert queries(httpx_mock) == [
+        {"name": "ar-sync-in"},
+        {"search": "ar-sync-in"},
+        {"label": "com.docker.compose.project=ar-sync-in"},
+        {},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ref", "expected"), [("Radarr", RADARR), ("SYNC-IN", SYNC), ("SONARR", OTHER)])
+async def test_name_differing_in_case_resolves_when_search_is_case_sensitive(httpx_mock: Any, ref: str, expected: str) -> None:
+    """PostgreSQL-backed Arcane: ``LIKE`` is case-sensitive, so ``?search=Radarr`` does not return ``radarr``."""
+    httpx_mock.add_callback(arcane(PROJECTS, case_sensitive_search=True), is_reusable=True)
+    resolved = await resolve_project(ref)
+    assert (resolved.id, resolved.matched) == (expected, "list-scan")
+
+
+@pytest.mark.asyncio
+async def test_list_scan_ambiguity_is_an_error(httpx_mock: Any) -> None:
+    rows = [{"id": RADARR, "name": "a", "composeName": "stack"}, {"id": OTHER, "name": "b", "composeName": "STACK"}]
+    httpx_mock.add_callback(arcane(rows), is_reusable=True)
+    with pytest.raises(ProjectResolutionError) as caught:
+        await resolve_project("stack")
+    assert caught.value.result["error"].startswith("2 projects match 'stack'")
+    assert [c["id"] for c in caught.value.result["candidates"]] == [RADARR, OTHER]
+
+
+def many_projects(count: int) -> list[dict[str, Any]]:
+    """``count`` projects that all match ``search=app`` through their directory name."""
+    return [{"id": f"00000000-0000-4000-8000-{i:012d}", "name": f"svc-{i}", "dirName": f"app-{i}"} for i in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_ambiguity_beyond_the_first_page_is_still_found(httpx_mock: Any) -> None:
+    """122 search hits: ``App`` is in the first 100 rows, ``APP`` after them.  Both pages are read: an error, not a guess."""
+    rows = many_projects(122)
+    rows[3]["name"], rows[110]["name"] = "App", "APP"
+    httpx_mock.add_callback(arcane(rows), is_reusable=True)
+    with pytest.raises(ProjectResolutionError) as caught:
+        await resolve_project("app")
+    assert caught.value.result["error"].startswith("2 projects match 'app'")
+    assert [c["name"] for c in caught.value.result["candidates"]] == ["App", "APP"]
+    assert [q.get("search") for q in queries(httpx_mock)] == [None, "app", "app"]
+    assert [r.url.params["start"] for r in httpx_mock.get_requests()] == ["0", "0", "100"]
+
+
+@pytest.mark.asyncio
+async def test_single_match_is_not_trusted_when_the_lookup_could_not_be_read_completely(
+    httpx_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More matching rows than the lookup reads: a second project with the name may be among the unread ones."""
+    monkeypatch.setattr(resolve, "_MAX_PAGES", 1)
+    rows = many_projects(122)
+    rows[3]["name"], rows[110]["name"] = "App", "APP"
+    httpx_mock.add_callback(arcane(rows), is_reusable=True)
+    with pytest.raises(ProjectResolutionError) as caught:
+        await resolve_project("app")
+    result = caught.value.result
+    assert result["error"].startswith("Too many projects match the lookup for 'app'")
+    assert [c["name"] for c in result["candidates"]] == ["App"]
+    assert "id" in result["hint"]
+    with pytest.raises(ProjectResolutionError):  # and the refusal is not cached
+        await resolve_project("app")
+
+
+@pytest.mark.asyncio
 async def test_exact_name_wins_over_another_projects_dir_name(httpx_mock: Any) -> None:
     rows = [{"id": RADARR, "name": "radarr"}, {"id": OTHER, "name": "media", "dirName": "radarr"}]
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
@@ -159,7 +295,7 @@ async def test_prefix_is_never_stripped_but_the_close_name_is_suggested(httpx_mo
     assert "ar-sync-in" in result["hint"] and "compose project or network name" in result["hint"]
     assert "no name prefix rule" in result["hint"]
     assert "find_project" in result["hint"] and "shorter search term" in result["hint"]
-    # name, search, label, then exactly one bounded suggestion request
+    # name, search, label, then the scan of the project list (which also feeds the suggestions)
     assert queries(httpx_mock) == [
         {"name": "ar-sync-in"},
         {"search": "ar-sync-in"},
@@ -180,22 +316,36 @@ async def test_not_found_with_nothing_similar(httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_failing_suggestion_request_still_reports_not_found(httpx_mock: Any) -> None:
+async def test_failing_list_scan_is_reported_as_that_failure(httpx_mock: Any) -> None:
+    """The scan is a lookup, not decoration: if it fails, "no such project" would be a guess."""
     empty = {"success": True, "data": [], "pagination": {}}
     for _ in range(3):
         httpx_mock.add_response(json=empty)
     httpx_mock.add_response(status_code=500, text="boom")
+    with pytest.raises(httpx.HTTPStatusError):
+        await resolve_project("ghost")
+
+
+@pytest.mark.asyncio
+async def test_untracked_compose_projects_are_never_matches_or_candidates(httpx_mock: Any) -> None:
+    """Arcane v3.1.1 lists an untracked compose project as ``id: "compose:<name>"``, ``isDiscovered: true``."""
+    rows = [{"id": "compose:ghost", "name": "ghost", "isDiscovered": True}, {"id": "", "name": "ghost"}]
+    httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("ghost")
     assert caught.value.result["candidates"] == []
 
 
 @pytest.mark.asyncio
-async def test_untracked_projects_without_id_are_not_candidates(httpx_mock: Any) -> None:
-    rows = [{"id": "", "name": "ghost", "isDiscovered": True}]
-    httpx_mock.add_callback(arcane(rows), is_reusable=True)
-    with pytest.raises(ProjectResolutionError):
-        await resolve_project("ghost")
+async def test_compose_pseudo_id_is_refused_before_any_lookup(httpx_mock: Any) -> None:
+    """``compose:legacy-stack`` must not run the fuzzy path and suggest the look-alike ``legacy-stack-v2``."""
+    with pytest.raises(ProjectResolutionError) as caught:
+        await resolve_project("compose:legacy-stack")
+    result = caught.value.result
+    assert "untracked compose project" in result["error"]
+    assert result["candidates"] == []
+    assert "isDiscovered" in result["hint"]
+    assert httpx_mock.get_requests() == []
 
 
 # ── ambiguity ─────────────────────────────────────────────────────────
@@ -274,6 +424,18 @@ async def test_success_is_cached_per_env_and_ref_for_60_seconds(httpx_mock: Any,
 
 
 @pytest.mark.asyncio
+async def test_fresh_resolution_ignores_the_cache_and_sees_a_rename(httpx_mock: Any) -> None:
+    """Tools that change a project pass fresh=True: the name must mean what it means *now*."""
+    projects = [dict(p) for p in PROJECTS]
+    httpx_mock.add_callback(arcane(projects), is_reusable=True)
+    assert (await resolve_project("radarr")).id == RADARR
+    projects[0]["name"], projects[2]["name"] = "radarr-old", "radarr"  # renamed in the Arcane UI
+    assert (await resolve_project("radarr")).id == RADARR  # a read may still be served from the cache
+    assert (await resolve_project("radarr", fresh=True)).id == OTHER
+    assert (await resolve_project("radarr")).id == OTHER  # and the fresh answer replaced the cached one
+
+
+@pytest.mark.asyncio
 async def test_not_found_is_not_cached(httpx_mock: Any) -> None:
     httpx_mock.add_response(json={"success": True, "data": []}, is_reusable=True)
     for _ in range(2):
@@ -322,7 +484,6 @@ def test_project_summary_is_compact_and_tolerant() -> None:
         "composeContent": "x" * 5000,
         "updateInfo": {"hasUpdate": True, "status": "has_update", "updateInfoByRef": {"a": {}}},
         "isArchived": False,
-        "isDiscovered": True,
     }
     assert project_summary(full) == {
         "id": SYNC,
@@ -333,7 +494,18 @@ def test_project_summary_is_compact_and_tolerant() -> None:
         "updateStatus": "has_update",
         "serviceCount": 3,
         "runningCount": 3,
-        "isDiscovered": True,
     }
     assert project_summary({}) == {}
     assert project_summary({"id": RADARR, "updateInfo": None}) == {"id": RADARR}
+
+
+def test_project_summary_of_an_untracked_compose_project_has_no_id() -> None:
+    """v3.1.1 ``DiscoveredUpdateRows``: ``id: "compose:<name>"``.  Shown as discoveredRef so it is not taken for a project id."""
+    row = {"id": "compose:legacy-stack", "name": "legacy-stack", "status": "running", "isDiscovered": True, "serviceCount": 2}
+    summary = project_summary(row)
+    assert "id" not in summary
+    assert summary["discoveredRef"] == "compose:legacy-stack"
+    assert summary["isDiscovered"] is True
+    assert "not an Arcane project" in summary["note"] and "not a project id" in summary["note"]
+    # the prefix alone marks the row, should the flag be missing
+    assert "id" not in project_summary({"id": "compose:x", "name": "x"})

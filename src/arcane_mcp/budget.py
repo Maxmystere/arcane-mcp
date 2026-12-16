@@ -14,12 +14,20 @@ characters; ``0`` disables the budget) and says so in the result:
   says how many lines went missing in between;
 * error results keep ``error`` and ``status_code`` and shorten ``detail``;
 * anything else (inspect output, compose content, ...) has its largest string
-  and list fields shortened, largest first, and names them in
-  ``"truncated_fields"``.
+  and list fields shortened, largest first; if that is not enough, dicts and
+  lists lose trailing entries (``"...": "N more keys omitted"``).  The fields
+  are named in ``"truncated_fields"``;
+* ``confirmation_token`` and ``operation_hash`` are never touched: a proposal
+  that lost its token could not be confirmed.
 
 The size that is measured is the size of the JSON text FastMCP puts into the
 tool result's text content block (``pydantic_core.to_json``, compact
-separators, non-ASCII characters unescaped), counted in characters.
+separators, non-ASCII characters unescaped), counted in characters.  The budget
+is **per representation**: FastMCP also sends a dict result as
+``structuredContent`` (same data, same size), so a client that forwards both
+the text block and the structured content to its model hands over up to twice
+the budget.  The MCP specification asks servers to send both for backwards
+compatibility, so neither is dropped here.
 
 It is applied in two places so that every tool is covered:
 
@@ -37,7 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Literal
 
 import mcp.types as mt
 import pydantic_core
@@ -62,7 +70,13 @@ _MAX_LOG_LINE = 500
 _MIN_STRING = 64
 _KEEP_STRING = 32
 _MAX_TRUNCATED_FIELDS = 10
-_MAX_SHRINK_ROUNDS = 2000
+#: Strings above this length are shortened before any dict entry is dropped.
+_LONG_STRING = 256
+#: A child container below this size counts as part of its parent's own weight.
+_SMALL_CONTAINER = 400
+_MAX_SHRINK_ROUNDS = 40
+#: Characters reserved for the marker a trimmed dict / list keeps.
+_MARKER_ROOM = 48
 
 
 def _effective(value: int) -> int:
@@ -134,25 +148,87 @@ def _approx_size(node: Any) -> int:
     return len(str(node))
 
 
-def _candidates(node: Any, path: str, found: list[tuple[int, str, Any, Any]], parent: Any = None, key: Any = None) -> None:
-    """Collect ``(size, path, parent, key)`` for every string/list that can still be shortened."""
+def _candidates(
+    node: Any, path: str, found: list[tuple[int, str, Any, Any]], min_string: int, state: _ShrinkState, parent: Any = None, key: Any = None
+) -> None:
+    """Collect ``(size, path, parent, key)`` for every string that can still be shortened.
+
+    A string qualifies when it is longer than ``min_string`` and has not been
+    cut to :data:`_KEEP_STRING` yet.
+    """
     if isinstance(node, str):
-        if len(node) > _MIN_STRING and parent is not None:
+        if parent is None:
+            return
+        kept = state.kept(parent, key)
+        if (kept is None and len(node) > min_string) or (kept is not None and kept > _KEEP_STRING):
             found.append((len(node) + 2, path, parent, key))
     elif isinstance(node, dict):
         for child_key, child in node.items():
             if path == "" and child_key in _PROTECTED:
                 continue
-            _candidates(child, f"{path}.{child_key}" if path else str(child_key), found, node, child_key)
+            _candidates(child, f"{path}.{child_key}" if path else str(child_key), found, min_string, state, node, child_key)
     elif isinstance(node, list):
-        if len(node) >= 2 and parent is not None:
-            found.append((_approx_size(node), path, parent, key))
         for index, child in enumerate(node):
-            _candidates(child, f"{path}[{index}]", found, node, index)
+            _candidates(child, f"{path}[{index}]", found, min_string, state, node, index)
 
 
-#: Top-level keys the generic shrinker never touches (they are the notice itself).
-_PROTECTED = frozenset({"hint", "truncated", "truncated_fields", "status_code"})
+#: Top-level keys the generic shrinker never shortens: the notice itself, and
+#: what a caller needs to act on the result (a proposal without its
+#: ``confirmation_token`` cannot be confirmed).
+_PROTECTED = frozenset({"hint", "truncated", "truncated_fields", "status_code", "confirmation_token", "operation_hash"})
+#: Keys that are never dropped from a dict at any depth: what identifies the thing.
+_KEEP_KEYS = frozenset({"id", "name", "status", "state", "error", "success"})
+#: Top-level keys that are never *dropped* (they may still be shortened).
+_ROOT_KEEP = (
+    _PROTECTED | _KEEP_KEYS | {"total", "returned", "start", "limit", "has_more", "next_start", "action", "target", "classification"}
+)
+#: Keys :func:`_last_resort` carries over when they are present, most important first.
+_IDENTITY_KEYS = ("confirmation_token", "operation_hash", "action", "target", "id", "name", "classification")
+#: Marker key left in a dict whose trailing entries were dropped.
+OMITTED_KEY = "..."
+_ROOT_PATH = "(top level)"
+
+
+class _ShrinkState:
+    """What one :func:`_shrink_generic` run remembers about the cuts it made."""
+
+    def __init__(self) -> None:
+        # (id(parent), key) -> (original text, characters of it that are kept)
+        self._strings: dict[tuple[int, Any], tuple[str, int]] = {}
+        # id(container) -> entries dropped so far
+        self._dropped: dict[int, int] = {}
+
+    def kept(self, parent: Any, key: Any) -> int | None:
+        entry = self._strings.get((id(parent), key))
+        return entry[1] if entry else None
+
+    def cut_string(self, parent: Any, key: Any, keep: int) -> int:
+        """Cut ``parent[key]`` down to ``keep`` characters *of its original text*; returns characters saved.
+
+        Always cutting the original keeps the marker honest: it states how much
+        of the original is missing, however many rounds it took to get there.
+        """
+        value: str = parent[key]
+        original, _ = self._strings.get((id(parent), key), (value, len(value)))
+        shortened = _shorten(original, keep)
+        if len(shortened) >= len(value):
+            return 0
+        parent[key] = shortened
+        self._strings[(id(parent), key)] = (original, keep)
+        return len(value) - len(shortened)
+
+    def dropped(self, container: Any, count: int) -> int:
+        total = self._dropped.get(id(container), 0) + count
+        self._dropped[id(container)] = total
+        return total
+
+
+def _note_cost(work: dict[str, Any], path: str) -> int:
+    """Characters that naming ``path`` in ``truncated_fields`` will add to the result (an upper bound)."""
+    fields = work.get("truncated_fields")
+    if fields is None:
+        return len(path) + 26
+    return len(path) + 4 if path not in fields and len(fields) < _MAX_TRUNCATED_FIELDS else 0
 
 
 def _note_field(work: dict[str, Any], path: str) -> None:
@@ -161,43 +237,173 @@ def _note_field(work: dict[str, Any], path: str) -> None:
         fields.append(path)
 
 
+def _under(path: str, trimmed: list[str]) -> bool:
+    """Is ``path`` inside one of the containers trimmed earlier in this round?"""
+    return any(parent == "" or path.startswith((f"{parent}.", f"{parent}[")) for parent in trimmed)
+
+
+def _contains(path: str, trimmed: list[str]) -> bool:
+    """Was a container inside ``path`` trimmed earlier in this round?  (Its size is stale then: next round.)"""
+    return any(path == "" or child.startswith((f"{path}.", f"{path}[")) for child in trimmed)
+
+
+def _shorten_round(work: dict[str, Any], excess: int, min_string: int, state: _ShrinkState) -> bool:
+    """One pass over the strings that can be shortened, largest first, until ``excess`` is covered."""
+    found: list[tuple[int, str, Any, Any]] = []
+    _candidates(work, "", found, min_string, state)
+    found.sort(key=lambda entry: (-entry[0], entry[1]))
+    remaining = excess
+    progressed = False
+    for _, path, parent, key in found:
+        if remaining <= 0:
+            break
+        cost = _note_cost(work, path)
+        kept = state.kept(parent, key)
+        length = len(parent[key]) if kept is None else kept
+        # Cutting N characters removes at least N serialised characters
+        # (escapes only make the serialised form longer), so one cut is
+        # enough when the string alone can absorb the excess, the marker
+        # (at most 36 characters) and its truncated_fields entry.
+        room = length - remaining - cost - 36
+        keep = room if room >= _KEEP_STRING else max(_KEEP_STRING, length // 4)
+        saved = state.cut_string(parent, key, max(_KEEP_STRING, min(keep, length - 34)))
+        if saved > 0:
+            progressed = True
+            _note_field(work, path)
+            remaining += cost - saved
+    return progressed
+
+
+def _containers(node: Any, path: str, found: list[tuple[int, str, Any]]) -> int:
+    """Collect ``(own weight, path, container)`` for every dict / list; returns ``node``'s approximate size.
+
+    A container's *own weight* is the size of the entries that may be dropped
+    from it, without its large child containers (which are candidates
+    themselves), so the dict with 250 labels is cut rather than the record
+    around it.
+    """
+    if isinstance(node, dict):
+        total, own = 2, 0
+        keep = _droppable_exceptions(path)
+        for key, child in node.items():
+            size = len(str(key)) + 4 + _containers(child, f"{path}.{key}" if path else str(key), found)
+            total += size
+            if key not in keep and not (isinstance(child, dict | list) and size >= _SMALL_CONTAINER):
+                own += size
+        found.append((own, path, node))
+        return total
+    if isinstance(node, list):
+        total, own = 2, 0
+        for index, child in enumerate(node):
+            size = 1 + _containers(child, f"{path}[{index}]", found)
+            total += size
+            if not (isinstance(child, dict | list) and size >= _SMALL_CONTAINER):
+                own += size
+        found.append((own, path, node))
+        return total
+    return _approx_size(node)
+
+
+def _droppable_exceptions(path: str) -> frozenset[str]:
+    """Keys that are never dropped from the dict at ``path``."""
+    return (_ROOT_KEEP if path == "" else _KEEP_KEYS) | {OMITTED_KEY}
+
+
+def _drop_entries(container: Any, path: str, remaining: int, state: _ShrinkState) -> int:
+    """Drop trailing entries of ``container`` until ``remaining`` characters are saved; returns the saving."""
+    saved = 0
+    count = 0
+    remaining += _MARKER_ROOM  # the marker this leaves behind
+    if isinstance(container, dict):
+        keep = _droppable_exceptions(path)
+        for key in reversed([key for key in container if key not in keep]):
+            if saved >= remaining:
+                break
+            saved += len(str(key)) + 4 + _approx_size(container.pop(key))
+            count += 1
+        if count:
+            marker = f"{state.dropped(container, count)} more keys omitted"
+            saved -= 0 if OMITTED_KEY in container else len(marker) + len(OMITTED_KEY) + 6
+            container[OMITTED_KEY] = marker
+        return saved
+    had_marker = bool(state.dropped(container, 0))
+    if had_marker:
+        container.pop()
+    while container and saved < remaining:
+        saved += _approx_size(container.pop()) + 1
+        count += 1
+    if count or had_marker:
+        marker = f"... [{state.dropped(container, count)} more items omitted]"
+        saved -= 0 if had_marker else len(marker) + 3
+        container.append(marker)
+    return saved
+
+
+def _drop_round(work: dict[str, Any], excess: int, state: _ShrinkState, *, top_level: bool = False) -> bool:
+    """One pass over the dicts / lists, heaviest first, dropping trailing entries until ``excess`` is covered.
+
+    The top-level dict is left alone unless ``top_level`` — then it is the only
+    one cut: losing a whole top-level key is the last thing to try.
+    """
+    found: list[tuple[int, str, Any]] = []
+    _containers(work, "", found)
+    found = [entry for entry in found if (entry[1] == "") == top_level]
+    found.sort(key=lambda entry: (-entry[0], entry[1]))
+    remaining = excess
+    trimmed: list[str] = []
+    progressed = False
+    for own, path, container in found:
+        if remaining <= 0 or own <= (0 if top_level else _MIN_STRING):
+            break
+        if _under(path, trimmed) or _contains(path, trimmed) or path == "truncated_fields":
+            continue
+        cost = _note_cost(work, path or _ROOT_PATH)
+        saved = _drop_entries(container, path, remaining + cost, state)
+        if saved > 0:
+            progressed = True
+            trimmed.append(path)
+            _note_field(work, path or _ROOT_PATH)
+            remaining += cost - saved
+    return progressed
+
+
 def _shrink_generic(work: dict[str, Any], budget: int) -> dict[str, Any]:
-    """Shorten the largest string / list fields, largest first, until ``work`` fits.
+    """Shorten ``work`` in place until it fits; it may still be too large when nothing is left to cut.
+
+    Four stages, each cutting the largest candidates first and stopping as
+    soon as the result fits:
+
+    1. long strings (over :data:`_LONG_STRING` characters: compose files,
+       logs) keep their head and tail;
+    2. dicts and lists lose trailing entries (a marker says how many) — what
+       an inspect result with hundreds of labels and env vars needs; ``id`` /
+       ``name`` / ``status`` and the like are never dropped;
+    3. the remaining strings over :data:`_MIN_STRING` characters are shortened;
+    4. whole top-level keys are dropped, last first.
 
     Deterministic: the same input and budget always give the same output (ties
-    are broken by field path).  Returns ``work`` (modified in place); it may
-    still be too large when nothing is left to shorten.
+    are broken by field path).  Each round handles every candidate it needs
+    with one serialisation, so the work is O(size), not O(rounds x size).
     """
-    for _ in range(_MAX_SHRINK_ROUNDS):
-        excess = serialized_size(work) - budget
-        if excess <= 0:
-            break
-        found: list[tuple[int, str, Any, Any]] = []
-        _candidates(work, "", found)
-        if not found:
-            break
-        _, path, parent, key = min(found, key=lambda entry: (-entry[0], entry[1]))
-        value = parent[key]
-        _note_field(work, path)
-        if isinstance(value, str):
-            # Cutting N characters removes at least N serialised characters
-            # (escapes only make the serialised form longer), so one cut is
-            # enough when the string alone can absorb the excess.
-            room = len(value) - excess - 48
-            keep = room if room >= _KEEP_STRING else max(_KEEP_STRING, len(value) // 4)
-            parent[key] = _shorten(value, min(keep, len(value) - 34))
-        else:
-            removed = 0
-            keep_items = len(value)
-            while keep_items > 1 and removed < excess:
-                keep_items -= 1
-                removed += _approx_size(value[keep_items]) + 1
-            del value[keep_items:]
+    state = _ShrinkState()
+    stages: tuple[Any, ...] = (
+        lambda excess: _shorten_round(work, excess, _LONG_STRING, state),
+        lambda excess: _drop_round(work, excess, state),
+        lambda excess: _shorten_round(work, excess, _MIN_STRING, state),
+        lambda excess: _drop_round(work, excess, state, top_level=True),
+    )
+    for stage in stages:
+        for _ in range(_MAX_SHRINK_ROUNDS):
+            excess = serialized_size(work) - budget
+            if excess <= 0:
+                return work
+            if not stage(excess):
+                break
     return work
 
 
 def _last_resort(work: dict[str, Any], budget: int) -> dict[str, Any]:
-    """A result that always fits: the notice plus as much of the serialised text as there is room for."""
+    """A result that always fits: the notice, what identifies the result, and as much of the serialised text as there is room for."""
     out: dict[str, Any] = {}
     if "error" in work:
         out["error"] = _shorten(str(work["error"]), 120)
@@ -205,7 +411,14 @@ def _last_resort(work: dict[str, Any], budget: int) -> dict[str, Any]:
         out["status_code"] = work["status_code"]
     out["truncated"] = True
     out["hint"] = f"Response exceeded {budget} chars and could not be shortened field by field; 'preview' is the start of it."
-    text = serialize({key: value for key, value in work.items() if key not in ("truncated", "hint", "truncated_fields")})
+    for key in _IDENTITY_KEYS:
+        value = work.get(key)
+        if isinstance(value, str | int) and not isinstance(value, bool) and len(str(value)) <= 80:
+            if serialized_size({**out, key: value}) > budget:
+                break
+            out[key] = value
+    shown = ("truncated", "hint", "truncated_fields", *out)
+    text = serialize({key: value for key, value in work.items() if key not in shown})
 
     def fits(length: int) -> bool:
         return serialized_size({**out, "preview": text[:length]}) <= budget
@@ -231,8 +444,8 @@ def _fit_error(work: dict[str, Any], budget: int) -> dict[str, Any]:
     return build(max(keep, 0))
 
 
-def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None) -> dict[str, Any]:
-    """Drop items from the end of ``work[key]`` until the result fits."""
+def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None, keep: str = "head") -> dict[str, Any]:
+    """Drop items from the end of ``work[key]`` (``keep="tail"``: from the start) until the result fits."""
     items: list[Any] = work[key]
     fetched = len(items)
     start = work.get("start")
@@ -247,12 +460,14 @@ def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None) -> 
             if isinstance(start, int):
                 out["next_start"] = start + count
                 message += f" Continue with start={start + count}, or narrow the request with filters."
+            elif keep == "tail":
+                message = message[:-1] + " (the oldest); the newest are shown."
             else:
                 message += " Narrow the request (filters or a lower limit) to see the rest."
         if hint:
             message += f" {hint}"
         out["hint"] = message
-        out[key] = items[:count]
+        out[key] = items[fetched - count :] if keep == "tail" else items[:count]
         return out
 
     count = _largest_fitting(0, fetched, lambda n: serialized_size(build(n)) <= budget)
@@ -265,13 +480,17 @@ def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None) -> 
     out = _shrink_generic(out, budget)
     if serialized_size(out) <= budget:
         return out
-    # The item cannot be shortened enough (many small fields).  An empty list
-    # that still says where the caller stands beats a preview of raw JSON.
+    # The item cannot be shortened enough.  An empty list that still says
+    # where the caller stands beats a preview of raw JSON; next_start skips
+    # the item, so following it never returns the same empty page again.
     out = build(0)
     out["hint"] = (
-        f"Response exceeded {budget} chars ({ENV_VAR}): the first of {fetched} items alone is larger than the budget, so none is shown. "
+        f"Response exceeded {budget} chars ({ENV_VAR}): the first of {fetched} items alone is larger than the budget, so it is not shown. "
         "Use detail=False, or fetch that one item with its get/inspect tool."
     )
+    if isinstance(start, int):
+        out["next_start"] = start + 1
+        out["hint"] += f" start={start + 1} continues after it."
     if hint:
         out["hint"] += f" {hint}"
     return out
@@ -308,7 +527,7 @@ def _fit_logs(work: dict[str, Any], budget: int) -> dict[str, Any]:
 # ── public entry point ─────────────────────────────────────────────────
 
 
-def fit_to_budget(result: Any, *, max_chars: int | None = None, hint: str | None = None) -> Any:
+def fit_to_budget(result: Any, *, max_chars: int | None = None, hint: str | None = None, keep: Literal["head", "tail"] = "head") -> Any:
     """Return ``result`` if it fits the budget, else a shortened copy that does.
 
     Parameters
@@ -322,6 +541,10 @@ def fit_to_budget(result: Any, *, max_chars: int | None = None, hint: str | None
     hint:
         Extra sentence appended to the hint of a truncated *list* result — the
         place for a list tool to name its filters ("Filters: search, status.").
+    keep:
+        Which end of a *list* result survives: ``"head"`` (default) drops items
+        from the end, ``"tail"`` from the start — for lists whose newest
+        entries come last (the audit log).
 
     A shortened result is always a dict with ``"truncated": true`` and a
     ``"hint"``; a top-level list becomes ``{"items": [...]}`` and any other
@@ -349,7 +572,7 @@ def fit_to_budget(result: Any, *, max_chars: int | None = None, hint: str | None
 
     list_key = next((key for key in LIST_KEYS if isinstance(work.get(key), list)), None)
     if list_key is not None:
-        work = _fit_list(work, list_key, budget, hint)
+        work = _fit_list(work, list_key, budget, hint, keep)
     if isinstance(work.get("logs"), list) and serialized_size(work) > budget:
         work = _fit_logs(work, budget)
     if "error" in work and serialized_size(work) > budget:

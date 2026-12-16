@@ -26,6 +26,16 @@ def ops_mcp(mcp: Any) -> Any:
     return register_operations(mcp)
 
 
+def exists(httpx_mock: Any, name: str = "myapp") -> None:
+    """Answer the ``GET /projects/{id}`` with which a gated tool verifies a UUID before it hands out a token."""
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="GET", json={"success": True, "data": {"id": P1, "name": name}})
+
+
+def sent(httpx_mock: Any) -> list[Any]:
+    """The requests that changed something (everything but the lookups)."""
+    return [request for request in httpx_mock.get_requests() if request.method != "GET"]
+
+
 # ── read-only tools ───────────────────────────────────────────────────
 
 
@@ -234,13 +244,15 @@ async def test_build_project(mcp: Any, httpx_mock: Any) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["project_down", "restart_project"])
 async def test_action_tools_propose_with_token(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
-    """Token-gated actions propose the v3 path plus their action param, no HTTP call."""
+    """Token-gated actions propose the v3 path plus their action param; the only request verifies the project."""
     expected_action = {"project_down": "down", "restart_project": "restart"}[tool_name]
+    exists(httpx_mock)
     result = await call_tool(mcp, tool_name, project=P1)
     assert result["action"] == tool_name
     assert result["target"] == P1
+    assert result["project_name"] == "myapp"  # a UUID is verified, so the proposal can name the project
     assert result["confirmation_token"]
-    assert httpx_mock.get_requests() == []
+    assert sent(httpx_mock) == []
 
     entry = get_token_store().peek(result["confirmation_token"])
     assert entry is not None
@@ -254,6 +266,7 @@ async def test_action_tools_propose_with_token(mcp: Any, httpx_mock: Any, tool_n
 async def test_action_tools_confirmed(ops_mcp: Any, httpx_mock: Any, tool_name: str) -> None:
     """Confirmed actions replay the action query parameter."""
     expected_action = {"project_down": "down", "restart_project": "restart"}[tool_name]
+    exists(httpx_mock)
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}?action={expected_action}",
         method="POST",
@@ -268,7 +281,7 @@ async def test_action_tools_confirmed(ops_mcp: Any, httpx_mock: Any, tool_name: 
     )
     assert result == {"success": True}
 
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     assert request.method == "POST"
     assert request.url.path == f"/api/agents/0/projects/{P1}"
     assert request.url.params["action"] == expected_action
@@ -310,28 +323,102 @@ async def test_update_project_services_uses_action_param(mcp: Any, httpx_mock: A
     assert "services" not in request.url.params
 
 
+@pytest.mark.asyncio
+async def test_update_project_services_can_target_services(mcp: Any, httpx_mock: Any) -> None:
+    from tests.spec_utils import load_spec
+
+    assert load_spec().accepts_query_param("POST", "/agents/{id}/projects/{projectId}", "services")
+    httpx_mock.add_response(method="POST", json={"success": True})
+    await call_tool(mcp, "update_project_services", project=P1, services=["app", "db"])
+    request = httpx_mock.get_requests()[0]
+    # Huma `query:"services,explode"`: one parameter per service
+    assert request.url.params.get_list("services") == ["app", "db"]
+    assert request.url.params["action"] == "updateservices"
+
+
+@pytest.mark.asyncio
+async def test_update_project_services_says_what_the_endpoint_does(mcp: Any) -> None:
+    """Regression: it was described as "from the current compose config".
+
+    Arcane v3.1.1 ``handler.go`` "updateservices" runs UpdateProjectServices with
+    DiscoverTags: it looks up newer tags, writes them into the compose file,
+    pulls and recreates.
+    """
+    description = (await mcp.get_tool("update_project_services")).description
+    assert "REWRITE image tags in the compose file" in description
+    assert "pulls and recreates" in description
+    assert "current compose config" not in description
+
+
 # ── remove_project ────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_remove_project_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
-    """remove_project returns a proposal token without touching the API."""
+    """remove_project returns a proposal token without changing anything; by default files and volumes are kept."""
+    exists(httpx_mock)
     result = await call_tool(mcp, "remove_project", project=P1)
-    assert "warning" in result
     assert result["confirmation_token"]
     assert result["operation_hash"]
-    assert httpx_mock.get_requests() == []
+    assert sent(httpx_mock) == []
+    assert "'myapp'" in result["warning"] and P1 in result["warning"]
+    assert "its files on disk and its volumes are kept" in result["warning"]
+    assert result["remove_files"] is False and result["remove_volumes"] is False
 
     entry = get_token_store().peek(result["confirmation_token"])
     assert entry is not None
     assert entry["endpoint"] == f"/api/agents/0/projects/{P1}"
     assert entry["method"] == "DELETE"
     assert entry["params"] is None
+    assert entry["body"] == {"removeFiles": False, "removeVolumes": False}
+
+
+def test_remove_project_body_fields_are_in_the_spec() -> None:
+    from tests.spec_utils import load_spec
+
+    schema = load_spec().request_body_schema("DELETE", "/agents/{id}/projects/{projectId}")
+    assert schema is not None and set(schema["properties"]) >= {"removeFiles", "removeVolumes"}
+
+
+@pytest.mark.asyncio
+async def test_remove_project_always_sends_remove_files_false_by_default(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Regression: with no body Arcane v3.1.1 defaults removeFiles to TRUE and deletes the project directory.
+
+    ``project/handler.go`` DestroyProject: ``mo.PointerToOption(...RemoveFiles).OrElse(true)``.
+    """
+    exists(httpx_mock)
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="DELETE", json={"success": True})
+    proposal = await call_tool(ops_mcp, "remove_project", project=P1)
+    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    request = sent(httpx_mock)[0]
+    assert request.method == "DELETE"
+    assert request.headers["content-type"].startswith("application/json")
+    assert json.loads(request.content) == {"removeFiles": False, "removeVolumes": False}
+
+
+@pytest.mark.asyncio
+async def test_remove_project_deleting_files_and_volumes_is_explicit_and_spelled_out(ops_mcp: Any, httpx_mock: Any) -> None:
+    exists(httpx_mock)
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="DELETE", json={"success": True})
+    proposal = await call_tool(ops_mcp, "remove_project", project=P1, remove_files=True, remove_volumes=True)
+    assert "AND DELETES its directory on disk and its named volumes" in proposal["warning"]
+    assert proposal["remove_files"] is True and proposal["remove_volumes"] is True
+    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert json.loads(sent(httpx_mock)[0].content) == {"removeFiles": True, "removeVolumes": True}
+
+
+@pytest.mark.asyncio
+async def test_remove_project_description_states_what_is_kept(mcp: Any) -> None:
+    tool = await mcp.get_tool("remove_project")
+    assert "Files and volumes stay unless asked for" in tool.description
+    assert "directory on disk" in tool.parameters["properties"]["remove_files"]["description"]
+    assert tool.parameters["properties"]["remove_files"]["default"] is False
 
 
 @pytest.mark.asyncio
 async def test_remove_project_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
-    """remove_project destroys the resource with a plain DELETE /projects/{id}."""
+    """remove_project destroys the resource with DELETE /projects/{id}."""
+    exists(httpx_mock)
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}",
         method="DELETE",
@@ -346,7 +433,7 @@ async def test_remove_project_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     )
     assert result == {"message": "removed"}
 
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     assert request.method == "DELETE"
     assert request.url.path == f"/api/agents/0/projects/{P1}"
     assert "destroy" not in request.url.path
@@ -358,6 +445,7 @@ async def test_remove_project_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
 @pytest.mark.asyncio
 async def test_update_project_sends_compose_content_key(ops_mcp: Any, httpx_mock: Any) -> None:
     """update_project PATCHes composeContent (never compose) as JSON."""
+    exists(httpx_mock)
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}",
         method="PATCH",
@@ -378,7 +466,7 @@ async def test_update_project_sends_compose_content_key(ops_mcp: Any, httpx_mock
         operation_hash=proposal["operation_hash"],
     )
 
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     assert request.method == "PATCH"
     assert request.headers["content-type"].startswith("application/json")
     body = json.loads(request.content)
@@ -389,6 +477,7 @@ async def test_update_project_sends_compose_content_key(ops_mcp: Any, httpx_mock
 @pytest.mark.asyncio
 async def test_update_project_name_only(ops_mcp: Any, httpx_mock: Any) -> None:
     """A name-only update sends only the name key."""
+    exists(httpx_mock)
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}",
         method="PATCH",
@@ -403,7 +492,7 @@ async def test_update_project_name_only(ops_mcp: Any, httpx_mock: Any) -> None:
     )
     assert result["data"]["name"] == "renamed"
 
-    body = json.loads(httpx_mock.get_requests()[0].content)
+    body = json.loads(sent(httpx_mock)[0].content)
     assert body == {"name": "renamed"}
 
 
@@ -508,10 +597,11 @@ async def test_gated_tool_replays_the_resolved_id(ops_mcp: Any, httpx_mock: Any)
 @pytest.mark.asyncio
 async def test_gated_tool_keeps_action_param_separate(ops_mcp: Any, httpx_mock: Any) -> None:
     """The replayed request carries exactly the tool's own ``action``."""
+    exists(httpx_mock)
     httpx_mock.add_response(method="POST", json={"success": True})
     proposal = await call_tool(ops_mcp, "restart_project", project=P1)
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     assert request.url.raw_path == f"/api/agents/0/projects/{P1}?action=restart".encode()
     assert dict(request.url.params) == {"action": "restart"}
 
@@ -533,10 +623,10 @@ async def test_agent_token_is_forwarded(mcp: Any, httpx_mock: Any, tool_name: st
 
 @pytest.mark.asyncio
 async def test_agent_token_is_replayed_on_confirm(ops_mcp: Any, httpx_mock: Any) -> None:
-    httpx_mock.add_response(json={"success": True})
+    httpx_mock.add_response(json={"success": True, "data": {"id": P1, "name": "myapp"}}, is_reusable=True)
     proposal = await call_tool(ops_mcp, "project_down", project=P1, agent_token="tok_abc")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert httpx_mock.get_requests()[0].headers["X-Arcane-Agent-Token"] == "tok_abc"
+    assert [r.headers["X-Arcane-Agent-Token"] for r in httpx_mock.get_requests()] == ["tok_abc", "tok_abc"]  # verification and replay
 
 
 # ── error shape ───────────────────────────────────────────────────────
@@ -561,8 +651,9 @@ async def test_list_projects_http_error_shape(mcp: Any, httpx_mock: Any) -> None
 
 
 @pytest.mark.asyncio
-async def test_proposal_shapes_are_unchanged(mcp: Any) -> None:
+async def test_proposal_shapes_are_unchanged(mcp: Any, httpx_mock: Any) -> None:
     """The shared propose_operation() keeps each tool's response keys."""
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="GET", json={"success": True, "data": {"id": P1}}, is_reusable=True)
     plain = await call_tool(mcp, "project_down", project=P1)
     assert set(plain) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
     assert plain["warning"] == "Destructive operation. Call confirm_operation(token=...) to proceed."
@@ -575,3 +666,96 @@ async def test_proposal_shapes_are_unchanged(mcp: Any) -> None:
         assert set(result) == set(plain) | {"risk_level", "plan"}
         assert result["risk_level"] == "high"
         assert "high-risk operation" in result["warning"]
+
+
+# ── a name must mean what it means when the operation is proposed ─────
+
+
+class RenamingArcane:
+    """Projects that can be renamed (PATCH) and looked up the way Arcane v3.1.1 answers."""
+
+    def __init__(self, projects: list[dict[str, Any]]) -> None:
+        from tests.test_resolve import arcane
+
+        self.projects = projects
+        self._lookups = arcane(projects)
+
+    def __call__(self, request: Any) -> Any:
+        import httpx
+
+        if request.method == "GET":
+            return self._lookups(request)
+        project = next(p for p in self.projects if request.url.path.endswith(p["id"]))
+        if request.method == "PATCH":
+            project.update(json.loads(request.content))
+        return httpx.Response(200, json={"success": True, "data": project})
+
+
+@pytest.mark.asyncio
+async def test_rename_confirmed_after_a_lookup_does_not_leave_the_old_name_cached(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Regression (review): the cache was cleared when a rename was *proposed*, not when it ran.
+
+    A re-check between proposal and confirmation cached foo -> A again; after
+    both renames ran, project_down('foo') proposed taking down A (now 'bar')
+    while showing project_name 'foo'.
+    """
+    a, b = "00000001-0000-4000-8000-000000000000", "00000002-0000-4000-8000-000000000000"
+    arcane = RenamingArcane([{"id": a, "name": "foo"}, {"id": b, "name": "baz"}])
+    httpx_mock.add_callback(arcane, is_reusable=True)
+
+    first = await call_tool(ops_mcp, "update_project", project="foo", project_name="bar")
+    second = await call_tool(ops_mcp, "update_project", project="baz", project_name="foo")
+    assert (await call_tool(ops_mcp, "get_project", project="foo"))["data"]["id"] == a  # the agent re-checks: caches foo -> A
+    await call_tool(ops_mcp, "confirm_operation", token=first["confirmation_token"])
+    await call_tool(ops_mcp, "confirm_operation", token=second["confirmation_token"])
+    assert [p["name"] for p in arcane.projects] == ["bar", "foo"]
+
+    # a read after the confirmation is not served from the stale cache either
+    assert (await call_tool(ops_mcp, "get_project", project="foo"))["data"]["id"] == b
+    proposal = await call_tool(ops_mcp, "project_down", project="foo")
+    assert proposal["target"] == b
+    assert proposal["project_name"] == "foo"
+
+
+@pytest.mark.asyncio
+async def test_mutating_tool_never_trusts_a_cached_name(mcp: Any, httpx_mock: Any) -> None:
+    """A rename made outside this server (Arcane UI, GitOps) within the cache's 60 s must not misdirect a write."""
+    a, b = "00000001-0000-4000-8000-000000000000", "00000002-0000-4000-8000-000000000000"
+    arcane = RenamingArcane([{"id": a, "name": "foo"}, {"id": b, "name": "baz"}])
+    httpx_mock.add_callback(arcane, is_reusable=True)
+    assert (await call_tool(mcp, "get_project", project="foo"))["data"]["id"] == a
+    arcane.projects[0]["name"], arcane.projects[1]["name"] = "bar", "foo"
+
+    for tool in ("project_down", "restart_project", "remove_project"):
+        assert (await call_tool(mcp, tool, project="foo"))["target"] == b, tool
+    await call_tool(mcp, "archive_project", project="foo")
+    assert httpx_mock.get_requests()[-1].url.path.endswith(b)
+
+
+@pytest.mark.asyncio
+async def test_failed_confirmed_operation_clears_the_cache_too(ops_mcp: Any, httpx_mock: Any) -> None:
+    from arcane_mcp import resolve
+
+    httpx_mock.add_response(
+        url=f"{BASE}/projects?name=myapp&archived=all&start=0&limit=100", json=project_lookup("myapp"), is_reusable=True
+    )
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}?action=down", method="POST", status_code=500, text="boom")
+    proposal = await call_tool(ops_mcp, "project_down", project="myapp")
+    await resolve.resolve_project("myapp")
+    assert resolve._cache
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["status_code"] == 500
+    assert resolve._cache == {}
+
+
+@pytest.mark.asyncio
+async def test_gated_tool_with_an_unknown_uuid_gets_no_token(mcp: Any, httpx_mock: Any) -> None:
+    """Regression: remove_project / project_down handed out a confirmation token for a mistyped UUID."""
+    httpx_mock.add_callback(RenamingArcane([{"id": P1, "name": "myapp"}]), is_reusable=True)
+    ghost = "99999999-9999-4999-8999-999999999999"
+    tokens = len(get_token_store())
+    for tool in ("remove_project", "project_down", "restart_project"):
+        result = await call_tool(mcp, tool, project=ghost)
+        assert set(result) == {"error", "candidates", "hint"}, tool
+    assert len(get_token_store()) == tokens
+    assert (await call_tool(mcp, "project_down", project=P1.upper()))["target"] == P1  # upper-case input, canonical id

@@ -348,7 +348,7 @@ def error_result(exc: Exception) -> dict[str, Any]:
     """Convert an exception from :func:`api_request` (or path building) into a tool result.
 
     * :class:`ToolResultError` -> its ``result`` (``{"error": ..., ...}``)
-    * HTTP 4xx/5xx -> ``{"error": str(exc), "status_code": int, "detail": <body text>}``
+    * HTTP 4xx/5xx -> ``{"error": <httpx's message without its documentation link>, "status_code": int, "detail": <body text>}``
     * anything else -> ``{"error": str(exc)}``
     """
     if isinstance(exc, ToolResultError):
@@ -356,7 +356,9 @@ def error_result(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, httpx.HTTPStatusError):
         resp = exc.response
         logger.warning("HTTP %s on %s: %s", resp.status_code, exc.request.url.raw_path.decode("ascii", "replace"), resp.text)
-        return {"error": str(exc), "status_code": resp.status_code, "detail": resp.text}
+        # httpx appends "\nFor more information check: https://developer.mozilla.org/..." — noise for an agent.
+        message = str(exc).split("\nFor more information check:", 1)[0]
+        return {"error": message, "status_code": resp.status_code, "detail": resp.text}
     if isinstance(exc, InvalidPathError):
         logger.warning("Refused request: %s", exc)
         return {"error": str(exc)}
@@ -410,6 +412,13 @@ async def try_api_request(method: str, path: str, **kwargs: Any) -> tuple[Any, d
         return None, error_result(exc)
 
 
+#: ``error`` of a stream result that ended without ``{"done": true}`` or ``{"error": ...}``.
+STREAM_INCOMPLETE = (
+    'The action stream ended without {"done": true} or an error line (connection cut, empty or non-stream response): '
+    "the outcome is unknown. Check the resource's state or its activity before retrying."
+)
+
+
 def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
     """Parse an Arcane action stream into one plain result dict.
 
@@ -438,6 +447,13 @@ def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
     * a ``{"done": true}`` record sets ``"done": True``;
     * an event with a truthy ``error`` sets ``success`` to ``False`` and
       surfaces that error under ``"error"``;
+    * a stream ends with exactly one of those two (``docs/api-notes.md`` §2).
+      A body with neither — cut off by a proxy, empty, an HTML error page
+      served with status 200 — is **not** a success: the result is
+      ``"success": False, "incomplete": True`` with an ``error`` that says the
+      outcome is unknown.  The one exception is a body that is a single JSON
+      object carrying ``success`` (Arcane's plain ``{"success", "data"}``
+      envelope from an endpoint that does not stream): its ``success`` is used;
     * a line that is not valid JSON (or is valid JSON but not an object) is
       appended to ``logs`` verbatim instead of raising: one malformed line
       must not lose the rest of the stream.
@@ -447,6 +463,7 @@ def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
     """
     result: dict[str, Any] = {"success": True, "logs": []}
     logs: list[Any] = result["logs"]
+    records: list[dict[str, Any]] = []
 
     for raw_line in resp.text.splitlines():
         line = raw_line.strip()
@@ -463,6 +480,7 @@ def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
             logs.append(raw_line)
             continue
 
+        records.append(record)
         if "activityId" in record and "activityId" not in result:
             result["activityId"] = record["activityId"]
         if record.get("done") is True:
@@ -473,4 +491,11 @@ def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
         if "log" in record:
             logs.append(record["log"])
 
+    if result.get("done") is not True and "error" not in result:
+        if len(records) == 1 and not logs and isinstance(records[0].get("success"), bool):
+            result["success"] = records[0]["success"]  # a plain JSON envelope, not a stream
+        else:
+            result["success"] = False
+            result["incomplete"] = True
+            result["error"] = STREAM_INCOMPLETE
     return result

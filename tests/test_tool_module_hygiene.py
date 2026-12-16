@@ -47,7 +47,7 @@ HELPERS = (
     PATH_BUILDERS
     | PATH_SECOND
     | PATH_FIRST
-    | {"propose_operation", "resolve_project", "lookup_project", "suggest_projects", "resolve_image_id", "resolve_container_id"}
+    | {"propose_operation", "resolve_project", "lookup_project", "resolve_image_id", "resolve_container_id"}
 )
 FORBIDDEN_NAMES = {
     "httpx",

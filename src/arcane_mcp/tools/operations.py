@@ -6,10 +6,11 @@ import logging
 from typing import Any
 
 import httpx
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 
 from ..budget import fit_to_budget
 from ..client import api_request, error_result, multipart_fields
+from ..resolve import clear_cache
 from ..safety import (
     ToolClass,
     compute_resource_hash,
@@ -26,7 +27,7 @@ def register(mcp: FastMCP) -> None:
     audit_log = get_audit_log()
 
     @mcp.tool()
-    async def confirm_operation(token: str, operation_hash: str | None = None) -> Any:
+    async def confirm_operation(token: str, ctx: Context, operation_hash: str | None = None) -> Any:
         """Confirm and execute a destructive operation.
 
         Provide the ``confirmation_token`` that the earlier destructive tool
@@ -45,6 +46,9 @@ def register(mcp: FastMCP) -> None:
         If the target resource supports it, the server will also check
         whether the resource has changed since the token was issued.
         If it has, the confirmation is denied.
+
+        A multi-step operation (update_project_images) can run for minutes;
+        it sends MCP progress notifications while it works.
         """
         # Validate token
         entry = token_store.consume(token, operation_hash=operation_hash)
@@ -105,11 +109,18 @@ def register(mcp: FastMCP) -> None:
             json_body, files = None, multipart_fields(body)
 
         executor: str | None = entry.get("executor")
+        steps = 0
+
+        async def progress(message: str) -> None:
+            nonlocal steps
+            steps += 1
+            await ctx.report_progress(steps, None, message)
+
         try:
             if executor:
                 # A named multi-step operation (update_project_images: pull,
                 # redeploy, poll) instead of one stored request.
-                result = await run_executor(executor, entry.get("executor_args"))
+                result = await run_executor(executor, entry.get("executor_args"), progress)
             else:
                 result = await api_request(
                     entry["method"],
@@ -123,6 +134,7 @@ def register(mcp: FastMCP) -> None:
                     agent_token=entry.get("agent_token"),
                 )
         except Exception as e:
+            clear_cache()  # the request may have been applied before it failed
             if isinstance(e, httpx.HTTPStatusError):
                 error = f"HTTP {e.response.status_code}: {e.response.text}"
             else:
@@ -136,6 +148,11 @@ def register(mcp: FastMCP) -> None:
                 error=error,
             )
             return fit_to_budget(error_result(e))
+
+        # Whatever just ran may have renamed, removed or created a project:
+        # a name resolved before it (even between proposal and confirmation)
+        # must not be served from the cache afterwards.
+        clear_cache()
 
         # A stream can complete transport-wise and still report a failure
         # inside its event payload; record that in the audit trail.
@@ -170,7 +187,8 @@ def register(mcp: FastMCP) -> None:
         entries = audit_log.read_lines(lines)
         if event_type:
             entries = [e for e in entries if e.get("event") == event_type]
-        return entries
+        # Oldest first; when the entries exceed the response budget the oldest go, not the newest.
+        return fit_to_budget(entries, keep="tail", hint="Use a smaller `lines` value or an `event_type` filter.")
 
     @mcp.tool()
     async def get_operation_status(token: str) -> Any:

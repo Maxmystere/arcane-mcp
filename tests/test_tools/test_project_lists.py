@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
-from arcane_mcp import budget
+from arcane_mcp import budget, resolve
 from arcane_mcp.safety import get_token_store
 from tests.conftest import PROJECT_ID, call_tool, project_lookup
 from tests.spec_utils import load_spec
@@ -269,6 +269,70 @@ async def test_find_project_with_a_uuid_reads_that_project(mcp: Any, httpx_mock:
     assert "composeContent" not in result["matches"][0]
 
 
+@pytest.mark.asyncio
+async def test_find_project_finds_a_stopped_project_by_its_exact_compose_name(mcp: Any, httpx_mock: Any) -> None:
+    """Regression: the only candidate had exactly this composeName, yet the answer was count 0 and a hint denying it."""
+    rows = [*FORTY[:2], full_project(2, "sync-in", composeName="ar-sync-in", status="stopped"), *FORTY[3:]]
+    httpx_mock.add_callback(arcane(rows), is_reusable=True)  # search ignores composeName; nothing runs, so no label match
+    result = await call_tool(mcp, "find_project", name="ar-sync-in")
+    assert result["count"] == 1 and "suggestions" not in result
+    assert result["matches"][0]["id"] == rows[2]["id"]
+    assert result["matches"][0]["composeName"] == "ar-sync-in" and result["matches"][0]["match"] == "exact"
+
+    resolve.clear_cache()
+    proposal = await call_tool(mcp, "project_down", project="ar-sync-in")
+    assert proposal["target"] == rows[2]["id"] and proposal["project_name"] == "sync-in"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Radarr", "SYNC-IN"])
+async def test_find_project_is_case_insensitive_even_when_arcanes_search_is_not(mcp: Any, httpx_mock: Any, name: str) -> None:
+    """PostgreSQL-backed Arcane: ``?search=`` is a case-sensitive LIKE."""
+    httpx_mock.add_callback(arcane(FORTY, case_sensitive_search=True), is_reusable=True)
+    result = await call_tool(mcp, "find_project", name=name)
+    assert result["count"] == 1 and result["matches"][0]["name"] == name.lower() and result["matches"][0]["match"] == "exact"
+    assert (await call_tool(mcp, "get_project", project=name))["data"]["name"] == name.lower()
+
+
+@pytest.mark.asyncio
+async def test_find_project_with_an_uppercase_uuid(mcp: Any, httpx_mock: Any) -> None:
+    project_id = "0000abcd-0000-4000-8000-00000000abcd"
+    httpx_mock.add_response(url=f"{BASE}/projects/{project_id}", json={"success": True, "data": full_project(0, id=project_id)})
+    result = await call_tool(mcp, "find_project", name=project_id.upper())
+    assert result["matches"][0]["id"] == project_id
+
+
+@pytest.mark.asyncio
+async def test_find_project_with_an_unknown_uuid_falls_back_to_the_name(mcp: Any, httpx_mock: Any) -> None:
+    """A project may be *named* like a UUID; and an unknown UUID gets the usual answer, not a raw 404."""
+    odd = "11111111-2222-4333-8444-555555555555"
+    httpx_mock.add_callback(arcane([*FORTY, full_project(41, odd)]), is_reusable=True)
+    result = await call_tool(mcp, "find_project", name=odd)
+    assert result["count"] == 1 and result["matches"][0]["name"] == odd
+
+    ghost = await call_tool(mcp, "find_project", name="99999999-9999-4999-8999-999999999999")
+    assert ghost["count"] == 0 and "error" not in ghost and "status_code" not in ghost
+
+
+@pytest.mark.asyncio
+async def test_untracked_compose_reference_is_refused_without_fuzzy_suggestions(mcp: Any, httpx_mock: Any) -> None:
+    """Regression: update_project_images(project='compose:legacy-stack') offered the look-alike 'legacy-stack-v2' "with its id"."""
+    for tool, key in (("update_project_images", "project"), ("get_project", "project"), ("find_project", "name")):
+        result = await call_tool(mcp, tool, **{key: "compose:legacy-stack"})
+        assert "untracked compose project" in result["error"]
+        assert result["candidates"] == []
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_list_projects_marks_untracked_rows_too(mcp: Any, httpx_mock: Any) -> None:
+    rows = [FORTY[0], {"id": "compose:legacy-stack", "name": "legacy-stack", "isDiscovered": True, "status": "running"}]
+    httpx_mock.add_response(json={"success": True, "data": rows, "pagination": {"hasNextPage": False, "totalItems": 2}})
+    result = await call_tool(mcp, "list_projects", updates="has_update")
+    untracked = result["items"][1]
+    assert "id" not in untracked and untracked["discoveredRef"] == "compose:legacy-stack" and "note" in untracked
+
+
 # ── projects_with_updates ─────────────────────────────────────────────
 
 
@@ -279,8 +343,9 @@ def test_updates_filter_exists_in_the_spec() -> None:
 @pytest.mark.asyncio
 async def test_projects_with_updates_uses_the_server_filter(mcp: Any, httpx_mock: Any) -> None:
     with_updates = [p for p in FORTY if p["updateInfo"]["hasUpdate"]]
+    # v3.1.1 DiscoveredUpdateRows (project/children/listing/service.go:480): ID "compose:" + project name.
     discovered = {
-        "id": "",
+        "id": "compose:legacy-stack",
         "name": "legacy-stack",
         "isDiscovered": True,
         "status": "running",
@@ -296,8 +361,10 @@ async def test_projects_with_updates_uses_the_server_filter(mcp: Any, httpx_mock
     assert first["id"] == FORTY[0]["id"] and first["name"] == "radarr"
     assert first["updatedImages"] == ["ghcr.io/example/radarr:latest"]
     last = result["items"][-1]
+    # No `id` next to a note saying there is none: the pseudo-ID is shown under its own key.
     assert last["isDiscovered"] is True and "id" not in last
-    assert "untracked" in last["note"] and "no Arcane project id" in last["note"]
+    assert last["discoveredRef"] == "compose:legacy-stack"
+    assert "untracked" in last["note"] and "not a project id" in last["note"]
     assert budget.serialized_size(result) < 4000
 
 

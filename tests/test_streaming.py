@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
-from arcane_mcp.client import parse_stream_response
+from arcane_mcp.client import STREAM_INCOMPLETE, parse_stream_response
 from tests.conftest import PROJECT_ID, call_tool
 
 STREAM = (
@@ -62,17 +62,40 @@ def test_first_activity_id_wins() -> None:
     assert "done" not in result
 
 
-def test_done_only_when_true() -> None:
-    """A stream without a true done record leaves the key absent."""
-    result = parse_stream_response(_resp(b'{"log":"still running"}\n'))
-    assert result["success"] is True
+def test_stream_without_done_is_incomplete_not_a_success() -> None:
+    """Arcane ends a stream with done or error; one that just stops was cut off and its outcome is unknown."""
+    result = parse_stream_response(_resp(b'{"activityId":"a1","type":"activity"}\n{"log":"still running"}\n'))
+    assert result["success"] is False
+    assert result["incomplete"] is True
+    assert result["error"] == STREAM_INCOMPLETE and "outcome is unknown" in result["error"]
     assert "done" not in result
+    assert result["logs"] == ["still running"] and result["activityId"] == "a1"
+
+
+def test_done_false_does_not_complete_the_stream() -> None:
+    result = parse_stream_response(_resp(b'{"log":"x"}\n{"done":false}\n'))
+    assert result["success"] is False and result["incomplete"] is True
+
+
+def test_html_error_page_with_status_200_is_not_a_success() -> None:
+    """A reverse proxy's error page is not an action stream."""
+    result = parse_stream_response(_resp(b"<html>proxy error</html>", "text/html"))
+    assert result["success"] is False and result["incomplete"] is True
+    assert result["logs"] == ["<html>proxy error</html>"]
+
+
+@pytest.mark.parametrize(("body", "success"), [(b'{"success":true,"data":{"id":"b1"}}', True), (b'{"success":false,"data":null}', False)])
+def test_plain_json_envelope_is_not_an_incomplete_stream(body: bytes, success: bool) -> None:
+    """An endpoint that answers with Arcane's ordinary {success, data} document (volume backups) keeps its own verdict."""
+    result = parse_stream_response(_resp(body, "application/json"))
+    assert result["success"] is success
+    assert "incomplete" not in result and "error" not in result
 
 
 def test_non_json_line_is_tolerated() -> None:
     """A malformed line is appended to logs verbatim instead of raising."""
     body = b'{"log":"before"}\nthis is not json\n{"log":"after"}\n'
-    result = parse_stream_response(_resp(body))
+    result = parse_stream_response(_resp(body + b'{"done":true}\n'))
     assert result["success"] is True
     assert result["logs"] == ["before", "this is not json", "after"]
 
@@ -86,10 +109,10 @@ def test_error_event_marks_failure() -> None:
     assert result["logs"] == ["step"]
 
 
-def test_empty_body() -> None:
-    """An empty body parses to a successful result with no logs."""
+def test_empty_body_is_incomplete() -> None:
+    """An empty 200 body says nothing about the operation: not a success."""
     result = parse_stream_response(_resp(b""))
-    assert result == {"success": True, "logs": []}
+    assert result == {"success": False, "logs": [], "incomplete": True, "error": STREAM_INCOMPLETE}
 
 
 # ── tool call site ────────────────────────────────────────────────────

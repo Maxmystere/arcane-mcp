@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import random
+import re
+import time
 from typing import Any
 
 import pytest
@@ -205,12 +207,167 @@ def test_plain_string_result() -> None:
     assert out["result"].startswith("qqq")
 
 
-def test_many_small_fields_fall_back_to_a_preview() -> None:
-    """Nothing is individually large: the last resort still fits and still says so."""
+def test_many_small_top_level_fields_lose_trailing_keys() -> None:
+    """Nothing is individually large: trailing keys are dropped and counted; the result stays structured data."""
     out = fit_to_budget({f"k{i}": i for i in range(5000)}, max_chars=1000)
     assert serialized_size(out) <= 1000
     assert out["truncated"] is True
-    assert out["preview"].startswith('{"k0":0')
+    assert "preview" not in out
+    kept = [key for key in out if key.startswith("k")]
+    assert kept[:3] == ["k0", "k1", "k2"] and len(kept) > 50
+    assert out[budget.OMITTED_KEY] == f"{5000 - len(kept)} more keys omitted"
+    assert out["truncated_fields"] == ["(top level)"]
+
+
+def inspect_like(labels: int, env: int, mounts: int) -> dict[str, Any]:
+    """A container-inspect-shaped result: its bulk is dicts and lists of small values, no single large field."""
+    return {
+        "success": True,
+        "data": {
+            "id": "c" * 64,
+            "name": "traefik",
+            "imageId": "sha256:" + "d" * 64,
+            "state": {"status": "running", "running": True},
+            "config": {
+                "env": [f"VAR_{i}=value-{i}-xxxxxxxxxxxxxxxx" for i in range(env)],
+                "labels": {
+                    f"traefik.http.routers.r{i}.rule": f"Host(`svc{i}.example.com`) && PathPrefix(`/api/v{i}`)" for i in range(labels)
+                },
+            },
+            "mounts": [{"type": "bind", "source": f"/srv/data/{i}", "destination": f"/data/{i}", "mode": "rw"} for i in range(mounts)],
+        },
+    }
+
+
+@pytest.mark.parametrize("max_chars", [20000, 4000, 2000])
+def test_dict_heavy_inspect_result_stays_structured(max_chars: int) -> None:
+    """Regression: 250 labels + 120 env vars used to collapse into a `preview` string of cut-off JSON."""
+    result = inspect_like(labels=250, env=120, mounts=30)
+    assert serialized_size(result) > 25000
+    out = fit_to_budget(result, max_chars=max_chars)
+    assert serialized_size(out) <= max_chars
+    assert out["truncated"] is True and "preview" not in out
+    data = out["data"]
+    # what identifies the container survives, untouched (a 71-char digest is not "a long string")
+    assert data["id"] == "c" * 64 and data["name"] == "traefik" and data["imageId"] == "sha256:" + "d" * 64
+    labels = data["config"]["labels"]
+    kept = len(labels) - 1
+    assert labels[budget.OMITTED_KEY] == f"{250 - kept} more keys omitted"
+    assert "data.config.labels" in out["truncated_fields"]
+    if kept:
+        assert next(iter(labels)) == "traefik.http.routers.r0.rule"  # dropped from the end
+
+
+def test_trimmed_list_says_how_many_items_are_missing() -> None:
+    out = fit_to_budget(inspect_like(labels=0, env=400, mounts=0), max_chars=4000)
+    env = out["data"]["config"]["env"]
+    assert env[0] == "VAR_0=value-0-xxxxxxxxxxxxxxxx"
+    assert env[-1] == f"... [{400 - (len(env) - 1)} more items omitted]"
+    assert serialized_size(out) <= 4000
+
+
+def test_largest_container_is_cut_first_and_the_rest_left_alone() -> None:
+    out = fit_to_budget(inspect_like(labels=250, env=120, mounts=30), max_chars=20000)
+    assert out["truncated_fields"] == ["data.config.labels"]
+    assert len(out["data"]["config"]["env"]) == 120 and len(out["data"]["mounts"]) == 30
+
+
+PROPOSAL_KEYS = ("confirmation_token", "operation_hash", "action", "target")
+
+
+def proposal(services: int) -> dict[str, Any]:
+    """What update_project_images returns: the plan is a dict keyed by service."""
+    return {
+        "project": {"id": "6b1f0c1e-7a3d-4c55-9e0f-2a6f3b1c9d10", "name": "media"},
+        "plan": {
+            "steps": ["pull", "redeploy", "wait"],
+            "services": {
+                f"svc{i}": {"image": f"ghcr.io/org/app{i}:latest", "digest": "sha256:aaaaaaaaaaaa", "latestDigest": "sha256:bbbbbbbbbbbb"}
+                for i in range(services)
+            },
+        },
+        "warning": "This pulls new images for project 'media' and recreates its containers. Review the plan, then call confirm_operation.",
+        "confirmation_token": "abcdef123456",
+        "classification": "destructive_write",
+        "operation_hash": "0123456789abcdef",
+        "target": "6b1f0c1e-7a3d-4c55-9e0f-2a6f3b1c9d10",
+        "action": "update_project_images",
+    }
+
+
+@pytest.mark.parametrize(("services", "max_chars"), [(300, 20000), (60, 4000), (30, 2000), (150, 2000), (150, 400), (5000, 400)])
+def test_oversized_proposal_keeps_its_confirmation_token(services: int, max_chars: int) -> None:
+    """Regression: a plan too large for the budget left only truncated/hint/preview — an operation nobody could confirm."""
+    original = proposal(services)
+    out = fit_to_budget(original, max_chars=max_chars)
+    assert serialized_size(out) <= max_chars
+    assert out["truncated"] is True
+    for key in PROPOSAL_KEYS:
+        assert out[key] == original[key], key
+    if max_chars >= 2000:
+        plan_services = out["plan"]["services"]
+        assert "svc0" in plan_services
+        assert plan_services[budget.OMITTED_KEY].endswith("more keys omitted")
+
+
+def test_truncation_marker_counts_every_dropped_character() -> None:
+    """Regression: a second shortening round rewrote the marker as `[59 chars truncated]` for ~99,500 dropped characters."""
+    for text, max_chars in (("s" * 100000, 600), ("line of compose\n" * 4000, 1500)):
+        out = fit_to_budget(text, max_chars=max_chars)
+        assert serialized_size(out) <= max_chars
+        head, marker, tail = re.split(r"(\.\.\.\[\d+ chars truncated\]\.\.\.)", out["result"])
+        dropped = int(re.search(r"\d+", marker).group())  # type: ignore[union-attr]
+        assert dropped == len(text) - len(head) - len(tail)
+        assert text.startswith(head) and text.endswith(tail)
+
+    item = {"id": "p1", "blob": "b" * 200000}
+    out = fit_to_budget({"total": 1, "start": 0, "has_more": False, "items": [item]}, max_chars=1000)
+    blob = out["items"][0]["blob"]
+    dropped = int(re.search(r"\[(\d+) chars truncated\]", blob).group(1))  # type: ignore[union-attr]
+    assert dropped == 200000 - (len(blob) - len(f"...[{dropped} chars truncated]..."))
+
+
+def test_first_item_of_many_small_fields_is_trimmed_not_replaced_by_an_empty_page() -> None:
+    """Regression: `returned: 0, next_start: 0` sent the caller to the same empty page forever."""
+    record = {"id": "c1", "name": "big", **{f"field{i}": i for i in range(20000)}}
+    out = fit_to_budget(
+        {"total": 3, "start": 0, "limit": 50, "has_more": True, "items": [record, {"id": "c2"}, {"id": "c3"}]}, max_chars=20000
+    )
+    assert serialized_size(out) <= 20000
+    assert out["returned"] == 1 and out["next_start"] == 1 and out["has_more"] is True
+    first = out["items"][0]
+    assert first["id"] == "c1" and first["name"] == "big" and first["field0"] == 0
+    assert first[budget.OMITTED_KEY].endswith("more keys omitted")
+
+
+def test_list_page_that_cannot_show_its_first_item_points_past_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Should an item ever resist shortening, next_start skips it instead of repeating the page."""
+    monkeypatch.setattr(budget, "_shrink_generic", lambda work, _budget: work)
+    out = fit_to_budget({"total": 2, "start": 4, "has_more": True, "items": [{"blob": "b" * 5000}, {"id": "x"}]}, max_chars=1000)
+    assert out["returned"] == 0 and out["items"] == []
+    assert out["next_start"] == 5 and "start=5" in out["hint"]
+
+
+def test_keep_tail_drops_the_oldest_items() -> None:
+    entries = [{"n": i, "pad": "p" * 100} for i in range(100)]
+    out = fit_to_budget(entries, max_chars=2000, keep="tail", hint="Use a smaller `lines` value.")
+    assert serialized_size(out) <= 2000
+    assert out["items"][-1]["n"] == 99
+    assert [e["n"] for e in out["items"]] == list(range(100 - out["returned"], 100))
+    assert "the newest are shown" in out["hint"] and "smaller `lines`" in out["hint"]
+    assert "lower limit" not in out["hint"]
+
+
+@pytest.mark.parametrize("entries", [2000, 50000])
+def test_shrinking_many_small_fields_is_fast(entries: int) -> None:
+    """Regression: one string per round with a full re-serialisation each took a minute for 50,000 entries."""
+    result = {"data": {f"key_{i}": "v" * 100 for i in range(entries)}}
+    started = time.perf_counter()
+    out = fit_to_budget(result, max_chars=20000)
+    elapsed = time.perf_counter() - started
+    assert serialized_size(out) <= 20000
+    assert out["data"]["key_0"] == "v" * 100  # entries are dropped, not all 50,000 strings mangled first
+    assert elapsed < 5.0, f"{elapsed:.1f} s"
 
 
 def _random_value(rng: random.Random, depth: int) -> Any:
@@ -359,4 +516,7 @@ async def test_real_server_limits_undecorated_tools(monkeypatch: pytest.MonkeyPa
     assert len(text) <= 2000
     parsed = json.loads(text)
     assert parsed["truncated"] is True
-    assert parsed["items"][0]["token"] == "t0"
+    # the audit log is read for "what just happened": the newest entries survive, the oldest go
+    assert parsed["items"][-1]["token"] == "t199"
+    assert "t0" not in [item["token"] for item in parsed["items"]]
+    assert "lines" in parsed["hint"]

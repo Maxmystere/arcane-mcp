@@ -520,3 +520,13 @@ async def test_handle_api_errors_passes_results_and_keeps_signature() -> None:
     assert tool.__name__ == "tool"
     assert tool.__doc__ == "Doc."
     assert list(inspect.signature(tool).parameters) == ["project_id", "env_id"]
+
+
+@pytest.mark.asyncio
+async def test_http_error_result_drops_httpx_documentation_link(httpx_mock: Any) -> None:
+    """httpx appends "For more information check: https://developer.mozilla.org/..." — noise in every error an agent reads."""
+    httpx_mock.add_response(status_code=500, text="boom")
+    _, error = await client.try_api_request("GET", client.agent_path("0", "projects"))
+    assert error is not None
+    assert error["error"] == "Server error '500 Internal Server Error' for url 'http://localhost:3552/api/agents/0/projects'"
+    assert error["status_code"] == 500 and error["detail"] == "boom"

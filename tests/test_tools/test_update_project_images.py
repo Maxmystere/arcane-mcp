@@ -39,6 +39,10 @@ class FakeArcane:
         settle_after_polls: int = 0,
         final_status: str = "running",
         update_still_pending: bool = False,
+        initial_status: str = "running",
+        one_shot_services: tuple[str, ...] = (),
+        update_type: str | None = None,
+        updates_unreadable_after_redeploy: bool = False,
     ) -> None:
         self.pull = pull or stream(
             {"activityId": "act-pull", "type": "activity"}, {"log": "Pulling radarr"}, {"log": "Pulled"}, {"done": True}
@@ -52,6 +56,11 @@ class FakeArcane:
         self.settle_after_polls = settle_after_polls
         self.final_status = final_status
         self.update_still_pending = update_still_pending
+        self.initial_status = initial_status
+        #: Services whose container has exited by design (init / migration jobs), before and after.
+        self.one_shot_services = one_shot_services
+        self.update_type = update_type
+        self.updates_unreadable_after_redeploy = updates_unreadable_after_redeploy
         self.redeployed = False
         self.polls_after_redeploy = 0
         self.calls: list[str] = []
@@ -72,8 +81,10 @@ class FakeArcane:
             if self.redeployed:
                 self.polls_after_redeploy += 1
             new = self.redeployed
+            if new and self.updates_unreadable_after_redeploy:
+                return httpx.Response(500, text="update info unavailable")
             pending = not new or self.update_still_pending
-            status = "running" if not self.redeployed else (self.final_status if self._settled() else "deploying")
+            status = self.initial_status if not self.redeployed else (self.final_status if self._settled() else "deploying")
             return httpx.Response(
                 200,
                 json={
@@ -94,6 +105,7 @@ class FakeArcane:
                                         "latestDigest": NEW_DIGEST,
                                         "currentVersion": "6.1.0" if new else "6.0.4",
                                         "latestVersion": "6.1.0",
+                                        **({"updateType": self.update_type} if self.update_type else {}),
                                     },
                                 }
                             },
@@ -110,7 +122,11 @@ class FakeArcane:
                     "data": {
                         "id": PROJECT_ID,
                         "name": "radarr",
-                        "runtimeServices": [{"name": "radarr", "image": IMAGE, "containerId": container, "status": "running"}],
+                        "status": self.initial_status if not self.redeployed else self.final_status,
+                        "runtimeServices": [
+                            {"name": "radarr", "image": IMAGE, "containerId": container, "status": "running"},
+                            *({"name": name, "image": "busybox", "status": "exited"} for name in self.one_shot_services),
+                        ],
                     },
                 },
             )
@@ -181,6 +197,7 @@ async def test_happy_path_one_confirmation_then_pull_redeploy_poll(ops_mcp: Any,
     assert len(get_token_store()) == 0
 
     assert result["success"] is True
+    assert result["verified"] is True
     assert result["stage"] == "done"
     assert result["timed_out"] is False
     assert result["final_status"] == "running"
@@ -251,8 +268,9 @@ async def test_wait_false_skips_polling(ops_mcp: Any, httpx_mock: Any, fake_time
     httpx_mock.add_callback(arcane, is_reusable=True)
     _, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID, wait=False)
     assert result["success"] is True and result["stage"] == "done"
+    assert result["verified"] is False  # the steps succeeded; nobody looked at the end state
     assert result["final_status"] == "deploying"  # read once, reported as is
-    assert "may still be changing" in result["note"]
+    assert "may still be changing" in result["note"] and "not a verified end state" in result["note"]
     assert "waited_seconds" not in result
     assert fake_time == []
 
@@ -390,14 +408,163 @@ async def test_running_but_update_still_pending_times_out(
 
 
 @pytest.mark.asyncio
-async def test_project_that_ends_partially_running_times_out(
+async def test_project_that_was_running_and_ends_partially_running_times_out(
     ops_mcp: Any, httpx_mock: Any, fake_time: list[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Every service ran before; afterwards one does not: that is not settled."""
     monkeypatch.setenv("ARCANE_MCP_UPDATE_TIMEOUT", "10")
     httpx_mock.add_callback(FakeArcane(final_status="partially running"), is_reusable=True)
     _, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
     assert result["success"] is False and result["timed_out"] is True
     assert result["final_status"] == "partially running"
+
+
+@pytest.mark.asyncio
+async def test_project_with_a_one_shot_service_settles_as_partially_running(ops_mcp: Any, httpx_mock: Any, fake_time: list[float]) -> None:
+    """Regression: a project with an exited init job is 'partially running' for good; it used to cost 300 s and report failure.
+
+    Arcane's ProjectStatus is 'running' only when every service container runs.
+    """
+    arcane = FakeArcane(
+        initial_status="partially running", final_status="partially running", one_shot_services=("migrate",), settle_after_polls=1
+    )
+    httpx_mock.add_callback(arcane, is_reusable=True)
+    _, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
+    assert result["success"] is True and result["verified"] is True
+    assert result["timed_out"] is False and result["stage"] == "done"
+    assert result["final_status"] == "partially running"
+    assert "as it was before the update" in result["note"] and "migrate" in result["note"]
+    assert fake_time == [5.0]  # waited through 'deploying', then recognised the steady state
+
+
+@pytest.mark.asyncio
+async def test_partially_running_with_a_different_service_down_is_not_settled(
+    httpx_mock: Any, fake_time: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same status word, but now the main service is the one that is down."""
+    monkeypatch.setenv("ARCANE_MCP_UPDATE_TIMEOUT", "10")
+    arcane = FakeArcane(initial_status="partially running", final_status="partially running", one_shot_services=("migrate",))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        response = arcane(request)
+        if request.url.path.endswith("/runtime") and arcane.redeployed:
+            body = json.loads(response.content)
+            body["data"]["runtimeServices"] = [
+                {"name": "radarr", "image": IMAGE, "containerId": NEW_CONTAINER, "status": "exited"},
+                {"name": "migrate", "image": "busybox", "status": "running"},
+            ]
+            return httpx.Response(200, json=body)
+        return response
+
+    httpx_mock.add_callback(respond, is_reusable=True)
+    result = await run_update_project_images({"project_id": PROJECT_ID, "env_id": "0"})
+    assert result["success"] is False and result["timed_out"] is True and result["verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_tag_updates_are_reported_not_waited_for(ops_mcp: Any, httpx_mock: Any, fake_time: list[float]) -> None:
+    """A 'tag' update (newer tag exists) is not applied by pull + redeploy; waiting 300 s for it to clear is pointless."""
+    httpx_mock.add_callback(FakeArcane(update_still_pending=True, update_type="tag"), is_reusable=True)
+    proposal, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
+
+    assert proposal["plan"]["not_applied"] == [{"service": "radarr", "updateType": "tag", "image": IMAGE, "latestVersion": "6.1.0"}]
+    assert "update_project_services" in proposal["plan"]["note"]
+
+    assert result["success"] is True and result["timed_out"] is False
+    assert result["verified"] is False  # an update is still pending
+    assert result["update_pending"] is True
+    assert result["remaining_updates"] == [{"service": "radarr", "updateType": "tag", "image": IMAGE, "latestVersion": "6.1.0"}]
+    assert "update_project_services" in result["note"]
+    assert fake_time == []
+
+
+@pytest.mark.asyncio
+async def test_digest_update_that_stays_pending_still_times_out(
+    ops_mcp: Any, httpx_mock: Any, fake_time: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARCANE_MCP_UPDATE_TIMEOUT", "10")
+    httpx_mock.add_callback(FakeArcane(update_still_pending=True, update_type="digest"), is_reusable=True)
+    proposal, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
+    assert "not_applied" not in proposal["plan"]
+    assert result["success"] is False and result["timed_out"] is True and "remaining_updates" not in result
+
+
+@pytest.mark.asyncio
+async def test_unreadable_update_state_is_reported_as_unknown_not_as_no_update(httpx_mock: Any, fake_time: list[float]) -> None:
+    """Regression: update_pending came back null with success: true and the same error line twice."""
+    httpx_mock.add_callback(FakeArcane(updates_unreadable_after_redeploy=True), is_reusable=True)
+    result = await run_update_project_images({"project_id": PROJECT_ID, "env_id": "0"})
+    assert result["success"] is True  # pulled, redeployed, running
+    assert result["verified"] is False
+    assert result["update_pending"] == "unknown"
+    assert "could not be read" in result["note"]
+    assert len(result["errors"]) == 1 and result["errors"][0].startswith("could not read project update info: Server error '500")
+    assert "developer.mozilla.org" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"activityId":"act-pull","type":"activity"}\n{"log":"Pulling radarr"}\n',  # cut off before done
+        b"",  # empty 200
+        b"<html>proxy error</html>",  # a reverse proxy's page, status 200
+    ],
+)
+async def test_cut_off_pull_stream_is_not_a_success_and_nothing_is_redeployed(
+    ops_mcp: Any, httpx_mock: Any, fake_time: list[float], body: bytes
+) -> None:
+    """Regression: a stream without {"done": true} counted as a successful pull and the containers were recreated."""
+    arcane = FakeArcane(pull=httpx.Response(200, content=body))
+    httpx_mock.add_callback(arcane, is_reusable=True)
+    _, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
+    assert result["success"] is False and result["stage"] == "pull"
+    assert result["pull"]["success"] is False and result["pull"]["incomplete"] is True
+    assert "outcome is unknown" in result["pull"]["error"]
+    assert "NOT redeployed" in result["error"]
+    assert "POST /deploy?action=redeploy" not in arcane.calls
+    assert get_audit_log().read_lines(5)[-1]["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_cut_off_redeploy_stream_is_reported_as_unknown_outcome(ops_mcp: Any, httpx_mock: Any, fake_time: list[float]) -> None:
+    arcane = FakeArcane(redeploy=httpx.Response(200, content=b"<html>proxy error</html>"))
+    httpx_mock.add_callback(arcane, is_reusable=True)
+    _, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
+    assert result["success"] is False and result["stage"] == "redeploy"
+    assert result["redeploy"]["incomplete"] is True
+    assert "outcome is unknown" in result["error"]
+    assert fake_time == []  # no waiting after an unknown outcome
+
+
+@pytest.mark.asyncio
+async def test_confirm_reports_progress_for_each_stage_and_poll(ops_mcp: Any, httpx_mock: Any, fake_time: list[float]) -> None:
+    """A run takes minutes; an MCP client that hears nothing times the request out and loses the summary."""
+    from fastmcp import Client
+
+    httpx_mock.add_callback(FakeArcane(settle_after_polls=2), is_reusable=True)
+    seen: list[tuple[float, str | None]] = []
+
+    async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+        seen.append((progress, message))
+
+    async with Client(ops_mcp) as client:
+        proposal = (await client.call_tool("update_project_images", {"project": PROJECT_ID})).data
+        result = (await client.call_tool("confirm_operation", {"token": proposal["confirmation_token"]}, progress_handler=on_progress)).data
+    assert result["success"] is True
+    messages = [message or "" for _, message in seen]
+    assert messages[0] == "Pulling images for radarr"
+    assert messages[1] == "Images pulled; redeploying radarr"
+    assert len(messages) == 4 and all(m.startswith("Waiting for radarr to settle: status 'deploying'") for m in messages[2:])
+    assert [progress for progress, _ in seen] == [1, 2, 3, 4]
+    assert "progress notifications" in proposal["plan"]["duration"] and "wait=False" in proposal["plan"]["duration"]
+
+
+def test_confirm_operation_schema_does_not_expose_the_context(ops_mcp: Any) -> None:
+    import asyncio
+
+    tool = asyncio.run(ops_mcp.get_tool("confirm_operation"))
+    assert set(tool.parameters["properties"]) == {"token", "operation_hash"}
 
 
 @pytest.mark.asyncio
@@ -418,10 +585,31 @@ async def test_unreadable_state_while_polling_times_out(httpx_mock: Any, fake_ti
     assert any("could not read project" in error for error in result["errors"])
 
 
-@pytest.mark.parametrize(("raw", "expected"), [("", 300.0), ("45", 45.0), ("0", 0.0), ("-3", 300.0), ("soon", 300.0)])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", 300.0),
+        ("45", 45.0),
+        ("0", 0.0),
+        ("-3", 300.0),
+        ("soon", 300.0),
+        ("inf", 300.0),
+        ("nan", 300.0),
+        ("1e9", 3600.0),
+        ("7200", 3600.0),
+    ],
+)
 def test_update_timeout_env(monkeypatch: pytest.MonkeyPatch, raw: str, expected: float) -> None:
+    """Never unbounded: inf / nan fall back to the default, anything above an hour is an hour."""
     monkeypatch.setenv("ARCANE_MCP_UPDATE_TIMEOUT", raw)
     assert workflows.update_timeout() == expected
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("", 5.0), ("10", 10.0), ("0", 1.0), ("0.01", 1.0), ("600", 60.0), ("inf", 5.0), ("x", 5.0)])
+def test_poll_interval_env_is_never_a_busy_loop(monkeypatch: pytest.MonkeyPatch, raw: str, expected: float) -> None:
+    """Regression: ARCANE_MCP_UPDATE_POLL_INTERVAL=0 polled Arcane 1600 times in 0.3 s."""
+    monkeypatch.setenv("ARCANE_MCP_UPDATE_POLL_INTERVAL", raw)
+    assert workflows.poll_interval() == expected
 
 
 def test_service_images_tolerates_missing_data() -> None:

@@ -13,22 +13,38 @@ pull failure** (``backend/internal/project/service.go:1919-1926`` logs
 carries on), so a redeploy alone would report success while running the old
 images.  The explicit ``deploy?action=pull`` step returns the joined pull
 errors as a failed stream, which lets the workflow stop *before* anything is
-recreated.  After the redeploy the project is polled until it is ``running``
-and no update is pending, within ``ARCANE_MCP_UPDATE_TIMEOUT`` seconds.
+recreated.  After the redeploy the project is polled until it has settled
+(:func:`_settled`), within ``ARCANE_MCP_UPDATE_TIMEOUT`` seconds.
+
+What "settled" means, from the Arcane v3.1.1 source:
+
+* ``status`` is ``running`` only when *every* service container runs
+  (``project/children/listing/service.go`` ``ProjectStatus``); a project with
+  a one-shot service (init / migration job) is ``partially running`` for
+  good.  Such a project counts as settled when it was ``partially running``
+  before the update and the same services are not running afterwards.
+* A successful pull clears ``hasUpdate`` for **digest** updates
+  (``image/service.go:589`` -> ``imageupdate.MarkImageRefUpToDateAfterPull``,
+  which only touches records with ``update_type = digest``).  An update of
+  type ``tag`` (a newer tag exists; the compose file still names the old one)
+  is not applied by pull + redeploy at all — that is what
+  ``POST /projects/{id}?action=updateservices`` does — so the workflow does
+  not wait for those to clear; it reports them as ``remaining_updates``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from .client import agent_path, try_api_request
+from .client import STREAM_INCOMPLETE, agent_path, try_api_request
 from .listing import clip, nested, short_id
-from .safety import register_executor
+from .safety import register_executor, report_progress
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +52,11 @@ UPDATE_PROJECT_IMAGES = "update_project_images"
 
 DEFAULT_UPDATE_TIMEOUT = 300.0
 DEFAULT_POLL_INTERVAL = 5.0
+#: Upper bound for ``ARCANE_MCP_UPDATE_TIMEOUT``: one tool call never waits longer than an hour.
+MAX_UPDATE_TIMEOUT = 3600.0
+#: Bounds for ``ARCANE_MCP_UPDATE_POLL_INTERVAL``: never a busy loop against Arcane.
+MIN_POLL_INTERVAL = 1.0
+MAX_POLL_INTERVAL = 60.0
 _LOG_TAIL_LINES = 8
 _LOG_LINE_CHARS = 200
 #: The line RedeployProject writes when its own pull failed and it went on with local images.
@@ -46,26 +67,29 @@ sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 clock: Callable[[], float] = time.monotonic
 
 
-def _env_seconds(name: str, default: float) -> float:
+def _env_seconds(name: str, default: float, low: float, high: float) -> float:
+    """A number of seconds from the environment, clamped to ``[low, high]``; ``default`` when unset or not a finite number >= 0."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
         value = float(raw)
     except ValueError:
-        logger.warning("%s=%r is not a number; using %s", name, raw, default)
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        logger.warning("%s=%r is not a finite number >= 0; using %s", name, raw, default)
         return default
-    return value if value >= 0 else default
+    return min(max(value, low), high)
 
 
 def update_timeout() -> float:
-    """Seconds to wait for a redeployed project to settle (``ARCANE_MCP_UPDATE_TIMEOUT``, default 300)."""
-    return _env_seconds("ARCANE_MCP_UPDATE_TIMEOUT", DEFAULT_UPDATE_TIMEOUT)
+    """Seconds to wait for a redeployed project to settle (``ARCANE_MCP_UPDATE_TIMEOUT``, default 300, at most 3600)."""
+    return _env_seconds("ARCANE_MCP_UPDATE_TIMEOUT", DEFAULT_UPDATE_TIMEOUT, 0.0, MAX_UPDATE_TIMEOUT)
 
 
 def poll_interval() -> float:
-    """Seconds between polls (``ARCANE_MCP_UPDATE_POLL_INTERVAL``, default 5)."""
-    return _env_seconds("ARCANE_MCP_UPDATE_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)
+    """Seconds between polls (``ARCANE_MCP_UPDATE_POLL_INTERVAL``, default 5, clamped to 1..60)."""
+    return _env_seconds("ARCANE_MCP_UPDATE_POLL_INTERVAL", DEFAULT_POLL_INTERVAL, MIN_POLL_INTERVAL, MAX_POLL_INTERVAL)
 
 
 def _data(body: Any) -> dict[str, Any]:
@@ -87,7 +111,7 @@ def service_images(runtime: Mapping[str, Any], updates: Mapping[str, Any]) -> di
     """Per-service image state from ``GET .../runtime`` and ``GET .../updates``.
 
     ``{service: {image, containerId, status, digest, version, latestDigest,
-    latestVersion, hasUpdate}}`` — keys are present only when Arcane provided
+    latestVersion, hasUpdate, updateType}}`` — keys are present only when Arcane provided
     the value.  ``digest`` / ``version`` are the *running* image's
     (``updateInfo.serviceUpdates[svc].updateInfo.currentDigest`` /
     ``currentVersion``); they exist only for images Arcane has checked.
@@ -121,7 +145,62 @@ def service_images(runtime: Mapping[str, Any], updates: Mapping[str, Any]) -> di
                 entry[key] = _short_digest(update[source])
         if isinstance(update.get("hasUpdate"), bool):
             entry["hasUpdate"] = update["hasUpdate"]
+        if update.get("hasUpdate") is True and update.get("updateType"):
+            entry["updateType"] = update["updateType"]
     return services
+
+
+def tag_updates(services: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The pending updates of type ``tag``: a newer tag exists, which pull + redeploy does not switch to.
+
+    ``[{service, image, latestVersion}]``.  Arcane's ``updateType`` is
+    ``digest`` (same tag, new image — a pull applies it), ``tag``, ``local`` or
+    ``not_pulled`` (``backend/internal/imageupdate/model.go:65-68``).
+    """
+    out: list[dict[str, Any]] = []
+    for name in sorted(services):
+        info = services[name]
+        if info.get("hasUpdate") is True and info.get("updateType") == "tag":
+            entry = {"service": name, "updateType": "tag"}
+            entry.update({key: info[key] for key in ("image", "latestVersion") if key in info})
+            out.append(entry)
+    return out
+
+
+def _only_tag_updates_pending(services: Mapping[str, Mapping[str, Any]]) -> bool:
+    pending = [info for info in services.values() if info.get("hasUpdate") is True]
+    return bool(pending) and all(info.get("updateType") == "tag" for info in pending)
+
+
+def _not_running(services: Mapping[str, Mapping[str, Any]]) -> set[str] | None:
+    """Names of the services whose container is not running; ``None`` when a service has no known status."""
+    if not services or any("status" not in info for info in services.values()):
+        return None
+    return {name for name, info in services.items() if str(info["status"]).strip().lower() not in ("running", "up")}
+
+
+def _settled(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """``(has the redeployed project settled?, note for the summary)``.
+
+    Settled means: the status is ``running`` — or ``partially running`` exactly
+    as before the update (same services not running: one-shot jobs) — and no
+    update is pending that a pull could have applied.  An unreadable update
+    state does not block; the summary then says ``update_pending: "unknown"``.
+    """
+    services = after.get("services") or {}
+    if after.get("update_pending") is True and not _only_tag_updates_pending(services):
+        return False, None
+    status = after.get("status")
+    if status == "running":
+        return True, None
+    if status == "partially running" and before.get("status") == "partially running":
+        idle_before, idle_after = _not_running(before.get("services") or {}), _not_running(services)
+        if idle_before and idle_after == idle_before:
+            return True, (
+                "The project is 'partially running', as it was before the update: "
+                f"the same services are not running ({', '.join(sorted(idle_after))}), e.g. one-shot jobs."
+            )
+    return False, None
 
 
 async def _snapshot(project_id: str, env_id: str, agent_token: str | None) -> tuple[dict[str, Any], list[str]]:
@@ -157,10 +236,17 @@ def _stream_step(body: Any, error: dict[str, Any] | None) -> dict[str, Any]:
         return step
     result = body if isinstance(body, Mapping) else {}
     logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
-    step = {"success": bool(result.get("success"))}
+    # Arcane ends a stream with {"done": true} or {"error": ...}.  Anything
+    # else (cut connection, empty body, a proxy's HTML page with status 200)
+    # is an unknown outcome, never a success.
+    incomplete = result.get("incomplete") is True or (result.get("done") is not True and not result.get("error"))
+    step = {"success": bool(result.get("success")) and result.get("done") is True}
     if result.get("activityId"):
         step["activityId"] = result["activityId"]
-    if result.get("error"):
+    if incomplete:
+        step["incomplete"] = True
+        step["error"] = STREAM_INCOMPLETE
+    elif result.get("error"):
         step["error"] = clip(str(result["error"]), 300)
     elif not step["success"]:
         step["error"] = "the stream ended without reporting success"
@@ -189,26 +275,35 @@ def _service_changes(before: Mapping[str, dict[str, Any]], after: Mapping[str, d
     return changes
 
 
+def _unique(messages: list[str]) -> list[str]:
+    """``messages`` without repeats, order kept (the same failed read is reported once, not once per poll)."""
+    return list(dict.fromkeys(messages))
+
+
 async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
-    """Pull a project's images, redeploy it, and wait until it is running with no update pending.
+    """Pull a project's images, redeploy it, and wait until it has settled.
 
     ``args``: ``project_id`` (UUID, already resolved), ``env_id``,
     ``project_name`` (display only), ``wait`` (default true), ``agent_token``.
 
     Always returns a summary dict — a failed step is reported, not raised:
 
-    * ``success`` — every step succeeded (and, when waiting, the project
-      settled in time);
+    * ``success`` — pull and redeploy succeeded and, when waiting, the project
+      settled in time;
+    * ``verified`` — the end state was confirmed: waited, settled, and the
+      update state was readable.  ``wait=False`` is never verified;
     * ``stage`` — where it ended: ``"pull"`` / ``"redeploy"`` (that step
       failed), ``"wait"`` (timed out) or ``"done"``;
     * ``pull`` / ``redeploy`` — per step: success, activityId, error, the last
-      log lines, warnings;
+      log lines, warnings; ``incomplete`` when the stream was cut off;
     * ``services`` — per service: image, container and digest/version before
       and after, ``recreated``, ``image_changed``;
-    * ``final_status``, ``update_pending``, ``timed_out``, ``waited_seconds``,
-      ``errors``.
+    * ``final_status``, ``update_pending`` (true / false / ``"unknown"``),
+      ``remaining_updates`` (tag updates a pull cannot apply), ``timed_out``,
+      ``waited_seconds``, ``note``, ``errors``.
 
     A pull failure stops before the redeploy: nothing has been recreated.
+    Progress is reported per stage and per poll (:func:`safety.report_progress`).
     """
     project_id = str(args["project_id"])
     env_id = str(args.get("env_id", "0"))
@@ -216,34 +311,53 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
     wait = bool(args.get("wait", True))
     deploy_path = agent_path(env_id, "projects", project_id, "deploy")
     errors: list[str] = []
+    notes: list[str] = []
 
     summary: dict[str, Any] = {
         "action": UPDATE_PROJECT_IMAGES,
         "project": {"id": project_id, "name": args.get("project_name")},
         "env_id": env_id,
         "success": False,
+        "verified": False,
         "stage": "pull",
         "timed_out": False,
     }
+
+    def pending(snapshot: Mapping[str, Any]) -> Any:
+        value = snapshot.get("update_pending")
+        return value if isinstance(value, bool) else "unknown"
+
+    def finish() -> dict[str, Any]:
+        if notes:
+            summary["note"] = " ".join(_unique(notes))
+        if errors:
+            summary["errors"] = _unique(errors)
+        return summary
 
     before, problems = await _snapshot(project_id, env_id, agent_token)
     errors.extend(problems)
     if before.get("name") and not summary["project"]["name"]:
         summary["project"]["name"] = before["name"]
+    label = summary["project"]["name"] or project_id
 
     # 1. Pull.  ProjectDeployOptions is optional; {} leaves the pull policy to the project.
+    await report_progress(f"Pulling images for {label}")
     body, error = await try_api_request("POST", deploy_path, params={"action": "pull"}, json={}, stream=True, agent_token=agent_token)
     summary["pull"] = _stream_step(body, error)
     if not summary["pull"]["success"]:
         errors.append(f"pull failed: {summary['pull'].get('error')}")
-        summary["errors"] = errors
-        summary["error"] = "Image pull failed; the project was NOT redeployed and is unchanged."
+        summary["error"] = (
+            "The image pull was cut off, so its outcome is unknown; the project was NOT redeployed."
+            if summary["pull"].get("incomplete")
+            else "Image pull failed; the project was NOT redeployed and is unchanged."
+        )
         summary["final_status"] = before.get("status")
-        summary["update_pending"] = before.get("update_pending")
-        return summary
+        summary["update_pending"] = pending(before)
+        return finish()
 
     # 2. Redeploy (recreates the containers on the pulled images).
     summary["stage"] = "redeploy"
+    await report_progress(f"Images pulled; redeploying {label}")
     body, error = await try_api_request("POST", deploy_path, params={"action": "redeploy"}, json={}, stream=True, agent_token=agent_token)
     summary["redeploy"] = _stream_step(body, error)
     if not summary["redeploy"]["success"]:
@@ -252,49 +366,74 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
         errors.extend(problems)
         summary["services"] = _service_changes(before["services"], after["services"])
         summary["final_status"] = after.get("status")
-        summary["update_pending"] = after.get("update_pending")
-        summary["errors"] = errors
-        summary["error"] = "Redeploy failed after the images were pulled; check final_status and the redeploy log tail."
-        return summary
+        summary["update_pending"] = pending(after)
+        summary["error"] = (
+            "The redeploy stream was cut off after the images were pulled, so its outcome is unknown; "
+            "check final_status and the project's activity before retrying."
+            if summary["redeploy"].get("incomplete")
+            else "Redeploy failed after the images were pulled; check final_status and the redeploy log tail."
+        )
+        return finish()
     for warning in summary["redeploy"].get("warnings", []):
         if _PULL_WARNING in warning:
             errors.append("redeploy reported that its own image pull failed and it used local images")
 
-    # 3. Wait until running and no update pending (bounded).
+    # 3. Wait until the project has settled (bounded).
     after, problems = await _snapshot(project_id, env_id, agent_token)
+    settled, settle_note = _settled(before, after)
     waited = 0.0
     if wait:
         summary["stage"] = "wait"
         timeout, interval = update_timeout(), poll_interval()
         started = clock()
-        while not (after.get("status") == "running" and after.get("update_pending") is not True):
+        while not settled:
             waited = clock() - started
             if waited >= timeout:
                 summary["timed_out"] = True
                 break
+            await report_progress(
+                f"Waiting for {label} to settle: status {after.get('status')!r}, update pending {pending(after)!r} "
+                f"({round(waited)} of {timeout:g} s)"
+            )
             await sleep(interval)
             after, problems = await _snapshot(project_id, env_id, agent_token)
+            settled, settle_note = _settled(before, after)
         waited = clock() - started
         summary["waited_seconds"] = round(waited, 1)
     errors.extend(problems)
 
     summary["services"] = _service_changes(before["services"], after["services"])
     summary["final_status"] = after.get("status")
-    summary["update_pending"] = after.get("update_pending")
+    summary["update_pending"] = pending(after)
+    remaining = tag_updates(after["services"])
+    if remaining:
+        summary["remaining_updates"] = remaining
+        notes.append(
+            "Updates of type 'tag' remain: a newer tag exists, and pull + redeploy keeps the tag the compose file names. "
+            "update_project_services switches the compose file to the new tags."
+        )
     if summary["timed_out"]:
         errors.append(
-            f"timed out after {round(waited)} s: status is {after.get('status')!r}, update pending: {after.get('update_pending')!r} "
+            f"timed out after {round(waited)} s: status is {after.get('status')!r}, update pending: {pending(after)!r} "
             "(wanted 'running' and no update pending)"
         )
         summary["error"] = "Images were pulled and the project redeployed, but it did not settle in time; this is not a confirmed success."
+        return finish()
+
+    summary["stage"] = "done"
+    summary["success"] = True
+    if not wait:
+        notes.append(
+            "wait=False: pull and redeploy succeeded, but the project state was read once right after the redeploy "
+            "and may still be changing; success is not a verified end state."
+        )
     else:
-        summary["stage"] = "done"
-        summary["success"] = True
-        if not wait:
-            summary["note"] = "wait=False: the project state was read once right after the redeploy and may still be changing."
-    if errors:
-        summary["errors"] = errors
-    return summary
+        if settle_note:
+            notes.append(settle_note)
+        if summary["update_pending"] == "unknown":
+            notes.append("The update state could not be read, so it is unknown whether an update is still pending.")
+        summary["verified"] = settled and summary["update_pending"] is False
+    return finish()
 
 
 register_executor(UPDATE_PROJECT_IMAGES, run_update_project_images)

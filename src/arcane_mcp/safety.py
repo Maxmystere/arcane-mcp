@@ -10,6 +10,7 @@ import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
@@ -109,12 +110,41 @@ def get_executor(name: str) -> Executor | None:
     return _executors.get(name)
 
 
-async def run_executor(name: str, args: dict[str, Any] | None) -> Any:
-    """Run the executor registered as ``name``; ``RuntimeError`` if there is none."""
+#: Receives one human-readable line per stage of a long operation.
+ProgressCallback = Callable[[str], Awaitable[None]]
+
+_progress: ContextVar[ProgressCallback | None] = ContextVar("arcane_mcp_progress", default=None)
+
+
+async def report_progress(message: str) -> None:
+    """Tell the caller of the running executor what it is doing (no-op without a listener).
+
+    An executor can run for minutes (pull, redeploy, poll); MCP clients time a
+    silent request out.  ``confirm_operation`` passes a callback that sends an
+    MCP progress notification.  A failing callback never fails the operation.
+    """
+    callback = _progress.get()
+    if callback is None:
+        return
+    try:
+        await callback(message)
+    except Exception as exc:
+        logger.debug("progress callback failed: %s", exc)
+
+
+async def run_executor(name: str, args: dict[str, Any] | None, progress: ProgressCallback | None = None) -> Any:
+    """Run the executor registered as ``name``; ``RuntimeError`` if there is none.
+
+    ``progress`` receives the executor's :func:`report_progress` lines.
+    """
     fn = _executors.get(name)
     if fn is None:
         raise RuntimeError(f"No executor named {name!r} is registered; the operation cannot be run.")
-    return await fn(dict(args or {}))
+    token = _progress.set(progress)
+    try:
+        return await fn(dict(args or {}))
+    finally:
+        _progress.reset(token)
 
 
 # ── Confirmation Token Store ──
