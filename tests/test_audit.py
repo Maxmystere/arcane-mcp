@@ -6,13 +6,14 @@ import builtins
 import json
 import os
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from arcane_mcp import audit
-from arcane_mcp.audit import REDACTED, AuditLog, redact, summarize
+from arcane_mcp.audit import REDACTED, AuditLog, redact, redact_text, summarize
 
 
 def entries(path: Path) -> list[dict[str, Any]]:
@@ -390,3 +391,33 @@ def test_process_wide_log_follows_the_environment_after_a_reset(monkeypatch: pyt
     audit.reset_audit_log()
     assert audit.get_audit_log().target == "stderr"
     audit.reset_audit_log()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "y" * 200_000,  # base64 / a minified line: one endless run of name characters
+        "a." * 25_000,  # a dotted path: a word boundary at every second character
+        "key " * 50_000,
+        "http://" + "u" * 200_000,
+        "x://" * 50_000,
+    ],
+    ids=["run", "dotted", "words", "url-user", "schemes"],
+)
+def test_redaction_is_linear_in_the_length_of_the_text(text: str) -> None:
+    """Regression: the patterns rescanned a long run from every position (20 KB of ``a.a.`` took 11 s, 100 KB of ``y`` 8 s).
+
+    Every audit entry and every error text goes through ``redact_text``, so one
+    long log line stalled the tool call that produced it.
+    """
+    started = time.perf_counter()
+    redact_text(text)
+    summarize({"log": text})
+    assert time.perf_counter() - started < 2.0
+
+
+def test_bounded_patterns_still_redact_long_names_and_urls() -> None:
+    long_name = "traefik.http.middlewares." + "very-long-middleware-name." * 8 + "basicauth.password"
+    assert redact_text(f"{long_name}=hunter2") == f"{long_name}=[redacted]"
+    assert redact_text("see postgres://admin:hunter2@db:5432/app now") == "see postgres://[redacted]@db:5432/app now"
+    assert redact_text('"API_KEY": "abc"\nPLAIN=1') == '"API_KEY": [redacted]\nPLAIN=1'

@@ -272,7 +272,7 @@ async def test_a_stream_that_reports_an_error_is_an_mcp_error_with_the_log_tail(
 @pytest.mark.asyncio
 async def test_a_cut_off_stream_is_an_mcp_error_saying_the_outcome_is_unknown(mcp: FastMCP, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="POST", content=b'{"log":"Pulling"}\n')
-    text = await call_tool_error(mcp, "redeploy_project", project=PROJECT_ID)
+    text = await call_tool_error(mcp, "build_project", project=PROJECT_ID)
     assert "outcome is unknown" in text and "before retrying" in text
 
 
@@ -319,7 +319,7 @@ async def test_middleware_bounds_errors_of_tools_without_the_decorator(monkeypat
 
     @server.tool()
     async def explode() -> Any:
-        raise RuntimeError("z" * 50_000)
+        raise RuntimeError("z" * 5_000)  # FastMCP logs the traceback through rich: a 50 KB message cost 20 s here
 
     with pytest.raises(ToolError) as caught:
         await server.call_tool("explode", {})

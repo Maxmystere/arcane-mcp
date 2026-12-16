@@ -66,12 +66,17 @@ REDACTED = "[redacted]"
 
 _SECRET_WORDS = r"token|passw(?:or)?d|passphrase|secret|key|authorization|credential"
 _SECRET_KEY = re.compile(_SECRET_WORDS, re.IGNORECASE)
+#: Characters of a variable / key name, and how many of them are looked at on
+#: either side of the secret word.  The bound keeps the patterns linear: without
+#: it a long run of name characters (base64, a dotted path, a minified line) is
+#: rescanned from every position — 20 KB of ``a.a.a.`` took 11 seconds.
+_NAME = r"[A-Za-z0-9_.-]{0,128}"
 #: ``NAME=value`` / ``NAME: value`` where NAME contains a secret word; the value runs to the end of the line.
 _SECRET_ASSIGNMENT = re.compile(
-    rf"(?im)(?P<name>[\"']?\b[A-Za-z0-9_.-]*(?:{_SECRET_WORDS})[A-Za-z0-9_.-]*[\"']?)(?P<sep>\s*[=:]\s*)(?P<value>[^\r\n]+)"
+    rf"(?im)(?P<name>[\"']?(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]){_NAME}(?:{_SECRET_WORDS}){_NAME}[\"']?)(?P<sep>\s*[=:]\s*)(?P<value>[^\r\n]+)"
 )
-#: ``scheme://user:password@host``.
-_URL_USERINFO = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+#: ``scheme://user:password@host``.  The scheme starts at a boundary and every part is bounded (linear, see above).
+_URL_USERINFO = re.compile(r"(?P<scheme>(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://)[^/\s:@]{1,256}:[^/\s@]{1,1024}@")
 
 _MAX_STRING = 200
 _MAX_LIST = 6
