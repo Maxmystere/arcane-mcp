@@ -17,7 +17,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from ..client import agent_path, api_request
+from ..client import ToolFailure, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Start, fetch_list, pick
 from ..safety import propose_operation, tool
 
@@ -49,16 +49,11 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def trigger_webhook(token: str, action: str) -> Any:
         """Trigger an Arcane inbound webhook by token (removed in Arcane v3)."""
-        return {
-            "error": "Webhook trigger endpoints were removed in Arcane v3; use /webhooks CRUD instead.",
-            "removed_in": "Arcane v3.0.0",
-            "requested": {"token": token, "action": action},
-            "alternatives": [
-                "create_webhook(name=..., target_type=..., action_type=..., target_id=...) "
-                "returns the token once; the trigger URL is served by the Arcane UI, not this API",
-                "update_webhook(webhook_id, enabled=...) to pause or resume a hook",
-            ],
-        }
+        raise ToolFailure(
+            "Webhook trigger endpoints were removed in Arcane v3.0.0; this tool cannot trigger anything.",
+            hint="No request was sent; do not retry. create_webhook returns a hook's token once (its trigger URL is served by "
+            "the Arcane UI, not this API); update_webhook(webhook_id, enabled=...) pauses or resumes a hook.",
+        )
 
     @tool(mcp)
     async def list_webhooks(

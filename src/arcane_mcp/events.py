@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .budget import fit_to_budget
-from .client import ToolResultError
+from .client import ToolFailure
 from .listing import MAX_LIMIT, PAGE_SIZE, clip, fetch_list, pick
 
 EVENT_FILTERS_HINT = "Filters: severity, event_type, search, since."
@@ -64,14 +64,12 @@ def parse_timestamp(value: Any) -> datetime | None:
 
 
 def parse_since(value: str) -> datetime:
-    """The ``since`` argument as an aware datetime; a clear error result if it is not a timestamp."""
+    """The ``since`` argument as an aware datetime; a clear failure if it is not a timestamp."""
     parsed = parse_timestamp(value)
     if parsed is None:
-        raise ToolResultError(
-            {
-                "error": f"since must be an ISO 8601 timestamp, got {value!r}.",
-                "hint": "Examples: 2026-12-14T08:00:00Z, 2026-12-14T09:00:00+01:00, 2026-12-14 (midnight UTC). No offset means UTC.",
-            }
+        raise ToolFailure(
+            f"since must be an ISO 8601 timestamp, got {value!r}.",
+            hint="Examples: 2026-12-14T08:00:00Z, 2026-12-14T09:00:00+01:00, 2026-12-14 (midnight UTC). No offset means UTC.",
         )
     return parsed
 
@@ -116,11 +114,9 @@ async def fetch_events(
 
     cutoff = parse_since(since)
     if sort != SINCE_SORT or order != SINCE_ORDER:
-        raise ToolResultError(
-            {
-                "error": "since needs the newest-first order: leave sort and order unset (or sort='timestamp', order='desc').",
-                "hint": "since is applied by this server, which stops reading at the first event older than it.",
-            }
+        raise ToolFailure(
+            "since needs the newest-first order: leave sort and order unset (or sort='timestamp', order='desc').",
+            hint="since is applied by this server, which stops reading at the first event older than it.",
         )
 
     wanted = min(limit, MAX_LIMIT) if limit >= 1 else limit  # fetch_list rejects limit < 1

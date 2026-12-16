@@ -11,7 +11,7 @@ import pytest
 
 from arcane_mcp import budget
 from arcane_mcp.events import event_summary, parse_since, parse_timestamp
-from tests.conftest import call_tool
+from tests.conftest import call_tool, call_tool_error
 from tests.spec_utils import load_spec
 
 ACTIVITIES_URL = "http://localhost:3552/api/agents/0/activities"
@@ -253,8 +253,8 @@ async def test_activity_detail_list_is_cut_to_the_budget_with_a_hint(mcp: Any, h
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("argument", "value"), [("limit", 0), ("start", -1)])
 async def test_activity_bad_window_is_an_error_without_a_request(mcp: Any, httpx_mock: Any, argument: str, value: int) -> None:
-    result = await call_tool(mcp, "list_activities", **{argument: value})
-    assert argument in result["error"]
+    result = await call_tool_error(mcp, "list_activities", **{argument: value})
+    assert argument in result
     assert httpx_mock.get_requests() == []
 
 
@@ -541,9 +541,9 @@ async def test_since_detail_returns_full_records(mcp: Any, httpx_mock: Any) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("since", ["yesterday", "1h", "", "2026-13-45"])
 async def test_bad_since_is_an_error_without_a_request(mcp: Any, httpx_mock: Any, since: str) -> None:
-    result = await call_tool(mcp, "list_events", since=since)
-    assert "since must be an ISO 8601 timestamp" in result["error"]
-    assert "2026-12-14T08:00:00Z" in result["hint"]
+    result = await call_tool_error(mcp, "list_events", since=since)
+    assert "since must be an ISO 8601 timestamp" in result
+    assert "2026-12-14T08:00:00Z" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -551,8 +551,8 @@ async def test_bad_since_is_an_error_without_a_request(mcp: Any, httpx_mock: Any
 @pytest.mark.parametrize("arguments", [{"sort": "severity"}, {"order": "asc"}, {"sort": "timestamp", "order": "asc"}])
 async def test_since_refuses_any_other_order(mcp: Any, httpx_mock: Any, arguments: dict[str, str]) -> None:
     """The early stop is only correct newest-first, so another order is refused, not silently overridden."""
-    result = await call_tool(mcp, "list_events", since="2026-12-14T00:00:00Z", **arguments)
-    assert "newest-first" in result["error"]
+    result = await call_tool_error(mcp, "list_events", since="2026-12-14T00:00:00Z", **arguments)
+    assert "newest-first" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -572,8 +572,8 @@ async def test_event_bad_window_is_an_error_without_a_request(
     arguments: dict[str, Any] = {argument: value}
     if since:
         arguments["since"] = since
-    result = await call_tool(mcp, "list_events", **arguments)
-    assert argument in result["error"]
+    result = await call_tool_error(mcp, "list_events", **arguments)
+    assert argument in result
     assert httpx_mock.get_requests() == []
 
 

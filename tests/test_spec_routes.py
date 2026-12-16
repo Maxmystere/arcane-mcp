@@ -43,7 +43,7 @@ import httpx
 import pytest
 from fastmcp import FastMCP
 
-from tests.conftest import build_full_server, call_tool, parse_multipart
+from tests.conftest import build_full_server, call_tool_any, parse_multipart
 from tests.spec_utils import ArcaneSpec, load_spec
 
 # ── per-tool knowledge (keep small; all three tables are strict) ───────
@@ -336,10 +336,10 @@ async def test_tool_routes_exist_in_spec(tool_name: str, full_mcp: FastMCP, http
     httpx_mock.add_callback(_catch_all, is_reusable=True)
     args = dummy_arguments(tool_name)
 
-    result = await call_tool(full_mcp, tool_name, **args)
+    result, error = await call_tool_any(full_mcp, tool_name, **args)
     if isinstance(result, dict) and result.get("confirmation_token"):
         # Gated tool: the real request is only sent on confirmation.
-        result = await call_tool(full_mcp, "confirm_operation", token=result["confirmation_token"])
+        result, error = await call_tool_any(full_mcp, "confirm_operation", token=result["confirmation_token"])
 
     requests = httpx_mock.get_requests()
     if tool_name in NO_REQUEST_TOOLS:
@@ -348,7 +348,7 @@ async def test_tool_routes_exist_in_spec(tool_name: str, full_mcp: FastMCP, http
         )
         assert tool_name not in KNOWN_DRIFT
         return
-    assert requests, f"{tool_name} sent no HTTP request (result: {result!r}); fix its dummy args or list it in NO_REQUEST_TOOLS"
+    assert requests, f"{tool_name} sent no HTTP request ({error or result!r}); fix its dummy args or list it in NO_REQUEST_TOOLS"
 
     # The resolved project ID is a legitimate path value although no argument carries it.
     supplied = _flatten(args) | {RESOLVED_PROJECT_ID}

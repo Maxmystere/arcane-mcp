@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import updater
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0/updater"
@@ -202,18 +202,17 @@ async def test_updater_history_detail_and_project_records(mcp: FastMCP, httpx_mo
 
 @pytest.mark.asyncio
 async def test_updater_history_bad_limit(mcp: FastMCP, httpx_mock: Any) -> None:
-    result = await call_tool(mcp, "get_updater_history", limit=0)
-    assert set(result) == {"error"} and "limit" in result["error"]
+    result = await call_tool_error(mcp, "get_updater_history", limit=0)
+    assert "failed: " in result and "limit" in result
     assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio
 async def test_updater_read_http_error_shape(mcp: FastMCP, httpx_mock: Any) -> None:
     httpx_mock.add_response(url=f"{BASE}/status", method="GET", status_code=500, text="boom")
-    result = await call_tool(mcp, "get_updater_status")
-    assert set(result) == {"error", "status_code", "detail"}
-    assert result["status_code"] == 500
-    assert result["detail"] == "boom"
+    result = await call_tool_error(mcp, "get_updater_status")
+    assert "failed: " in result and "HTTP" in result
+    assert "HTTP 500: boom." in result
 
 
 @pytest.mark.asyncio
@@ -244,9 +243,9 @@ async def test_run_updater_requires_confirmation(mcp: FastMCP, httpx_mock: Any) 
 async def test_updater_tools_reject_dot_and_empty_env_id(mcp: FastMCP, httpx_mock: Any, tool_name: str, env_id: str) -> None:
     """``env_id`` is a path segment: a dot/empty one is refused — no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool_name, env_id=env_id)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool_name, env_id=env_id)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -261,8 +260,8 @@ async def test_updater_tools_reject_dot_and_empty_env_id(mcp: FastMCP, httpx_moc
 )
 async def test_get_updater_status_encodes_hostile_env_id(mcp: FastMCP, httpx_mock: Any, env_id: str, raw_path: bytes) -> None:
     httpx_mock.add_response(status_code=404, json={"detail": "environment not found"})
-    result = await call_tool(mcp, "get_updater_status", env_id=env_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "get_updater_status", env_id=env_id)
+    assert "HTTP 404" in result
     assert httpx_mock.get_requests()[0].url.raw_path == raw_path
 
 
@@ -276,6 +275,6 @@ async def test_run_updater_replays_the_encoded_path(mcp: FastMCP, httpx_mock: An
     assert entry is not None
     assert entry["endpoint"] == "/api/agents/up%2Fx/updater/run"
 
-    result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 404" in result
     assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/up%2Fx/updater/run"

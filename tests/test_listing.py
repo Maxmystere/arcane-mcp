@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastmcp.exceptions import ToolError
 
 from arcane_mcp import budget
 from arcane_mcp.client import agent_path, handle_api_errors
@@ -193,13 +194,13 @@ async def test_extra_keys_are_copied(httpx_mock: Any) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "message"), [({"limit": 0}, "limit"), ({"limit": -5}, "limit"), ({"start": -1}, "start"), ({"limit": True}, "limit")]
 )
-async def test_bad_limit_or_start_is_an_error_result_without_a_request(httpx_mock: Any, kwargs: dict[str, Any], message: str) -> None:
+async def test_bad_limit_or_start_is_an_error_without_a_request(httpx_mock: Any, kwargs: dict[str, Any], message: str) -> None:
     @handle_api_errors
     async def tool() -> Any:
         return await fetch_list(PATH, **kwargs)
 
-    result = await tool()
-    assert set(result) == {"error"} and message in result["error"]
+    with pytest.raises(ToolError, match=f"tool failed: {message} must be"):
+        await tool()
     assert httpx_mock.get_requests() == []
 
 

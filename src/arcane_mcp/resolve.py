@@ -60,7 +60,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .client import ToolResultError, agent_path, api_request, encode_segment, try_api_request
+from .client import ToolFailure, agent_path, api_request, encode_segment, try_api_request
 from .listing import nested, pick
 
 #: Seconds a successful resolution stays cached.
@@ -96,8 +96,8 @@ class ProjectRef:
     matched: str
 
 
-class ProjectResolutionError(ToolResultError):
-    """No project, or more than one, matches a reference.  Carries the tool result."""
+class ProjectResolutionError(ToolFailure):
+    """No project, or more than one, matches a reference: message, ``candidates`` and ``hint``."""
 
 
 def clear_cache() -> None:
@@ -296,12 +296,10 @@ def check_reference(ref: str) -> None:
     encode_segment(ref)
     if ref.startswith(DISCOVERED_PREFIX):
         raise ProjectResolutionError(
-            {
-                "error": f"{ref!r} is an untracked compose project, not an Arcane project; the project tools cannot act on it.",
-                "candidates": [],
-                "hint": "Arcane lists compose projects it found on the Docker host but does not manage as 'compose:<name>' "
-                "(isDiscovered). Use the container tools for its containers, or import it as a project in Arcane first.",
-            }
+            f"{ref!r} is an untracked compose project, not an Arcane project; the project tools cannot act on it.",
+            candidates=[],
+            hint="Arcane lists compose projects it found on the Docker host but does not manage as 'compose:<name>' "
+            "(isDiscovered). Use the container tools for its containers, or import it as a project in Arcane first.",
         )
 
 
@@ -331,8 +329,8 @@ async def resolve_project(
         ``ref`` is empty or contains path syntax (``..``, control characters);
         nothing was requested.
     ProjectResolutionError
-        No project or several projects match.  Its ``result`` is
-        ``{"error": ..., "candidates": [{id, name, ...}], "hint": ...}``.
+        No project or several projects match.  It carries ``candidates``
+        (``[{id, name, ...}]``) and a ``hint``; both are part of the error text.
 
     Either way the calling tool stops before it sends anything else, so a
     failed resolution never leads to a mutating request.
@@ -348,8 +346,8 @@ async def resolve_project(
             record = body.get("data", body) if isinstance(body, Mapping) else {}
             name = record.get("name") if isinstance(record, Mapping) else None
             return ProjectRef(id=project_id, name=str(name) if name else None, matched="uuid")
-        if error.get("status_code") != 404:
-            raise ToolResultError(error)
+        if error.status_code != 404:
+            raise error
         # No project has this ID; one may still be *named* like a UUID.
 
     key = (env_id, ref)
@@ -368,22 +366,18 @@ async def resolve_project(
 
     if len(rows) > 1:
         raise ProjectResolutionError(
-            {
-                "error": f"{len(rows)} projects match {ref!r} in environment {env_id}; not guessing.",
-                "candidates": _candidates(rows),
-                "hint": "Call the tool again with the `id` of the project you mean.",
-            }
+            f"{len(rows)} projects match {ref!r} in environment {env_id}; not guessing.",
+            candidates=_candidates(rows),
+            hint="Call the tool again with the `id` of the project you mean.",
         )
 
     if rows:  # one match, but the lookup had more rows than were read
         raise ProjectResolutionError(
-            {
-                "error": f"Too many projects match the lookup for {ref!r} in environment {env_id} to rule out a second "
-                "project with this name; not guessing.",
-                "candidates": _candidates(rows),
-                "hint": f"More than {_MAX_PAGES * _LOOKUP_LIMIT} rows matched and only those were read. "
-                "If the candidate is the project you mean, call the tool again with its `id`.",
-            }
+            f"Too many projects match the lookup for {ref!r} in environment {env_id} to rule out a second "
+            "project with this name; not guessing.",
+            candidates=_candidates(rows),
+            hint=f"More than {_MAX_PAGES * _LOOKUP_LIMIT} rows matched and only those were read. "
+            "If the candidate is the project you mean, call the tool again with its `id`.",
         )
 
     suggestions = found.related or rank_suggestions(ref, found.scanned)
@@ -402,11 +396,9 @@ async def resolve_project(
         else "Use find_project with a shorter search term (a distinctive part of the name), or list_projects."
     )
     raise ProjectResolutionError(
-        {
-            "error": f"No project matches {ref!r} in environment {env_id}.",
-            "candidates": _candidates(suggestions),
-            "hint": hint,
-        }
+        f"No project matches {ref!r} in environment {env_id}.",
+        candidates=_candidates(suggestions),
+        hint=hint,
     )
 
 

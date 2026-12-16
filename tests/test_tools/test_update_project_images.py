@@ -12,7 +12,7 @@ from arcane_mcp import budget, workflows
 from arcane_mcp.safety import get_audit_log, get_executor, get_token_store, propose_operation, register_executor
 from arcane_mcp.workflows import UPDATE_PROJECT_IMAGES, run_update_project_images, service_images
 from tests import test_spec_routes
-from tests.conftest import PROJECT_ID, call_tool, project_lookup, register_operations
+from tests.conftest import PROJECT_ID, call_tool, call_tool_error, project_lookup, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0"
@@ -279,8 +279,8 @@ async def test_wait_false_skips_polling(ops_mcp: Any, httpx_mock: Any, fake_time
 async def test_unknown_project_id_fails_at_proposal(ops_mcp: Any, httpx_mock: Any) -> None:
     """A UUID is not verified by the resolver; reading the update state is what catches a wrong one."""
     httpx_mock.add_response(status_code=404, json={"detail": "project not found"})
-    result = await call_tool(ops_mcp, "update_project_images", project=PROJECT_ID)
-    assert result["status_code"] == 404
+    result = await call_tool_error(ops_mcp, "update_project_images", project=PROJECT_ID)
+    assert "HTTP 404" in result
     assert "confirmation_token" not in result
     assert len(get_token_store()) == 0
 
@@ -324,7 +324,7 @@ async def test_pull_http_error_stops_before_redeploy(ops_mcp: Any, httpx_mock: A
     _, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
     assert result["success"] is False and result["stage"] == "pull"
     assert result["pull"]["status_code"] == 500
-    assert result["pull"]["detail"] == "docker daemon unreachable"
+    assert result["pull"]["error"].endswith("/deploy failed: HTTP 500: docker daemon unreachable.")
     assert arcane.redeployed is False
 
 
@@ -498,7 +498,7 @@ async def test_unreadable_update_state_is_reported_as_unknown_not_as_no_update(h
     assert result["verified"] is False
     assert result["update_pending"] == "unknown"
     assert "could not be read" in result["note"]
-    assert len(result["errors"]) == 1 and result["errors"][0].startswith("could not read project update info: Server error '500")
+    assert len(result["errors"]) == 1 and result["errors"][0].startswith("could not read project update info: GET ")
     assert "developer.mozilla.org" not in json.dumps(result)
 
 
@@ -647,14 +647,14 @@ async def test_custom_executor_runs_on_confirm_and_failure_is_audited(ops_mcp: A
 
 
 @pytest.mark.asyncio
-async def test_executor_exception_becomes_an_error_result(ops_mcp: Any) -> None:
+async def test_executor_exception_becomes_an_mcp_error(ops_mcp: Any) -> None:
     async def executor(args: dict[str, Any]) -> Any:
         raise RuntimeError("exploded")
 
     register_executor("test_exploding", executor)
     proposal = await propose_operation(action="test_action", target="t1", executor="test_exploding")
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result == {"error": "exploded"}
+    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result == "test_action failed: RuntimeError: exploded"
     assert get_audit_log().read_lines(5)[-1]["success"] is False
 
 

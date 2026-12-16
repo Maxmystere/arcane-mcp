@@ -16,7 +16,7 @@ import pytest
 
 from arcane_mcp import budget, resolve
 from arcane_mcp.safety import get_token_store
-from tests.conftest import PROJECT_ID, call_tool, project_lookup
+from tests.conftest import PROJECT_ID, call_tool, call_tool_error, project_lookup
 from tests.spec_utils import load_spec
 from tests.test_resolve import arcane
 
@@ -318,9 +318,9 @@ async def test_find_project_with_an_unknown_uuid_falls_back_to_the_name(mcp: Any
 async def test_untracked_compose_reference_is_refused_without_fuzzy_suggestions(mcp: Any, httpx_mock: Any) -> None:
     """Regression: update_project_images(project='compose:legacy-stack') offered the look-alike 'legacy-stack-v2' "with its id"."""
     for tool, key in (("update_project_images", "project"), ("get_project", "project"), ("find_project", "name")):
-        result = await call_tool(mcp, tool, **{key: "compose:legacy-stack"})
-        assert "untracked compose project" in result["error"]
-        assert result["candidates"] == []
+        result = await call_tool_error(mcp, tool, **{key: "compose:legacy-stack"})
+        assert "untracked compose project" in result
+        assert "Candidates:" not in result
     assert httpx_mock.get_requests() == []
 
 
@@ -390,8 +390,8 @@ async def test_projects_with_updates_falls_back_to_a_client_side_filter(mcp: Any
 @pytest.mark.asyncio
 async def test_projects_with_updates_other_errors_are_reported(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(status_code=500, text="boom")
-    result = await call_tool(mcp, "projects_with_updates")
-    assert result["status_code"] == 500
+    result = await call_tool_error(mcp, "projects_with_updates")
+    assert "HTTP 500" in result
     assert len(httpx_mock.get_requests()) == 1
 
 
@@ -460,15 +460,13 @@ async def test_gated_project_tool_resolves_a_name_before_proposing(mcp: Any, htt
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", sorted([*PROJECT_TOOLS, *GATED_PROJECT_TOOLS, "update_project_images"]))
 async def test_unknown_name_sends_no_mutating_request_and_issues_no_token(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
-    """Resolution failure: an error result with candidates; only GET /projects lookups were sent."""
+    """Resolution failure: an MCP error naming the candidates; only GET /projects lookups were sent."""
     httpx_mock.add_callback(arcane(FORTY), is_reusable=True)
     tokens_before = len(get_token_store())
     extra = {**PROJECT_TOOLS, **{k: (v[0], "", v[1]) for k, v in GATED_PROJECT_TOOLS.items()}}.get(tool_name, ("", "", {}))[2]
-    result = await call_tool(mcp, tool_name, project="ar-sync-in", **extra)
-    assert result["error"] == "No project matches 'ar-sync-in' in environment 0."
-    assert [c["name"] for c in result["candidates"]] == ["sync-in"]
-    assert result["candidates"][0]["id"] == FORTY[2]["id"]
-    assert "confirmation_token" not in result
+    result = await call_tool_error(mcp, tool_name, project="ar-sync-in", **extra)
+    assert "No project matches 'ar-sync-in' in environment 0." in result
+    assert f"Candidates: sync-in (id {FORTY[2]['id']}" in result
     assert len(get_token_store()) == tokens_before
     assert {(r.method, r.url.path) for r in httpx_mock.get_requests()} == {("GET", "/api/agents/0/projects")}
 
@@ -477,10 +475,10 @@ async def test_unknown_name_sends_no_mutating_request_and_issues_no_token(mcp: A
 async def test_ambiguous_name_lists_all_candidates(mcp: Any, httpx_mock: Any) -> None:
     rows = [full_project(0, "radarr"), full_project(1, "radarr", dirName="radarr-test")]
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
-    result = await call_tool(mcp, "restart_project", project="radarr")
-    assert result["error"].startswith("2 projects match 'radarr'")
-    assert [c["id"] for c in result["candidates"]] == [rows[0]["id"], rows[1]["id"]]
-    assert "confirmation_token" not in result
+    result = await call_tool_error(mcp, "restart_project", project="radarr")
+    assert "2 projects match 'radarr'" in result
+    assert result.index(rows[0]["id"]) < result.index(rows[1]["id"])  # both candidates, with their ids
+    assert "dirName radarr-test" in result
 
 
 @pytest.mark.asyncio

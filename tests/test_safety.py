@@ -478,7 +478,7 @@ class TestConfirmEncoding:
     @pytest.mark.asyncio
     async def test_stream_failure_recorded_in_audit(self, ops_mcp: Any, httpx_mock: Any, tmp_path) -> None:
         """An error event in the stream is reported and audited as a failure."""
-        from tests.conftest import call_tool
+        from tests.conftest import call_tool_error
 
         httpx_mock.add_response(
             url="http://localhost:3552/api/environments/0/system/upgrade",
@@ -493,12 +493,11 @@ class TestConfirmEncoding:
             method="POST",
             encoding="stream",
         )
-        result = await call_tool(ops_mcp, "confirm_operation", token=token)
+        result = await call_tool_error(ops_mcp, "confirm_operation", token=token)
 
-        assert result["success"] is False
-        assert result["error"] == "upgrade failed"
+        assert "Arcane reported that the action failed: upgrade failed." in result
 
         entries = [json.loads(line) for line in (tmp_path / "audit.log").read_text().splitlines()]
         results = [e for e in entries if e["event"] == "operation_result"]
         assert results[-1]["success"] is False
-        assert results[-1]["error"] == "upgrade failed"
+        assert "upgrade failed" in results[-1]["error"]

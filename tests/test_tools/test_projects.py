@@ -14,7 +14,7 @@ import pytest
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import PROJECT_ID as P1
-from tests.conftest import call_tool, parse_multipart, project_lookup, register_operations
+from tests.conftest import call_tool, call_tool_error, parse_multipart, project_lookup, register_operations
 
 BASE = "http://localhost:3552/api/agents/0"
 COMPOSE = "services:\n  a:\n    image: hello-world\n"
@@ -529,9 +529,9 @@ ALL_ID_TOOLS = [
 async def test_project_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, project_id: str) -> None:
     """A dot/empty ID is refused with an error result: no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool_name, project=project_id)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool_name, project=project_id)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -539,8 +539,8 @@ async def test_project_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any,
 @pytest.mark.asyncio
 async def test_update_project_rejects_dot_id_before_issuing_token(mcp: Any, httpx_mock: Any) -> None:
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, "update_project", project="..", project_name="x")
-    assert set(result) == {"error"}
+    result = await call_tool_error(mcp, "update_project", project="..", project_name="x")
+    assert "failed: " in result
     assert len(get_token_store()) == tokens_before
 
 
@@ -549,10 +549,10 @@ async def test_update_project_rejects_dot_id_before_issuing_token(mcp: Any, http
 async def test_project_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id: str) -> None:
     """``env_id`` is a path segment too."""
     for tool_name in ("list_projects", "get_project_counts"):
-        result = await call_tool(mcp, tool_name, env_id=env_id)
-        assert set(result) == {"error"}, tool_name
-    result = await call_tool(mcp, "deploy_project", compose_content=COMPOSE, project_name="x", env_id=env_id)
-    assert set(result) == {"error"}
+        result = await call_tool_error(mcp, tool_name, env_id=env_id)
+        assert "failed: " in result, tool_name
+    result = await call_tool_error(mcp, "deploy_project", compose_content=COMPOSE, project_name="x", env_id=env_id)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
 
 
@@ -566,8 +566,8 @@ async def test_a_name_is_looked_up_as_a_query_value_never_as_a_path(mcp: Any, ht
     reaches Arcane only inside query values of ``GET /projects``.
     """
     httpx_mock.add_response(json={"success": True, "data": [], "pagination": {"hasNextPage": False}}, is_reusable=True)
-    result = await call_tool(mcp, "get_project", project=name)
-    assert result["error"].startswith("No project matches")
+    result = await call_tool_error(mcp, "get_project", project=name)
+    assert "No project matches" in result
     requests = httpx_mock.get_requests()
     assert {request.url.path for request in requests} == {"/api/agents/0/projects"}
     assert {request.method for request in requests} == {"GET"}
@@ -634,20 +634,18 @@ async def test_agent_token_is_replayed_on_confirm(ops_mcp: Any, httpx_mock: Any)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["get_project", "redeploy_project", "get_project_compose", "archive_project"])
-async def test_http_error_shape_is_unchanged(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
+async def test_http_error_is_an_mcp_error(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
     httpx_mock.add_response(status_code=500, text="boom")
-    result = await call_tool(mcp, tool_name, project=P1)
-    assert set(result) == {"error", "status_code", "detail"}
-    assert result["status_code"] == 500
-    assert result["detail"] == "boom"
+    result = await call_tool_error(mcp, tool_name, project=P1)
+    assert result.startswith(f"{tool_name} failed: ") and "HTTP 500: boom." in result
 
 
 @pytest.mark.asyncio
 async def test_list_projects_http_error_shape(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(status_code=401, text="unauthorized")
-    result = await call_tool(mcp, "list_projects")
-    assert set(result) == {"error", "status_code", "detail"}
-    assert result["status_code"] == 401
+    result = await call_tool_error(mcp, "list_projects")
+    assert "failed: " in result and "HTTP" in result
+    assert "HTTP 401" in result
 
 
 @pytest.mark.asyncio
@@ -743,8 +741,8 @@ async def test_failed_confirmed_operation_clears_the_cache_too(ops_mcp: Any, htt
     proposal = await call_tool(ops_mcp, "project_down", project="myapp")
     await resolve.resolve_project("myapp")
     assert resolve._cache
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 500
+    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 500" in result
     assert resolve._cache == {}
 
 
@@ -755,7 +753,7 @@ async def test_gated_tool_with_an_unknown_uuid_gets_no_token(mcp: Any, httpx_moc
     ghost = "99999999-9999-4999-8999-999999999999"
     tokens = len(get_token_store())
     for tool in ("remove_project", "project_down", "restart_project"):
-        result = await call_tool(mcp, tool, project=ghost)
-        assert set(result) == {"error", "candidates", "hint"}, tool
+        result = await call_tool_error(mcp, tool, project=ghost)
+        assert "failed: " in result and "Hint: " in result, tool
     assert len(get_token_store()) == tokens
     assert (await call_tool(mcp, "project_down", project=P1.upper()))["target"] == P1  # upper-case input, canonical id

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 
 from arcane_mcp.tools import (
     activities,
@@ -147,6 +148,27 @@ async def call_tool(mcp: FastMCP, tool_name: str, **kwargs: Any) -> Any:
     if result.content and hasattr(result.content[0], "text"):
         return json.loads(result.content[0].text)
     return result.content
+
+
+async def call_tool_error(mcp: FastMCP, tool_name: str, **kwargs: Any) -> str:
+    """Call a tool that must fail and return the text of its MCP error.
+
+    A failed call raises ``fastmcp.exceptions.ToolError`` on the server object;
+    over MCP that is ``CallToolResult(isError=True)`` with this text
+    (``tests/test_errors.py`` checks the wire form once).  A tool that returns
+    a result instead fails the test.
+    """
+    with pytest.raises(ToolError) as caught:
+        await mcp.call_tool(tool_name, kwargs)
+    return str(caught.value)
+
+
+async def call_tool_any(mcp: FastMCP, tool_name: str, **kwargs: Any) -> tuple[Any, str | None]:
+    """``(result, None)`` or ``(None, MCP error text)`` — for guards that drive every tool and accept either outcome."""
+    try:
+        return await call_tool(mcp, tool_name, **kwargs), None
+    except ToolError as exc:
+        return None, str(exc)
 
 
 def register_operations(mcp: FastMCP) -> FastMCP:

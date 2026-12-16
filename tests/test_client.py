@@ -29,7 +29,7 @@ def test_require_client_raises_without_env(monkeypatch: pytest.MonkeyPatch) -> N
     """require_client raises RuntimeError when env vars are missing."""
     monkeypatch.delenv("ARCANE_BASE_URL", raising=False)
     monkeypatch.delenv("ARCANE_API_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="ARCANE_BASE_URL and ARCANE_API_KEY must be set"):
+    with pytest.raises(RuntimeError, match="ARCANE_BASE_URL and ARCANE_API_KEY are not both set"):
         client.require_client()
 
 
@@ -219,15 +219,14 @@ def test_invalid_path_error_quotes_a_bounded_prefix(value: str, limit: int) -> N
 
 
 @pytest.mark.asyncio
-async def test_oversized_name_gives_a_small_error_result(httpx_mock: HTTPXMock, caplog: pytest.LogCaptureFixture) -> None:
+async def test_oversized_name_gives_a_small_error(httpx_mock: HTTPXMock, caplog: pytest.LogCaptureFixture) -> None:
     @client.handle_api_errors
     async def remove_volume_like(volume: str) -> Any:
         return await client.api_request("DELETE", client.agent_path("0", "volumes", volume))
 
-    with caplog.at_level("WARNING", logger="arcane_mcp.client"):
-        result = await remove_volume_like("../" + "x" * 100_000)
-    assert set(result) == {"error"}
-    assert len(result["error"]) < 300
+    with caplog.at_level("WARNING", logger="arcane_mcp.client"), pytest.raises(client.ToolFailure) as caught:
+        await remove_volume_like("../" + "x" * 100_000)
+    assert len(str(caught.value)) < 400
     assert all(len(record.getMessage()) < 400 for record in caplog.records)
     assert httpx_mock.get_requests() == []
 
@@ -331,15 +330,14 @@ async def test_request_url_keeps_hostile_names_inside_their_segment(httpx_mock: 
     ],
 )
 async def test_rejected_names_send_no_request(httpx_mock: HTTPXMock, name: str) -> None:
-    """A rejected segment surfaces as an ``{"error": ...}`` result and nothing is sent."""
+    """A rejected segment surfaces as an MCP error and nothing is sent."""
 
     @client.handle_api_errors
     async def remove_volume_like(volume: str) -> Any:
         return await client.api_request("DELETE", client.agent_path("0", "volumes", volume))
 
-    result = await remove_volume_like(name)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    with pytest.raises(client.ToolFailure, match="remove_volume_like failed: Invalid path segment"):
+        await remove_volume_like(name)
     assert httpx_mock.get_requests() == []
 
 
@@ -462,49 +460,7 @@ async def test_api_request_raises_http_status_error(httpx_mock: HTTPXMock) -> No
         await client.api_request("GET", client.agent_path("0", "projects", "missing"))
 
 
-# ── error conversion ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_handle_api_errors_http_status_shape(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_response(status_code=404, text='{"detail":"project not found"}')
-
-    @client.handle_api_errors
-    async def tool() -> Any:
-        return await client.api_request("GET", client.agent_path("0", "projects", "missing"))
-
-    result = await tool()
-    assert set(result) == {"error", "status_code", "detail"}
-    assert result["status_code"] == 404
-    assert result["detail"] == '{"detail":"project not found"}'
-    assert "404 Not Found" in result["error"]
-    assert "/api/agents/0/projects/missing" in result["error"]
-
-
-@pytest.mark.asyncio
-async def test_handle_api_errors_transport_and_decode_errors(httpx_mock: HTTPXMock) -> None:
-    @client.handle_api_errors
-    async def tool() -> Any:
-        return await client.api_request("GET", client.agent_path("0", "projects"))
-
-    httpx_mock.add_exception(httpx.ReadTimeout("timed out"))
-    assert await tool() == {"error": "timed out"}
-
-    httpx_mock.add_response(text="<html>not json</html>")
-    result = await tool()
-    assert set(result) == {"error"}
-
-
-@pytest.mark.asyncio
-async def test_handle_api_errors_unconfigured_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ARCANE_API_KEY", raising=False)
-
-    @client.handle_api_errors
-    async def tool() -> Any:
-        return await client.api_request("GET", client.agent_path("0", "projects"))
-
-    result = await tool()
-    assert "ARCANE_BASE_URL and ARCANE_API_KEY must be set" in result["error"]
+# ── error conversion: see tests/test_errors.py ────────────────────────
 
 
 @pytest.mark.asyncio
@@ -520,13 +476,3 @@ async def test_handle_api_errors_passes_results_and_keeps_signature() -> None:
     assert tool.__name__ == "tool"
     assert tool.__doc__ == "Doc."
     assert list(inspect.signature(tool).parameters) == ["project_id", "env_id"]
-
-
-@pytest.mark.asyncio
-async def test_http_error_result_drops_httpx_documentation_link(httpx_mock: Any) -> None:
-    """httpx appends "For more information check: https://developer.mozilla.org/..." — noise in every error an agent reads."""
-    httpx_mock.add_response(status_code=500, text="boom")
-    _, error = await client.try_api_request("GET", client.agent_path("0", "projects"))
-    assert error is not None
-    assert error["error"] == "Server error '500 Internal Server Error' for url 'http://localhost:3552/api/agents/0/projects'"
-    assert error["status_code"] == 500 and error["detail"] == "boom"

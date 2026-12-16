@@ -31,7 +31,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp import resolve
 from arcane_mcp import safety as safety_mod
-from tests.conftest import call_tool
+from tests.conftest import call_tool_any
 from tests.test_spec_routes import ARG_OVERRIDES, TOOL_SCHEMAS, _catch_all, dummy_arguments
 
 #: Literal, encoded-slash, fully encoded and backslash forms of the same attack,
@@ -110,14 +110,14 @@ def _has_dot_part(raw_path: bytes) -> bool:
     return False
 
 
-async def _drive(server: FastMCP, httpx_mock: Any, tool_name: str, args: dict[str, Any]) -> tuple[Any, list[bytes]]:
-    """Call the tool (following a confirmation token) and return ``(result, request paths)``."""
+async def _drive(server: FastMCP, httpx_mock: Any, tool_name: str, args: dict[str, Any]) -> tuple[str | None, list[bytes]]:
+    """Call the tool (following a confirmation token) and return ``(MCP error text or None, request paths)``."""
     resolve.clear_cache()  # every call must send the same lookups, cached name -> id or not
     seen = len(httpx_mock.get_requests())
-    result = await call_tool(server, tool_name, **args)
+    result, error = await call_tool_any(server, tool_name, **args)
     if isinstance(result, dict) and result.get("confirmation_token"):
-        await call_tool(server, "confirm_operation", token=result["confirmation_token"])
-    return result, [request.url.raw_path.split(b"?")[0] for request in httpx_mock.get_requests()[seen:]]
+        await call_tool_any(server, "confirm_operation", token=result["confirmation_token"])
+    return error, [request.url.raw_path.split(b"?")[0] for request in httpx_mock.get_requests()[seen:]]
 
 
 @pytest.mark.asyncio
@@ -132,19 +132,19 @@ async def test_no_string_argument_can_move_a_request_to_another_route(tool_name:
         for payload in PAYLOADS:
             where = f"{tool_name}({argument}={payload!r})"
             tokens_before = len(safety_mod.get_token_store())
-            result, paths = await _drive(full_mcp, httpx_mock, tool_name, {**benign, argument: payload})
+            error, paths = await _drive(full_mcp, httpx_mock, tool_name, {**benign, argument: payload})
             assert not any(_has_dot_part(path) for path in paths), f"{where} sent {paths}"
-            if paths == benign_paths and not (isinstance(result, dict) and "Invalid path segment" in str(result.get("error", ""))):
+            if paths == benign_paths and "Invalid path segment" not in (error or ""):
                 continue  # not a path argument: same route as the benign call
-            assert isinstance(result, dict) and set(result) == {"error"}, f"{where} -> {result!r}, requests {paths}"
-            assert "Invalid path segment" in result["error"], where
+            assert error is not None, f"{where} was not refused, requests {paths}"
+            assert "Invalid path segment" in error, f"{where} -> {error}"
             assert paths == [], f"{where} was refused but still sent {paths}"
             assert len(safety_mod.get_token_store()) == tokens_before, f"{where} was refused but issued a token"
 
     for known_tool, argument in KNOWN_PATH_ARGUMENTS:
         if known_tool == tool_name:
-            result, paths = await _drive(full_mcp, httpx_mock, tool_name, {**benign, argument: PAYLOADS[0]})
-            assert set(result) == {"error"} and paths == [], f"{tool_name}.{argument} is no longer treated as a path segment"
+            error, paths = await _drive(full_mcp, httpx_mock, tool_name, {**benign, argument: PAYLOADS[0]})
+            assert error is not None and paths == [], f"{tool_name}.{argument} is no longer treated as a path segment"
 
 
 def test_known_path_arguments_exist() -> None:

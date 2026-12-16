@@ -8,9 +8,15 @@ import httpx
 import pytest
 
 from arcane_mcp import resolve
-from arcane_mcp.client import InvalidPathError, ToolResultError, handle_api_errors
+from arcane_mcp.client import InvalidPathError, ToolFailure, handle_api_errors
 from arcane_mcp.resolve import ProjectRef, ProjectResolutionError, project_summary, resolve_project
 from tests.spec_utils import load_spec
+
+
+def parts(failure: ToolFailure) -> dict[str, Any]:
+    """The three parts of a resolution failure (they are joined into the MCP error text)."""
+    return {"error": failure.message, "candidates": failure.candidates, "hint": failure.hint}
+
 
 URL = "http://localhost:3552/api/agents/0/projects"
 RADARR = "11111111-1111-4111-8111-111111111111"
@@ -110,7 +116,7 @@ async def test_verified_uuid_that_does_not_exist_is_a_resolution_error_not_a_tok
     ghost = "99999999-9999-4999-8999-999999999999"
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project(ghost, verify=True)
-    result = caught.value.result
+    result = parts(caught.value)
     assert set(result) == {"error", "candidates", "hint"}
     assert result["error"] == f"No project matches {ghost!r} in environment 0."
     assert f"No project has the ID {ghost!r}" in result["hint"]
@@ -128,9 +134,9 @@ async def test_project_named_like_a_uuid_is_found_by_name_when_verified(httpx_mo
 @pytest.mark.asyncio
 async def test_verify_surfaces_a_server_error_instead_of_guessing(httpx_mock: Any) -> None:
     httpx_mock.add_response(status_code=502, text="bad gateway")
-    with pytest.raises(ToolResultError) as caught:
+    with pytest.raises(ToolFailure) as caught:
         await resolve_project(RADARR, verify=True)
-    assert caught.value.result["status_code"] == 502
+    assert caught.value.status_code == 502
     assert len(httpx_mock.get_requests()) == 1
 
 
@@ -210,8 +216,8 @@ async def test_list_scan_ambiguity_is_an_error(httpx_mock: Any) -> None:
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("stack")
-    assert caught.value.result["error"].startswith("2 projects match 'stack'")
-    assert [c["id"] for c in caught.value.result["candidates"]] == [RADARR, OTHER]
+    assert parts(caught.value)["error"].startswith("2 projects match 'stack'")
+    assert [c["id"] for c in parts(caught.value)["candidates"]] == [RADARR, OTHER]
 
 
 def many_projects(count: int) -> list[dict[str, Any]]:
@@ -227,8 +233,8 @@ async def test_ambiguity_beyond_the_first_page_is_still_found(httpx_mock: Any) -
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("app")
-    assert caught.value.result["error"].startswith("2 projects match 'app'")
-    assert [c["name"] for c in caught.value.result["candidates"]] == ["App", "APP"]
+    assert parts(caught.value)["error"].startswith("2 projects match 'app'")
+    assert [c["name"] for c in parts(caught.value)["candidates"]] == ["App", "APP"]
     assert [q.get("search") for q in queries(httpx_mock)] == [None, "app", "app"]
     assert [r.url.params["start"] for r in httpx_mock.get_requests()] == ["0", "0", "100"]
 
@@ -244,7 +250,7 @@ async def test_single_match_is_not_trusted_when_the_lookup_could_not_be_read_com
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("app")
-    result = caught.value.result
+    result = parts(caught.value)
     assert result["error"].startswith("Too many projects match the lookup for 'app'")
     assert [c["name"] for c in result["candidates"]] == ["App"]
     assert "id" in result["hint"]
@@ -275,7 +281,7 @@ async def test_not_found_lists_search_candidates_with_ids(httpx_mock: Any) -> No
     httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("arr")
-    result = caught.value.result
+    result = parts(caught.value)
     assert result["error"] == "No project matches 'arr' in environment 0."
     assert [c["id"] for c in result["candidates"]] == [RADARR, OTHER]
     assert result["candidates"][0] == {"id": RADARR, "name": "radarr", "status": "running", "serviceCount": 1, "runningCount": 1}
@@ -289,7 +295,7 @@ async def test_prefix_is_never_stripped_but_the_close_name_is_suggested(httpx_mo
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("ar-sync-in")
-    result = caught.value.result
+    result = parts(caught.value)
     assert result["error"].startswith("No project matches 'ar-sync-in'")
     assert result["candidates"] == [{"id": SYNC, "name": "sync-in"}]
     assert "ar-sync-in" in result["hint"] and "compose project or network name" in result["hint"]
@@ -310,7 +316,7 @@ async def test_not_found_with_nothing_similar(httpx_mock: Any) -> None:
     httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("zzzzzz")
-    result = caught.value.result
+    result = parts(caught.value)
     assert result["candidates"] == []
     assert "find_project" in result["hint"] and "list_projects" in result["hint"]
 
@@ -333,7 +339,7 @@ async def test_untracked_compose_projects_are_never_matches_or_candidates(httpx_
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("ghost")
-    assert caught.value.result["candidates"] == []
+    assert parts(caught.value)["candidates"] == []
 
 
 @pytest.mark.asyncio
@@ -341,7 +347,7 @@ async def test_compose_pseudo_id_is_refused_before_any_lookup(httpx_mock: Any) -
     """``compose:legacy-stack`` must not run the fuzzy path and suggest the look-alike ``legacy-stack-v2``."""
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("compose:legacy-stack")
-    result = caught.value.result
+    result = parts(caught.value)
     assert "untracked compose project" in result["error"]
     assert result["candidates"] == []
     assert "isDiscovered" in result["hint"]
@@ -357,7 +363,7 @@ async def test_two_projects_with_the_same_name_are_an_error_listing_both(httpx_m
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("radarr")
-    result = caught.value.result
+    result = parts(caught.value)
     assert result["error"] == "2 projects match 'radarr' in environment 0; not guessing."
     assert [c["id"] for c in result["candidates"]] == [RADARR, OTHER]
     assert result["candidates"][1] == {"id": OTHER, "name": "radarr", "dirName": "radarr-test"}
@@ -370,7 +376,7 @@ async def test_case_insensitive_ambiguity(httpx_mock: Any) -> None:
     httpx_mock.add_callback(arcane(rows), is_reusable=True)
     with pytest.raises(ProjectResolutionError) as caught:
         await resolve_project("radarr")
-    assert len(caught.value.result["candidates"]) == 2
+    assert len(parts(caught.value)["candidates"]) == 2
 
 
 @pytest.mark.asyncio
@@ -457,7 +463,7 @@ async def test_clear_cache(httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolution_error_becomes_a_normal_error_result(httpx_mock: Any) -> None:
+async def test_resolution_error_becomes_an_mcp_error_with_candidates_and_hint(httpx_mock: Any) -> None:
     httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
     calls: list[str] = []
 
@@ -467,8 +473,12 @@ async def test_resolution_error_becomes_a_normal_error_result(httpx_mock: Any) -
         calls.append(ref.id)
         return {"ok": True}
 
-    result = await tool("arr")
-    assert set(result) == {"error", "candidates", "hint"}
+    with pytest.raises(ToolFailure) as caught:
+        await tool("arr")
+    text = str(caught.value)
+    assert text.startswith("tool failed: No project matches 'arr' in environment 0. Candidates: radarr (id " + RADARR)
+    assert OTHER in text and "Hint: " in text and "find_project" in text
+    assert len(text) < 1500
     assert calls == []  # the tool body stopped at the resolution
 
 

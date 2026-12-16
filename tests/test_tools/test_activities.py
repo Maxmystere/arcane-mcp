@@ -10,7 +10,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import activities
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 
@@ -123,8 +123,8 @@ async def test_get_activity_tail_and_detail(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_get_activity_rejects_a_tail_below_one(mcp: Any, httpx_mock: Any) -> None:
-    result = await call_tool(mcp, "get_activity", activity_id="act1", tail=0)
-    assert "tail" in result["error"]
+    result = await call_tool_error(mcp, "get_activity", activity_id="act1", tail=0)
+    assert "tail" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -260,9 +260,9 @@ async def test_delete_event_needs_confirm(ops_mcp: Any, httpx_mock: Any) -> None
 async def test_activity_tools_reject_dot_and_empty_ids(mcp: FastMCP, httpx_mock: Any, tool_name: str, param: str, value: str) -> None:
     """A dot/empty ID is refused with an error result: no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool_name, **{param: value})
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool_name, **{param: value})
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -270,8 +270,8 @@ async def test_activity_tools_reject_dot_and_empty_ids(mcp: FastMCP, httpx_mock:
 @pytest.mark.asyncio
 async def test_clear_activity_history_rejects_dot_env_id_before_issuing_token(mcp: FastMCP, httpx_mock: Any) -> None:
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, "clear_activity_history", env_id="..", dry_run=False)
-    assert set(result) == {"error"}
+    result = await call_tool_error(mcp, "clear_activity_history", env_id="..", dry_run=False)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -288,8 +288,8 @@ async def test_clear_activity_history_rejects_dot_env_id_before_issuing_token(mc
 async def test_get_activity_cannot_leave_the_activities_route(mcp: FastMCP, httpx_mock: Any, activity_id: str, raw_path: bytes) -> None:
     """Before the fix: ``get_activity("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
     httpx_mock.add_response(status_code=404, json={"detail": "activity not found"})
-    result = await call_tool(mcp, "get_activity", activity_id=activity_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "get_activity", activity_id=activity_id)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == raw_path
 
@@ -297,8 +297,8 @@ async def test_get_activity_cannot_leave_the_activities_route(mcp: FastMCP, http
 @pytest.mark.asyncio
 async def test_cancel_activity_encodes_hostile_id(mcp: FastMCP, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="POST", status_code=404, json={"detail": "activity not found"})
-    result = await call_tool(mcp, "cancel_activity", activity_id="up/containers/abc")
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "cancel_activity", activity_id="up/containers/abc")
+    assert "HTTP 404" in result
     assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/0/activities/up%2Fcontainers%2Fabc?action=cancel"
 
 
@@ -306,8 +306,8 @@ async def test_cancel_activity_encodes_hostile_id(mcp: FastMCP, httpx_mock: Any)
 async def test_get_environment_events_encodes_hostile_id(mcp: FastMCP, httpx_mock: Any) -> None:
     """Before the fix: ``environment_id="../../users"`` used to page ``GET /api/users``."""
     httpx_mock.add_response(status_code=404, json={"detail": "not found"})
-    result = await call_tool(mcp, "get_environment_events", environment_id="up/up/users")
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "get_environment_events", environment_id="up/up/users")
+    assert "HTTP 404" in result
     assert httpx_mock.get_requests()[0].url.raw_path.startswith(b"/api/events/agent/up%2Fup%2Fusers?")
 
 
@@ -322,8 +322,8 @@ async def test_delete_event_replays_the_encoded_path(mcp: FastMCP, httpx_mock: A
     assert entry is not None
     assert entry["endpoint"] == "/api/events/up%2Fusers%2Fu1"
 
-    result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.method == "DELETE"
     assert request.url.raw_path == b"/api/events/up%2Fusers%2Fu1"

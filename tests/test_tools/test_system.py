@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 
 
 @pytest.fixture
@@ -267,9 +267,9 @@ async def test_system_tools_reject_dot_and_empty_env_id(
 ) -> None:
     """``env_id`` is a path segment: a dot/empty one is refused — no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool_name, env_id=env_id, **kwargs)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool_name, env_id=env_id, **kwargs)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -286,8 +286,8 @@ async def test_system_tools_reject_dot_and_empty_env_id(
 async def test_get_docker_info_encodes_hostile_env_id(mcp: Any, httpx_mock: Any, env_id: str, raw_path: bytes) -> None:
     """Before the fix: ``env_id="../../users"`` used to be interpolated raw and normalised out of ``/api/agents``."""
     httpx_mock.add_response(status_code=404, json={"detail": "environment not found"})
-    result = await call_tool(mcp, "get_docker_info", env_id=env_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "get_docker_info", env_id=env_id)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == raw_path
 
@@ -310,8 +310,8 @@ async def test_stop_all_containers_replays_the_encoded_path(ops_mcp: Any, httpx_
     assert entry is not None
     assert entry["endpoint"] == "/api/agents/up%2Fx/system/containers"
 
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 404
+    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.method == "POST"
     assert request.url.raw_path == b"/api/agents/up%2Fx/system/containers?action=stopall"

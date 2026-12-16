@@ -13,7 +13,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import vulnerabilities
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 
 
 @pytest.fixture
@@ -29,9 +29,9 @@ def vuln_mcp() -> FastMCP:
 async def test_unignore_vulnerability_rejects_dot_and_empty_ids(vuln_mcp: FastMCP, httpx_mock: Any, ignore_id: str) -> None:
     """A dot/empty ignore ID is refused before a confirmation token exists."""
     tokens_before = len(get_token_store())
-    result = await call_tool(vuln_mcp, "unignore_vulnerability", ignore_id=ignore_id)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(vuln_mcp, "unignore_vulnerability", ignore_id=ignore_id)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -42,12 +42,12 @@ async def test_vulnerability_tools_reject_dot_env_id(vuln_mcp: FastMCP, httpx_mo
     """``env_id`` is a path segment too."""
     tokens_before = len(get_token_store())
     for tool_name in ("get_vulnerability_summary_all", "list_all_vulnerabilities", "list_ignored_vulnerabilities", "get_scanner_status"):
-        result = await call_tool(vuln_mcp, tool_name, env_id=env_id)
-        assert set(result) == {"error"}, tool_name
-    result = await call_tool(vuln_mcp, "ignore_vulnerability", image_id="i", vulnerability_id="CVE-1", pkg_name="p", env_id=env_id)
-    assert set(result) == {"error"}
-    result = await call_tool(vuln_mcp, "unignore_vulnerability", ignore_id="ign-1", env_id=env_id)
-    assert set(result) == {"error"}
+        result = await call_tool_error(vuln_mcp, tool_name, env_id=env_id)
+        assert "failed: " in result, tool_name
+    result = await call_tool_error(vuln_mcp, "ignore_vulnerability", image_id="i", vulnerability_id="CVE-1", pkg_name="p", env_id=env_id)
+    assert "failed: " in result
+    result = await call_tool_error(vuln_mcp, "unignore_vulnerability", ignore_id="ign-1", env_id=env_id)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -56,8 +56,8 @@ async def test_vulnerability_tools_reject_dot_env_id(vuln_mcp: FastMCP, httpx_mo
 async def test_hostile_env_id_is_encoded_into_one_segment(vuln_mcp: FastMCP, httpx_mock: Any) -> None:
     """Before the fix: ``env_id="0/../../users"`` used to resolve to another API root."""
     httpx_mock.add_response(status_code=404, json={"detail": "environment not found"})
-    result = await call_tool(vuln_mcp, "get_scanner_status", env_id="0/up/up/users")
-    assert result["status_code"] == 404
+    result = await call_tool_error(vuln_mcp, "get_scanner_status", env_id="0/up/up/users")
+    assert "HTTP 404" in result
     assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/0%2Fup%2Fup%2Fusers/vulnerabilities/scanner"
 
 
@@ -79,7 +79,7 @@ async def test_unignore_vulnerability_hostile_id_stays_on_ignored_route_when_con
     assert proposal["target"] == ignore_id
     assert httpx_mock.get_requests() == []
 
-    await call_tool(
+    await call_tool_error(
         vuln_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],

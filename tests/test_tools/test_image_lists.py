@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.conftest import call_tool
+from tests.conftest import call_tool, call_tool_error
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0"
@@ -215,8 +215,8 @@ async def test_list_images_has_more_and_next_start(mcp: Any, httpx_mock: Any) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", [{"limit": 0}, {"start": -1}])
 async def test_list_images_rejects_bad_paging_without_a_request(mcp: Any, httpx_mock: Any, arguments: dict[str, int]) -> None:
-    result = await call_tool(mcp, "list_images", **arguments)
-    assert "error" in result
+    result = await call_tool_error(mcp, "list_images", **arguments)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
 
 
@@ -338,8 +338,8 @@ async def test_get_image_vulnerabilities_works_without_the_scan_summary(mcp: Any
 @pytest.mark.asyncio
 async def test_unscanned_image_is_an_error_result(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(status_code=404, json={"detail": "no scan found"}, is_reusable=True)
-    result = await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "get_image_vulnerabilities", image_id=FULL_ID)
+    assert "HTTP 404" in result
     assert "items" not in result
 
 
@@ -390,8 +390,8 @@ async def test_full_image_id_needs_no_lookup(mcp: Any, httpx_mock: Any, tool_nam
 @pytest.mark.parametrize(("tool_name", "suffix"), REPORT_TOOLS)
 async def test_unknown_image_stops_at_the_lookup(mcp: Any, httpx_mock: Any, tool_name: str, suffix: str) -> None:
     httpx_mock.add_response(status_code=404, json={"detail": "image not found"})
-    result = await call_tool(mcp, tool_name, image_id="nope")
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, tool_name, image_id="nope")
+    assert "HTTP 404" in result
     assert len(httpx_mock.get_requests()) == 1
 
 

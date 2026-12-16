@@ -14,7 +14,7 @@ from fastmcp import FastMCP
 from arcane_mcp import budget
 from arcane_mcp.budget import MIN_BUDGET, fit_to_budget, install_response_budget, max_response_chars, serialized_size
 from arcane_mcp.client import handle_api_errors
-from tests.conftest import call_tool
+from tests.conftest import call_tool, call_tool_error
 
 
 def _project(i: int) -> dict[str, Any]:
@@ -447,13 +447,12 @@ async def test_handle_api_errors_applies_the_budget(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 async def test_handle_api_errors_budget_covers_http_errors(mcp: FastMCP, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 500 with a huge HTML body comes back as a small error result."""
+    """A 500 with a huge HTML body comes back as a small MCP error."""
     monkeypatch.setenv(budget.ENV_VAR, "1000")
     httpx_mock.add_response(status_code=500, text="<html>" + "x" * 100000)
-    out = await call_tool(mcp, "get_project_counts")
-    assert out["status_code"] == 500
-    assert "error" in out and out["truncated"] is True
-    assert serialized_size(out) <= 1000
+    out = await call_tool_error(mcp, "get_project_counts")
+    assert out.startswith("get_project_counts failed: GET /api/agents/0/projects/counts failed: HTTP 500: <html>xxx")
+    assert len(out) <= 1000 and "Hint: " in out
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,7 @@ import pytest
 
 from arcane_mcp import budget
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552"
@@ -24,9 +24,9 @@ def request_body(request: Any) -> Any:
 @pytest.mark.asyncio
 async def test_trigger_webhook_removed_in_v3(mcp: Any, httpx_mock: Any) -> None:
     """trigger_webhook is a notice in v3: it must not issue any request."""
-    result = await call_tool(mcp, "trigger_webhook", token="tok_abc", action="deploy")
-    assert "removed" in result["error"]
-    assert result["requested"] == {"token": "tok_abc", "action": "deploy"}
+    result = await call_tool_error(mcp, "trigger_webhook", token="tok_abc", action="deploy")
+    assert "removed in Arcane v3" in result and "do not retry" in result
+    assert "tok_abc" not in result  # the hook token is a credential: never echoed
     assert httpx_mock.get_requests() == []
 
 
@@ -139,8 +139,8 @@ async def test_list_webhooks_window_is_cut_client_side(mcp: Any, httpx_mock: Any
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kwargs", [{"limit": 0}, {"start": -1}])
 async def test_list_webhooks_bad_paging_is_an_error_without_a_request(mcp: Any, httpx_mock: Any, kwargs: dict[str, int]) -> None:
-    result = await call_tool(mcp, "list_webhooks", **kwargs)
-    assert set(result) == {"error"}
+    result = await call_tool_error(mcp, "list_webhooks", **kwargs)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
 
 
@@ -240,8 +240,8 @@ async def test_delete_webhook_traversal_cannot_leave_webhooks_route(mcp: Any, ht
     assert entry is not None
     assert entry["endpoint"] == "/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
 
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 404
+    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.method == "DELETE"
     assert request.url.raw_path == b"/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
@@ -258,8 +258,8 @@ async def test_delete_webhook_traversal_cannot_leave_webhooks_route(mcp: Any, ht
 )
 async def test_update_webhook_encodes_id(mcp: Any, httpx_mock: Any, webhook_id: str, raw_path: bytes) -> None:
     httpx_mock.add_response(method="PATCH", status_code=404, json={"detail": "webhook not found"})
-    result = await call_tool(mcp, "update_webhook", webhook_id=webhook_id, enabled=False)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "update_webhook", webhook_id=webhook_id, enabled=False)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == raw_path
     assert request_body(request) == {"enabled": False}
@@ -274,8 +274,8 @@ async def test_webhook_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any,
     if tool == "update_webhook":
         kwargs["enabled"] = True
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool, **kwargs)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool, **kwargs)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert len(get_token_store()) == tokens_before
     assert httpx_mock.get_requests() == []

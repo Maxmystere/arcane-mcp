@@ -19,7 +19,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request
+from ..client import ToolFailure, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, nested, pick, short_id
 from ..resolve import resolve_container_id
 from ..safety import propose_operation, sensitive_result, tool
@@ -52,6 +52,9 @@ def _container_summary(item: dict[str, Any]) -> dict[str, Any]:
     if isinstance(has_update, bool):
         out["hasUpdate"] = has_update
     return out
+
+
+_STUB_HINT = "No request was sent; do not retry this tool. Use SSH to the Docker host instead."
 
 
 def register(mcp: FastMCP) -> None:
@@ -182,10 +185,7 @@ def register(mcp: FastMCP) -> None:
         NOTE: The Arcane API does not expose a container exec endpoint.
         Use SSH to the Docker host as a workaround.
         """
-        return {
-            "error": "Arcane API does not expose a container exec endpoint. Use SSH to the Docker host as a workaround.",
-            "container": container,
-        }
+        raise ToolFailure("Arcane API does not expose a container exec endpoint.", hint=_STUB_HINT)
 
     @tool(mcp)
     async def get_container_logs(container: Container, tail: int = 100, env_id: str = "0", agent_token: str | None = None) -> Any:
@@ -194,10 +194,7 @@ def register(mcp: FastMCP) -> None:
         NOTE: The Arcane API only offers a log file download
         (`/logs/download`), not a JSON log endpoint. Use SSH to the Docker host.
         """
-        return {
-            "error": "Logs endpoint not available in Arcane API (only a /logs/download file). Use SSH to the Docker host as a workaround.",
-            "container": container,
-        }
+        raise ToolFailure("Logs endpoint not available in Arcane API (only a /logs/download file).", hint=_STUB_HINT)
 
     @tool(mcp)
     async def get_container_stats(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
@@ -206,10 +203,7 @@ def register(mcp: FastMCP) -> None:
         NOTE: The Arcane API does not expose a stats endpoint.
         Use SSH to the Docker host as a workaround.
         """
-        return {
-            "error": "Stats endpoint not available in Arcane API. Use SSH to the Docker host as a workaround.",
-            "container": container,
-        }
+        raise ToolFailure("Stats endpoint not available in Arcane API.", hint=_STUB_HINT)
 
     @tool(mcp)
     async def kill_container(

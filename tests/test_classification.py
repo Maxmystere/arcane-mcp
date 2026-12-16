@@ -30,7 +30,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp import safety
 from arcane_mcp.safety import TOOLS, ToolClass, annotations_for
-from tests.conftest import build_full_server, call_tool
+from tests.conftest import build_full_server, call_tool_any
 from tests.hermes_report import ACTION_TOOLS, READ_TOOLS
 from tests.test_spec_routes import NO_REQUEST_TOOLS, TOOL_SCHEMAS, _catch_all, dummy_arguments
 
@@ -194,12 +194,12 @@ async def test_row_matches_the_requests_the_tool_sends(
     httpx_mock.add_callback(_catch_all, is_reusable=True)
     spec = TOOLS[tool_name]
 
-    result = await call_tool(full_mcp, tool_name, **dummy_arguments(tool_name))
+    result, _ = await call_tool_any(full_mcp, tool_name, **dummy_arguments(tool_name))
     before_confirmation = {request.method for request in httpx_mock.get_requests()}
     proposed = isinstance(result, dict) and bool(result.get("confirmation_token"))
     if proposed:
         assert before_confirmation <= SAFE_METHODS, f"{tool_name} changed something before it was confirmed: {before_confirmation}"
-        await call_tool(full_mcp, "confirm_operation", token=result["confirmation_token"])
+        await call_tool_any(full_mcp, "confirm_operation", token=result["confirmation_token"])
     methods = {request.method for request in httpx_mock.get_requests()}
     unsafe = methods - SAFE_METHODS
 

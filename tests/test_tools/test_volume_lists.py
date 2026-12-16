@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp import budget
-from tests.conftest import call_tool
+from tests.conftest import call_tool, call_tool_error
 from tests.spec_utils import load_spec
 
 VOLUMES_ROUTE = "/agents/{id}/volumes"
@@ -220,8 +220,8 @@ async def test_sixty_compact_volumes_fit_but_detail_is_cut_with_a_hint(mcp: Any,
 @pytest.mark.parametrize("kwargs", [{"limit": 0}, {"start": -1}])
 async def test_bad_paging_is_an_error_without_a_request(mcp: Any, httpx_mock: Any, kwargs: dict[str, int]) -> None:
     for tool_name, extra in (("list_volumes", {}), ("list_volume_backups", {"name": "media_vol0"})):
-        result = await call_tool(mcp, tool_name, **extra, **kwargs)
-        assert set(result) == {"error"}
+        result = await call_tool_error(mcp, tool_name, **extra, **kwargs)
+        assert "failed: " in result
     assert httpx_mock.get_requests() == []
 
 

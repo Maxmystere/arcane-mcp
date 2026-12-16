@@ -13,7 +13,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import registries
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 
 
 @pytest.fixture
@@ -31,9 +31,9 @@ async def test_registry_tools_reject_dot_and_empty_ids(reg_mcp: FastMCP, httpx_m
     """A dot/empty registry ID is refused with an error result: no request, no confirmation token."""
     tokens_before = len(get_token_store())
     extra = {"name": "x"} if tool_name == "update_registry" else {}
-    result = await call_tool(reg_mcp, tool_name, registry_id=registry_id, **extra)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(reg_mcp, tool_name, registry_id=registry_id, **extra)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -51,8 +51,8 @@ async def test_registry_tools_reject_dot_and_empty_ids(reg_mcp: FastMCP, httpx_m
 async def test_get_registry_cannot_leave_the_registries_route(reg_mcp: FastMCP, httpx_mock: Any, registry_id: str, raw_path: bytes) -> None:
     """Before the fix: ``get_registry("../users/1")`` used to send ``GET /api/users/1``."""
     httpx_mock.add_response(status_code=404, json={"detail": "registry not found"})
-    result = await call_tool(reg_mcp, "get_registry", registry_id=registry_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(reg_mcp, "get_registry", registry_id=registry_id)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == raw_path
     assert request.url.query == b""
@@ -75,7 +75,7 @@ async def test_delete_registry_hostile_id_stays_on_registries_route_when_confirm
     assert proposal["target"] == "up/users/1"
     assert httpx_mock.get_requests() == []
 
-    await call_tool(
+    await call_tool_error(
         reg_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],

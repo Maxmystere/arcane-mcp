@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 
 
 @pytest.fixture
@@ -30,9 +30,9 @@ def ops_mcp(mcp: Any) -> Any:
 async def test_list_containers_http_error(mcp: Any, httpx_mock: Any) -> None:
     """list_containers returns error dict on HTTP error."""
     httpx_mock.add_response(status_code=500)
-    result = await call_tool(mcp, "list_containers")
-    assert "error" in result
-    assert result["status_code"] == 500
+    result = await call_tool_error(mcp, "list_containers")
+    assert "failed: " in result
+    assert "HTTP 500" in result
 
 
 # ── inspect_container ─────────────────────────────────────────────────
@@ -172,9 +172,8 @@ async def test_create_container(mcp: Any, httpx_mock: Any) -> None:
 @pytest.mark.asyncio
 async def test_exec_in_container_reports_unavailable(mcp: Any, httpx_mock: Any) -> None:
     """exec_in_container explains the API gap without issuing a request."""
-    result = await call_tool(mcp, "exec_in_container", container="c1", command="echo hello")
-    assert "does not expose a container exec endpoint" in result["error"]
-    assert result["container"] == "c1"
+    result = await call_tool_error(mcp, "exec_in_container", container="c1", command="echo hello")
+    assert "does not expose a container exec endpoint" in result and "do not retry" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -184,9 +183,8 @@ async def test_exec_in_container_reports_unavailable(mcp: Any, httpx_mock: Any) 
 @pytest.mark.asyncio
 async def test_get_container_logs_reports_unavailable(mcp: Any, httpx_mock: Any) -> None:
     """get_container_logs explains the API gap without issuing a request."""
-    result = await call_tool(mcp, "get_container_logs", container="c1")
-    assert "Use SSH" in result["error"]
-    assert result["container"] == "c1"
+    result = await call_tool_error(mcp, "get_container_logs", container="c1")
+    assert "Use SSH" in result and "do not retry" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -196,9 +194,8 @@ async def test_get_container_logs_reports_unavailable(mcp: Any, httpx_mock: Any)
 @pytest.mark.asyncio
 async def test_get_container_stats_reports_unavailable(mcp: Any, httpx_mock: Any) -> None:
     """get_container_stats explains the API gap without issuing a request."""
-    result = await call_tool(mcp, "get_container_stats", container="c1")
-    assert "Stats endpoint not available" in result["error"]
-    assert result["container"] == "c1"
+    result = await call_tool_error(mcp, "get_container_stats", container="c1")
+    assert "Stats endpoint not available" in result and "do not retry" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -310,9 +307,9 @@ CONTAINER_ID_TOOLS: dict[str, dict[str, Any]] = {
 async def test_container_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, container_id: str) -> None:
     """A dot/empty ID is refused with an error result: no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool_name, container=container_id, **CONTAINER_ID_TOOLS[tool_name])
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool_name, container=container_id, **CONTAINER_ID_TOOLS[tool_name])
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -326,8 +323,8 @@ async def test_container_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_
         ("get_container_counts", {}),
         ("create_container", {"image": "nginx", "name": "web"}),
     ):
-        result = await call_tool(mcp, tool_name, env_id=env_id, **kwargs)
-        assert set(result) == {"error"}, tool_name
+        result = await call_tool_error(mcp, tool_name, env_id=env_id, **kwargs)
+        assert "failed: " in result, tool_name
     assert httpx_mock.get_requests() == []
 
 
@@ -345,8 +342,8 @@ async def test_container_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_
 async def test_inspect_container_cannot_leave_the_containers_route(mcp: Any, httpx_mock: Any, container_id: str, raw_path: bytes) -> None:
     """Before the fix: ``inspect_container("../volumes/data")`` used to send ``GET /api/agents/0/volumes/data``."""
     httpx_mock.add_response(status_code=404, json={"detail": "container not found"})
-    result = await call_tool(mcp, "inspect_container", container=container_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "inspect_container", container=container_id)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == raw_path
     assert request.url.query == b""
@@ -366,7 +363,7 @@ async def test_start_container_keeps_action_param_separate_from_hostile_id(mcp: 
 async def test_sub_route_tool_encodes_hostile_id(mcp: Any, httpx_mock: Any) -> None:
     """The ID stays one segment when a fixed sub-route follows it."""
     httpx_mock.add_response(method="POST", status_code=404, json={"detail": "container not found"})
-    await call_tool(mcp, "redeploy_container", container="up/up/projects/p1")
+    await call_tool_error(mcp, "redeploy_container", container="up/up/projects/p1")
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == b"/api/agents/0/containers/up%2Fup%2Fprojects%2Fp1/redeploy"
 
@@ -385,8 +382,8 @@ async def test_remove_container_replays_the_encoded_path(ops_mcp: Any, httpx_moc
     assert entry is not None
     assert entry["endpoint"] == "/api/agents/0/containers/up%2Fvolumes%2Fdata"
 
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 404
+    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 404" in result
     requests = httpx_mock.get_requests()
     assert len(requests) == 1
     assert requests[0].method == "DELETE"

@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp import budget
 from arcane_mcp.tools import ports
-from tests.conftest import call_tool
+from tests.conftest import call_tool, call_tool_error
 from tests.spec_utils import load_spec
 
 
@@ -25,9 +25,9 @@ def ports_mcp() -> FastMCP:
 @pytest.mark.parametrize("env_id", ["..", ".", "", "%2e%2e"])
 async def test_list_ports_rejects_dot_and_empty_env_id(ports_mcp: FastMCP, httpx_mock: Any, env_id: str) -> None:
     """A dot/empty environment ID is refused with an error result and no request."""
-    result = await call_tool(ports_mcp, "list_ports", env_id=env_id)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(ports_mcp, "list_ports", env_id=env_id)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -44,8 +44,8 @@ async def test_list_ports_rejects_dot_and_empty_env_id(ports_mcp: FastMCP, httpx
 async def test_list_ports_cannot_leave_the_ports_route(ports_mcp: FastMCP, httpx_mock: Any, env_id: str, raw_path: bytes) -> None:
     """Before the fix: ``list_ports(env_id="../../api/users")`` used to send ``GET /api/api/users/ports``."""
     httpx_mock.add_response(status_code=404, json={"detail": "environment not found"})
-    result = await call_tool(ports_mcp, "list_ports", env_id=env_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(ports_mcp, "list_ports", env_id=env_id)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path.split(b"?")[0] == raw_path
 

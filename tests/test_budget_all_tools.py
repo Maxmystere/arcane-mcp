@@ -27,6 +27,7 @@ from typing import Any
 import httpx
 import pytest
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 
 from arcane_mcp import budget
 from tests import payloads
@@ -95,13 +96,24 @@ class OversizedArcane:
         return httpx.Response(200, content=content, headers={"content-type": "application/json"})
 
 
-async def _text(server: FastMCP, tool_name: str, arguments: dict[str, Any]) -> str:
-    """The text block the client receives; ``""`` when the tool returned nothing (an empty list)."""
-    result = await server.call_tool(tool_name, arguments)
+class Reply(str):
+    """The text a client receives for one call; ``is_error`` marks an MCP error (plain text, not JSON)."""
+
+    is_error = False
+
+
+async def _text(server: FastMCP, tool_name: str, arguments: dict[str, Any]) -> Reply:
+    """The text block the client receives — a result or an MCP error; ``""`` when the tool returned nothing."""
+    try:
+        result = await server.call_tool(tool_name, arguments)
+    except ToolError as exc:
+        reply = Reply(str(exc))
+        reply.is_error = True
+        return reply
     if not result.content:
-        return ""
+        return Reply("")
     assert len(result.content) == 1 and hasattr(result.content[0], "text")
-    return str(result.content[0].text)
+    return Reply(result.content[0].text)
 
 
 def _arguments(tool_name: str, **overrides: Any) -> dict[str, Any]:
@@ -114,10 +126,10 @@ def _arguments(tool_name: str, **overrides: Any) -> dict[str, Any]:
     return args
 
 
-async def _drive(server: FastMCP, tool_name: str, **overrides: Any) -> list[str]:
-    """Call the tool (and confirm a proposal); the text of every result."""
+async def _drive(server: FastMCP, tool_name: str, **overrides: Any) -> list[Reply]:
+    """Call the tool (and confirm a proposal); the text of every result or error."""
     texts = [await _text(server, tool_name, _arguments(tool_name, **overrides))]
-    first = json.loads(texts[0]) if texts[0] else None
+    first = json.loads(texts[0]) if texts[0] and not texts[0].is_error else None
     if isinstance(first, dict) and first.get("confirmation_token"):
         texts.append(await _text(server, "confirm_operation", {"token": first["confirmation_token"]}))
     return texts
@@ -143,7 +155,7 @@ async def test_no_tool_result_exceeds_the_budget(tool_name: str, mode: str, full
             assert len(text) <= budget.DEFAULT_MAX_RESPONSE_CHARS, (
                 f"{tool_name} ({mode}, {overrides}) returned {len(text)} chars after Arcane sent {arcane.sent}: {text[:300]}"
             )
-            if text:
+            if text and not text.is_error:
                 json.loads(text)  # still one valid JSON document
 
 

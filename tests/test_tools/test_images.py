@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 
 
 @pytest.fixture
@@ -228,17 +228,17 @@ IMAGE_ID_TOOLS = [
 async def test_image_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, arg: str, image_id: str) -> None:
     """A dot/empty image ID is refused with an error result: no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool_name, **{arg: image_id})
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool_name, **{arg: image_id})
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
 
 @pytest.mark.asyncio
 async def test_tag_image_rejects_dot_source(mcp: Any, httpx_mock: Any) -> None:
-    result = await call_tool(mcp, "tag_image", source="..", target="repo/x")
-    assert set(result) == {"error"}
+    result = await call_tool_error(mcp, "tag_image", source="..", target="repo/x")
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
 
 
@@ -248,10 +248,10 @@ async def test_image_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id: 
     """``env_id`` is a path segment too, including for the gated prune."""
     tokens_before = len(get_token_store())
     for tool_name in ("list_images", "get_image_counts", "check_all_image_updates", "get_image_update_summary"):
-        result = await call_tool(mcp, tool_name, env_id=env_id)
-        assert set(result) == {"error"}, tool_name
-    result = await call_tool(mcp, "prune_images", env_id=env_id, dry_run=False)
-    assert set(result) == {"error"}
+        result = await call_tool_error(mcp, tool_name, env_id=env_id)
+        assert "failed: " in result, tool_name
+    result = await call_tool_error(mcp, "prune_images", env_id=env_id, dry_run=False)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
     assert len(get_token_store()) == tokens_before
 
@@ -269,8 +269,8 @@ async def test_image_tools_reject_dot_env_id(mcp: Any, httpx_mock: Any, env_id: 
 async def test_inspect_image_cannot_leave_the_images_route(mcp: Any, httpx_mock: Any, image_id: str, raw_path: bytes) -> None:
     """Before the fix: ``inspect_image("../containers/abc")`` used to send ``GET /api/agents/0/containers/abc``."""
     httpx_mock.add_response(status_code=404, json={"detail": "image not found"})
-    result = await call_tool(mcp, "inspect_image", image_id=image_id)
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "inspect_image", image_id=image_id)
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == raw_path
     assert request.url.query == b""
@@ -284,7 +284,7 @@ async def test_remove_image_hostile_id_stays_on_images_route_when_confirmed(ops_
     assert proposal["target"] == "up/containers/abc"
     assert httpx_mock.get_requests() == []
 
-    await call_tool(
+    await call_tool_error(
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],

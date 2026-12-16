@@ -50,6 +50,7 @@ from typing import Any, Literal
 import mcp.types as mt
 import pydantic_core
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 
@@ -590,6 +591,20 @@ def fit_to_budget(result: Any, *, max_chars: int | None = None, hint: str | None
     return work
 
 
+def fit_error_text(text: str, limit: int | None = None) -> str:
+    """Bound the text of an MCP error: at most ``limit`` characters and at most the response budget.
+
+    An error is text only, so it cannot carry a ``truncated`` flag; the cut is
+    marked inside the text (head and tail are kept).
+    """
+    budget = max_response_chars()
+    bound = min(value for value in (limit, budget if budget > 0 else None, len(text)) if value is not None)
+    if len(text) <= bound:
+        return text
+    marker_room = len(f"...[{len(text)} chars truncated]...")
+    return _shorten(text, max(bound - marker_room, 0))[:bound]
+
+
 # ── FastMCP middleware (covers tools without @handle_api_errors) ───────
 
 
@@ -625,7 +640,15 @@ class ResponseBudgetMiddleware(Middleware):
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        result = await call_next(context)
+        try:
+            result = await call_next(context)
+        except ToolError as exc:
+            # An MCP error is text; it must not exceed the budget either.
+            text = str(exc)
+            fitted = fit_error_text(text)
+            if fitted == text:
+                raise
+            raise ToolError(fitted) from exc
         limited: ToolResult = limit_tool_result(result)
         return limited
 

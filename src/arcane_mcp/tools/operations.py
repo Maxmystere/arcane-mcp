@@ -5,11 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import httpx
 from fastmcp import Context, FastMCP
 
 from ..budget import fit_to_budget
-from ..client import api_request, error_result, multipart_fields
+from ..client import ToolFailure, api_request, describe_failure, multipart_fields
 from ..resolve import clear_cache
 from ..safety import (
     compute_resource_hash,
@@ -53,12 +52,10 @@ def register(mcp: FastMCP) -> None:
         # Validate token
         entry = token_store.consume(token, operation_hash=operation_hash)
         if entry is None:
-            return {
-                "error": "Invalid or expired confirmation token. "
-                "If operation_hash was provided, it may not match. "
-                "Tokens expire after 120 seconds. "
-                "Request a new token by calling the destructive tool again.",
-            }
+            raise ToolFailure(
+                "Invalid or expired confirmation token; nothing was executed.",
+                hint="Tokens expire after 120 seconds and work once. Call the original tool again for a new one.",
+            )
 
         audit_log.log_approved(
             token=token,
@@ -135,10 +132,8 @@ def register(mcp: FastMCP) -> None:
                 )
         except Exception as e:
             clear_cache()  # the request may have been applied before it failed
-            if isinstance(e, httpx.HTTPStatusError):
-                error = f"HTTP {e.response.status_code}: {e.response.text}"
-            else:
-                error = str(e)
+            failure = describe_failure(e)
+            error = failure.message
             audit_log.log_result(
                 token=token,
                 action=entry["action"],
@@ -147,7 +142,7 @@ def register(mcp: FastMCP) -> None:
                 success=False,
                 error=error,
             )
-            return fit_to_budget(error_result(e))
+            raise failure.with_prefix(f"{entry['action']} failed: ") from e
 
         # Whatever just ran may have renamed, removed or created a project:
         # a name resolved before it (even between proposal and confirmation)
@@ -199,11 +194,7 @@ def register(mcp: FastMCP) -> None:
         """
         entry = token_store.peek(token)
         if entry is None:
-            return {
-                "error": "Token not found or expired.",
-                "token": token,
-                "valid": False,
-            }
+            return {"valid": False, "note": "Token not found or expired."}
         return {
             "token": token,
             "valid": True,

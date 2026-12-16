@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, register_operations
+from tests.conftest import call_tool, call_tool_error, register_operations
 
 BASE = "http://localhost:3552/api/agents/0/volumes"
 
@@ -345,14 +345,10 @@ async def test_read_volume_file_uses_workspace_file(mcp: Any, httpx_mock: Any) -
     ],
 )
 async def test_workspace_writes_unsupported_send_no_request(mcp: Any, httpx_mock: Any, tool: str, kwargs: dict[str, Any]) -> None:
-    """The v3 workspace-manifest writes answer 'not supported' without HTTP."""
-    result = await call_tool(mcp, tool, **kwargs)
-    assert result["error"] == "not_supported"
-    assert result["supported"] is False
-    assert result["action"] == tool
-    assert "manifest" in result["reason"]
-    assert "warning" in result
-    assert "confirmation_token" not in result
+    """The v3 workspace-manifest writes fail with 'not supported' without HTTP."""
+    result = await call_tool_error(mcp, tool, **kwargs)
+    assert result.startswith(f"{tool} failed: {tool} is not supported (volume:data-vol:")
+    assert "manifest" in result and "No request was sent; do not retry" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -390,9 +386,9 @@ async def test_remove_volume_traversal_cannot_reach_containers_route(ops_mcp: An
     (sent as ``%20..%2Fcontainers%2Fabc``) took the same route and is refused too.
     """
     tokens_before = len(get_token_store())
-    result = await call_tool(ops_mcp, "remove_volume", name=name, force=force)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(ops_mcp, "remove_volume", name=name, force=force)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert len(get_token_store()) == tokens_before
     assert httpx_mock.get_requests() == []
 
@@ -407,8 +403,8 @@ async def test_remove_volume_replays_the_encoded_path(ops_mcp: Any, httpx_mock: 
     assert entry is not None
     assert entry["endpoint"] == "/api/agents/0/volumes/up%2Fcontainers%2Fabc"
 
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result["status_code"] == 404
+    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 404" in result
     request = httpx_mock.get_requests()[0]
     assert request.method == "DELETE"
     assert request.url.raw_path == b"/api/agents/0/volumes/up%2Fcontainers%2Fabc?force=false"
@@ -420,9 +416,9 @@ async def test_remove_volume_replays_the_encoded_path(ops_mcp: Any, httpx_mock: 
 async def test_remove_volume_rejects_dot_and_empty_names(mcp: Any, httpx_mock: Any, name: str) -> None:
     """Dot/empty names are refused: error result, no token, no request."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, "remove_volume", name=name)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, "remove_volume", name=name)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert len(get_token_store()) == tokens_before
     assert httpx_mock.get_requests() == []
 
@@ -438,8 +434,9 @@ async def test_remove_volume_rejects_dot_and_empty_names(mcp: Any, httpx_mock: A
 )
 async def test_inspect_volume_encodes_name(mcp: Any, httpx_mock: Any, name: str, raw_path: bytes) -> None:
     httpx_mock.add_response(status_code=404, json={"detail": "volume not found"})
-    await call_tool(mcp, "inspect_volume", name=name)
+    error = await call_tool_error(mcp, "inspect_volume", name=name)
     assert httpx_mock.get_requests()[0].url.raw_path == raw_path
+    assert f"GET {raw_path.decode()} failed: HTTP 404" in error  # the text shows the path as it was sent
 
 
 @pytest.mark.asyncio
@@ -472,8 +469,8 @@ async def test_restore_volume_backup_encodes_both_segments(ops_mcp: Any, httpx_m
 async def test_volume_tools_reject_dot_segments(mcp: Any, httpx_mock: Any, tool: str, kwargs: dict[str, Any]) -> None:
     """Every volume tool that builds a path refuses ``..``: error result, no token, no request."""
     tokens_before = len(get_token_store())
-    result = await call_tool(mcp, tool, **kwargs)
-    assert set(result) == {"error"}
-    assert "Invalid path segment" in result["error"]
+    result = await call_tool_error(mcp, tool, **kwargs)
+    assert "failed: " in result
+    assert "Invalid path segment" in result
     assert len(get_token_store()) == tokens_before
     assert httpx_mock.get_requests() == []

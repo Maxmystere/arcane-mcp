@@ -42,7 +42,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from .client import STREAM_INCOMPLETE, agent_path, try_api_request
+from .client import STREAM_INCOMPLETE, ToolFailure, agent_path, try_api_request
 from .listing import clip, nested, short_id
 from .safety import register_executor, report_progress
 
@@ -208,10 +208,10 @@ async def _snapshot(project_id: str, env_id: str, agent_token: str | None) -> tu
     problems: list[str] = []
     runtime_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "runtime"), agent_token=agent_token)
     if error is not None:
-        problems.append(f"could not read project runtime: {clip(error.get('error'), 200)}")
+        problems.append(f"could not read project runtime: {clip(error.message, 200)}")
     updates_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "updates"), agent_token=agent_token)
     if error is not None:
-        problems.append(f"could not read project update info: {clip(error.get('error'), 200)}")
+        problems.append(f"could not read project update info: {clip(error.message, 200)}")
     runtime, updates = _data(runtime_body), _data(updates_body)
     has_update = nested(updates, "updateInfo", "hasUpdate")
     return (
@@ -225,16 +225,22 @@ async def _snapshot(project_id: str, env_id: str, agent_token: str | None) -> tu
     )
 
 
-def _stream_step(body: Any, error: dict[str, Any] | None) -> dict[str, Any]:
-    """Summarise one streamed action (pull / redeploy): success, activity, trimmed log tail."""
-    if error is not None:
-        step: dict[str, Any] = {"success": False, "error": clip(error.get("error"), 300)}
-        if "status_code" in error:
-            step["status_code"] = error["status_code"]
-        if error.get("detail"):
-            step["detail"] = clip(str(error["detail"]), 300)
+def _stream_step(body: Any, error: ToolFailure | None) -> dict[str, Any]:
+    """Summarise one streamed action (pull / redeploy): success, activity, trimmed log tail.
+
+    ``api_request(stream=True)`` raises for a stream that reported an error or
+    was cut off; that failure carries the parsed stream (``error.result``), so
+    the summary keeps its log tail.  A failure without one is an HTTP or
+    transport error: the step never produced a stream.
+    """
+    if error is not None and error.result is None:
+        step: dict[str, Any] = {"success": False, "error": clip(error.message, 300)}
+        if error.status_code is not None:
+            step["status_code"] = error.status_code
         return step
-    result = body if isinstance(body, Mapping) else {}
+    result = (error.result if error is not None else body) or {}
+    if not isinstance(result, Mapping):
+        result = {}
     logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
     # Arcane ends a stream with {"done": true} or {"error": ...}.  Anything
     # else (cut connection, empty body, a proxy's HTML page with status 200)

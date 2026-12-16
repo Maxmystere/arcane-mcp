@@ -32,7 +32,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp import budget
 from tests import payloads
-from tests.conftest import PROJECT_ID, call_tool
+from tests.conftest import PROJECT_ID, call_tool, call_tool_error
 from tests.spec_utils import load_spec
 from tests.test_tools.test_update_project_images import NEW_DIGEST, OLD_DIGEST, FakeArcane
 
@@ -167,8 +167,8 @@ async def test_a_compose_style_name_is_suggested_never_guessed(full_mcp: FastMCP
     assert "sync-in" in [row["name"] for row in result["suggestions"]]
     assert chars(result) < 2000
 
-    refused = await call_tool(full_mcp, "pull_project_images", project="ar-sync-in")
-    assert "error" in refused and "sync-in" in json.dumps(refused["candidates"])
+    refused = await call_tool_error(full_mcp, "pull_project_images", project="ar-sync-in")
+    assert "No project matches 'ar-sync-in'" in refused and "Candidates: sync-in (id " in refused
     assert not [request for request in arcane.requests if request.method != "GET"]
 
 

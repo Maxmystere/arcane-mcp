@@ -25,7 +25,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request
+from ..client import ToolFailure, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
 from ..safety import propose_operation, sensitive_result, tool
 
@@ -81,17 +81,12 @@ def _backup_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _unsupported_workspace_write(action: str, target: str, alternative: str) -> dict[str, Any]:
-    """Uniform 'not supported on v3' answer. Sends no HTTP request and mints no token."""
-    return {
-        "error": "not_supported",
-        "supported": False,
-        "action": action,
-        "target": target,
-        "reason": _WORKSPACE_WRITE_REASON,
-        "alternative": alternative,
-        "warning": "No request was sent. Do not retry this tool expecting a different result.",
-    }
+def _unsupported_workspace_write(action: str, target: str, alternative: str) -> ToolFailure:
+    """Uniform 'not supported on v3' failure. Sends no HTTP request and creates no proposal."""
+    return ToolFailure(
+        f"{action} is not supported ({target}). {_WORKSPACE_WRITE_REASON}",
+        hint=f"No request was sent; do not retry this tool. {alternative}",
+    )
 
 
 def register(mcp: FastMCP) -> None:
@@ -347,7 +342,7 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Not supported on Arcane v3: directory creation needs a workspace manifest."""
-        return _unsupported_workspace_write(
+        raise _unsupported_workspace_write(
             action="create_volume_directory",
             target=f"volume:{name}:{path}",
             alternative=(
@@ -365,7 +360,7 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Not supported on Arcane v3: uploads need a workspace manifest plus file parts."""
-        return _unsupported_workspace_write(
+        raise _unsupported_workspace_write(
             action="upload_to_volume",
             target=f"volume:{name}:{path}",
             alternative=(
@@ -382,7 +377,7 @@ def register(mcp: FastMCP) -> None:
         agent_token: str | None = None,
     ) -> Any:
         """Not supported on Arcane v3: file deletion needs a workspace manifest entry."""
-        return _unsupported_workspace_write(
+        raise _unsupported_workspace_write(
             action="delete_volume_file",
             target=f"volume:{name}:{path}",
             alternative=(

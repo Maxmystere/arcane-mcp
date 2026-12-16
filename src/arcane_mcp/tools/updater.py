@@ -111,7 +111,7 @@ def register(mcp: FastMCP) -> None:
             if cron:
                 schedule["cron"] = cron
         else:
-            notes.append(f"Could not read the job schedules: {clip(schedules_error.get('error'), 200)}")
+            notes.append(f"Could not read the job schedules: {clip(schedules_error.message, 200)}")
         if jobs_error is None:
             job = _find_job(_unwrap(jobs).get("jobs"), AUTO_UPDATE_JOB)
             if job is None:
@@ -120,7 +120,7 @@ def register(mcp: FastMCP) -> None:
                 schedule["job"] = _job_summary(job)
                 schedule.setdefault("cron", job.get("schedule"))
         else:
-            notes.append(f"Could not read the scheduler jobs: {clip(jobs_error.get('error'), 200)}")
+            notes.append(f"Could not read the scheduler jobs: {clip(jobs_error.message, 200)}")
 
         result["schedule"] = schedule or None
         if not schedule:

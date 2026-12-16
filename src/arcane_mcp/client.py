@@ -26,8 +26,9 @@ from urllib.parse import quote, unquote
 
 import httpx
 from dotenv import load_dotenv
+from fastmcp.exceptions import ToolError
 
-from .budget import fit_to_budget
+from .budget import fit_error_text, fit_to_budget
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +62,14 @@ def get_client() -> httpx.AsyncClient | None:
     return _client
 
 
+class NotConfiguredError(RuntimeError):
+    """``ARCANE_BASE_URL`` / ``ARCANE_API_KEY`` are missing; no request can be sent."""
+
+
 def require_client() -> httpx.AsyncClient:
     client = get_client()
     if client is None:
-        raise RuntimeError("ARCANE_BASE_URL and ARCANE_API_KEY must be set (and loaded) to use MCP tools.")
+        raise NotConfiguredError("The Arcane client is not configured: ARCANE_BASE_URL and ARCANE_API_KEY are not both set.")
     return client
 
 
@@ -83,7 +88,7 @@ class InvalidPathError(ValueError):
     """A value cannot be used as (part of) an Arcane API path.
 
     Raised *before* any HTTP request is made.  :func:`handle_api_errors` turns
-    it into an ``{"error": ...}`` tool result.
+    it into an MCP error.
     """
 
 
@@ -300,17 +305,19 @@ async def api_request(
     ------
     InvalidPathError
         ``path`` is malformed; no request was made.
-    RuntimeError
+    NotConfiguredError
         The client is not configured.
     httpx.HTTPStatusError
         Arcane answered 4xx/5xx (not raised when ``raw=True``).
     httpx.HTTPError, ValueError
         Transport failure, or a 2xx body that is not JSON.
+    ToolFailure
+        ``stream=True`` and the action stream reported an error or ended
+        without ``{"done": true}``; ``failure.result`` is the parsed stream.
 
-    Tools do not catch these themselves: decorate the tool with
-    :func:`handle_api_errors`, which converts them into the
-    ``{"error", "status_code", "detail"}`` result shape (or call
-    :func:`error_result` where extra work is needed on failure).
+    Tools do not catch these: ``@tool(mcp)`` (:func:`handle_api_errors`) turns
+    each into an MCP error with a short text.  The request is sent **once** —
+    nothing here retries, because a repeated POST / DELETE can apply twice.
     """
     _check_request_path(path)
     client = require_client()
@@ -326,65 +333,253 @@ async def api_request(
         return resp
     resp.raise_for_status()
     if stream:
-        return parse_stream_response(resp)
+        result = parse_stream_response(resp)
+        if not result.get("success"):
+            raise stream_failure(method.upper(), path, result)
+        return result
     return resp.json()
 
 
-class ToolResultError(Exception):
-    """An expected failure that already knows the tool result it should become.
+_STREAM_TAIL_LINES = 5
 
-    Raised by helpers below the tool function (project resolution, argument
-    checks) so that the tool stops *before* sending anything else;
-    :func:`error_result` returns ``result`` unchanged.  ``result`` must contain
-    an ``"error"`` key.
+
+def stream_failure(method: str, path: str, result: Mapping[str, Any]) -> ToolFailure:
+    """The failure for an action stream that reported an error or was cut off (see :func:`parse_stream_response`)."""
+    logs = [str(line) for line in result.get("logs") or [] if str(line).strip()]
+    tail = " | ".join(_clip(line, 160) for line in logs[-_STREAM_TAIL_LINES:])
+    activity = f" Activity {result['activityId']}." if result.get("activityId") else ""
+    if result.get("incomplete"):
+        message = f"{method} {path}: {STREAM_INCOMPLETE}{activity}"
+        hint = None
+    else:
+        reason = _clip(str(result.get("error") or "no reason given"), 300)
+        message = f"{method} {path}: Arcane reported that the action failed: {reason}.{activity}"
+        hint = "The action ran and did not complete; do not assume a partial result. get_activity shows the full log."
+    if tail:
+        message += f" Last log lines: {tail}"
+    return ToolFailure(message, hint=hint, result=result)
+
+
+# ── Failures ──
+
+#: Longest error text a tool call returns (also bounded by the response budget).
+MAX_ERROR_CHARS = 1500
+_MAX_UPSTREAM_TEXT = 300
+_MAX_FIELD_ERRORS = 5
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
+class ToolFailure(ToolError):  # noqa: N818 — a failed call, named for what the client sees
+    """A failed tool call: becomes an MCP error result (``isError: true``) with a short text.
+
+    FastMCP passes a :class:`fastmcp.exceptions.ToolError` through unchanged;
+    the MCP layer turns it into ``CallToolResult(isError=True, content=[text])``.
+    ``str(failure)`` is that text: the message, the candidates (project
+    resolution) and one hint line.  The parts stay available as attributes for
+    callers that decide on them (``status_code == 404``).
+
+    Raise it from helpers below the tool function (project resolution,
+    argument checks) so the tool stops *before* it sends anything else.
+
+    Parameters
+    ----------
+    message:
+        What failed, in one or two sentences.
+    status_code:
+        The HTTP status Arcane answered with, if any.
+    hint:
+        One line telling the model what to do next.
+    candidates:
+        Compact records to choose from (``[{id, name, ...}]``).
+    result:
+        The partial result of the failed step (a stream's parsed log), for
+        workflows that report on it; never sent to the client by itself.
     """
 
-    def __init__(self, result: Mapping[str, Any]) -> None:
-        super().__init__(str(result.get("error", "tool error")))
-        self.result: dict[str, Any] = dict(result)
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        hint: str | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+        result: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.message = message
+        self.status_code = status_code
+        self.hint = hint
+        self.candidates: list[dict[str, Any]] = list(candidates or [])
+        self.result: dict[str, Any] | None = dict(result) if result is not None else None
+        #: ``"<tool> failed: "`` — set once by :func:`handle_api_errors`.
+        self.prefix = ""
+        super().__init__(message)
+
+    def __str__(self) -> str:
+        """The error text: ``<prefix><message> Candidates: ... Hint: ...``, at most :data:`MAX_ERROR_CHARS`."""
+        parts = [self.prefix + self.message.strip()]
+        if self.candidates:
+            parts.append("Candidates: " + "; ".join(_candidate_text(c) for c in self.candidates) + ".")
+        if self.hint:
+            parts.append("Hint: " + self.hint.strip())
+        return fit_error_text(" ".join(parts), MAX_ERROR_CHARS)
+
+    def with_prefix(self, prefix: str) -> ToolFailure:
+        """Name the tool that failed (kept if a prefix is already set); returns ``self``."""
+        if not self.prefix:
+            self.prefix = prefix
+        return self
 
 
-def error_result(exc: Exception) -> dict[str, Any]:
-    """Convert an exception from :func:`api_request` (or path building) into a tool result.
+def _candidate_text(candidate: Mapping[str, Any]) -> str:
+    """``name (id <id>, <status>)`` — enough to pick one and call again."""
+    name = candidate.get("name") or candidate.get("id") or "?"
+    details = [f"id {candidate['id']}"] if candidate.get("id") and candidate.get("name") else []
+    details += [str(candidate[key]) for key in ("status",) if candidate.get(key)]
+    details += [f"{key} {candidate[key]}" for key in ("composeName", "dirName", "discoveredRef") if candidate.get(key)]
+    return f"{name} ({', '.join(details)})" if details else str(name)
 
-    * :class:`ToolResultError` -> its ``result`` (``{"error": ..., ...}``)
-    * HTTP 4xx/5xx -> ``{"error": <httpx's message without its documentation link>, "status_code": int, "detail": <body text>}``
-    * anything else -> ``{"error": str(exc)}``
+
+#: One line per HTTP status: what the model should do next.
+STATUS_HINTS: dict[int, str] = {
+    400: "Arcane rejected the arguments; correct them as the message says. Retrying unchanged will fail again.",
+    401: "Arcane did not accept the API key; ARCANE_API_KEY in the server's environment is wrong or revoked. Retrying will not help.",
+    403: "The API key is not allowed to do this (role or environment access). Retrying will not help.",
+    404: "No such resource or route in this environment: check the ID or name with the matching list_* tool "
+    "(find_project for projects) and check env_id.",
+    409: "This conflicts with the resource's current state (already running, in use, name taken); inspect the resource, then decide.",
+    422: "Arcane rejected the arguments; correct the fields named in the message. Retrying unchanged will fail again.",
+    429: "Arcane is rate limiting; wait before calling again.",
+}
+_HINT_5XX = (
+    "Arcane or Docker failed on its side. For a read, retry later; after a change, check the resource's state "
+    "(inspect / list_activities) before repeating it."
+)
+_HINT_UNKNOWN_OUTCOME = "The request may have been applied anyway: check the resource's state before repeating it."
+
+
+def _upstream_text(resp: httpx.Response) -> str:
+    """Arcane's own error text from a failed response, short.
+
+    Arcane (Huma) answers RFC 9457 problem documents — ``{"title", "status",
+    "detail", "errors": [{"message", "location", "value"}]}`` — and its
+    handlers ``{"success": false, "error": "..."}``; anything else (a proxy's
+    HTML page) is quoted as text.
     """
-    if isinstance(exc, ToolResultError):
-        return dict(exc.result)
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return _clip(resp.text, _MAX_UPSTREAM_TEXT)
+    data = body.get("data")
+    nested_message = data.get("message") if isinstance(data, dict) else None
+    main = next(
+        (str(body[key]) for key in ("detail", "error", "message", "title") if isinstance(body.get(key), str) and body[key].strip()),
+        str(nested_message) if isinstance(nested_message, str) else "",
+    )
+    fields: list[str] = []
+    errors = body.get("errors")
+    for item in errors[:_MAX_FIELD_ERRORS] if isinstance(errors, list) else []:
+        if isinstance(item, dict) and item.get("message"):
+            where = f"{item['location']}: " if item.get("location") else ""
+            fields.append(f"{where}{item['message']}")
+        elif isinstance(item, str):
+            fields.append(item)
+    text = main
+    if fields:
+        text = f"{main} ({'; '.join(fields)})" if main else "; ".join(fields)
+    return _clip(text or resp.text, _MAX_UPSTREAM_TEXT)
+
+
+def _request_label(exc: httpx.HTTPError) -> tuple[str, str]:
+    """``("POST", "/api/agents/0/...")`` of the request behind ``exc`` — path only, never the query or a header."""
+    try:
+        request = exc.request
+    except RuntimeError:
+        return "", "the request"
+    # raw_path is what was sent (still percent-encoded); the query string is cut off.
+    return request.method, _clip(request.url.raw_path.split(b"?", 1)[0].decode("ascii", "replace"), 200)
+
+
+def describe_failure(exc: BaseException) -> ToolFailure:
+    """Turn anything a tool can raise into a :class:`ToolFailure`.
+
+    * :class:`ToolFailure` -> itself;
+    * HTTP 4xx/5xx -> ``"<METHOD> <path> failed: HTTP <status>: <Arcane's error text>"`` plus the hint for that status;
+    * timeout / connection / other transport error -> what was attempted and
+      whether the request can have been applied (a change is **never** retried
+      here: the model is told to look first);
+    * :class:`NotConfiguredError`, :class:`InvalidPathError`, ``ValueError``
+      (argument checks) -> their message;
+    * anything else -> ``"<ExceptionType>: <message>"``.
+
+    Nothing from request headers or the query string goes into the text.
+    """
+    if isinstance(exc, ToolFailure):
+        return exc
     if isinstance(exc, httpx.HTTPStatusError):
         resp = exc.response
-        logger.warning("HTTP %s on %s: %s", resp.status_code, exc.request.url.raw_path.decode("ascii", "replace"), resp.text)
-        # httpx appends "\nFor more information check: https://developer.mozilla.org/..." — noise for an agent.
-        message = str(exc).split("\nFor more information check:", 1)[0]
-        return {"error": message, "status_code": resp.status_code, "detail": resp.text}
+        method, path = _request_label(exc)
+        logger.warning("HTTP %s on %s %s: %s", resp.status_code, method, path, _clip(resp.text, 500))
+        upstream = _upstream_text(resp)
+        message = f"{method} {path} failed: HTTP {resp.status_code}" + (f": {upstream}" if upstream else f" {resp.reason_phrase}".rstrip())
+        hint = STATUS_HINTS.get(resp.status_code) or (_HINT_5XX if resp.status_code >= 500 else None)
+        return ToolFailure(message + ("" if message.endswith(".") else "."), status_code=resp.status_code, hint=hint)
+    if isinstance(exc, httpx.HTTPError):
+        method, path = _request_label(exc)
+        changes = method not in ("", "GET", "HEAD")
+        logger.warning("%s on %s %s: %s", type(exc).__name__, method, path, exc)
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            return ToolFailure(
+                f"{method} {path} failed: could not connect to Arcane ({type(exc).__name__}); nothing was sent.",
+                hint="Check that Arcane is running and that ARCANE_BASE_URL in the server's environment points at it.",
+            )
+        if isinstance(exc, httpx.TimeoutException):
+            return ToolFailure(
+                f"{method} {path} timed out ({type(exc).__name__}): Arcane did not answer in time.",
+                hint=_HINT_UNKNOWN_OUTCOME
+                if changes
+                else "Retry, narrow the request, or raise ARCANE_HTTP_TIMEOUT (seconds) in the server's environment.",
+            )
+        return ToolFailure(
+            f"{method} {path} failed: {type(exc).__name__}: {_clip(str(exc), _MAX_UPSTREAM_TEXT)}.",
+            hint=_HINT_UNKNOWN_OUTCOME if changes else "Check the connection to Arcane (ARCANE_BASE_URL), then retry.",
+        )
+    if isinstance(exc, NotConfiguredError):
+        return ToolFailure(str(exc), hint="Set ARCANE_BASE_URL and ARCANE_API_KEY in the MCP server's environment and restart it.")
     if isinstance(exc, InvalidPathError):
         logger.warning("Refused request: %s", exc)
-        return {"error": str(exc)}
+        return ToolFailure(str(exc), hint="Nothing was sent. Pass the ID or name exactly as a list tool shows it.")
+    if isinstance(exc, json.JSONDecodeError):
+        return ToolFailure(
+            "Arcane answered with a body that is not JSON.",
+            hint="Check that ARCANE_BASE_URL points at the Arcane API and not at a proxy or login page.",
+        )
+    if isinstance(exc, ValueError):
+        return ToolFailure(_clip(str(exc), MAX_ERROR_CHARS) or type(exc).__name__)
     logger.error("Unexpected error: %s", exc, exc_info=exc)
-    return {"error": str(exc)}
+    return ToolFailure(f"{type(exc).__name__}: {_clip(str(exc), _MAX_UPSTREAM_TEXT)}")
 
 
 def handle_api_errors(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
-    """Decorator for tool functions: return :func:`error_result` instead of raising.
+    """Wrap a tool function: bounded results, and failures as MCP errors.
 
-    Apply it directly under ``@mcp.tool()``::
+    Applied by :func:`arcane_mcp.safety.tool` — tool modules do not use it
+    directly.  It covers the whole tool body:
 
-        @mcp.tool()
-        @handle_api_errors
-        async def get_project(project_id: str, env_id: str = "0") -> Any:
-            return await api_request("GET", agent_path(env_id, "projects", project_id))
+    * a result passes through :func:`arcane_mcp.budget.fit_to_budget`, so no
+      tool returns more than ``ARCANE_MCP_MAX_RESPONSE_CHARS`` characters;
+    * **any** exception — a rejected path segment, a missing configuration, an
+      HTTP error status, a transport failure, a failed stream, an unresolved
+      project — is re-raised as a :class:`ToolFailure` whose text starts with
+      ``"<tool> failed: "``.  The client receives ``isError: true`` and that
+      text, never a result that merely contains an ``error`` key.
 
-    It covers the whole tool body, so a rejected path segment
-    (:class:`InvalidPathError`), a missing configuration, an HTTP error status
-    and a transport failure all come back to the agent as an ``{"error": ...}``
-    result.  ``functools.wraps`` keeps the signature FastMCP derives the tool
-    schema from.
-
-    The result — success or error — then passes through
-    :func:`arcane_mcp.budget.fit_to_budget`, so no decorated tool can return
-    more than ``ARCANE_MCP_MAX_RESPONSE_CHARS`` characters.
+    ``functools.wraps`` keeps the signature FastMCP derives the tool schema from.
     """
 
     @functools.wraps(fn)
@@ -392,24 +587,25 @@ def handle_api_errors(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitabl
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
-            result = error_result(exc)
+            raise describe_failure(exc).with_prefix(f"{fn.__name__} failed: ") from exc
         return fit_to_budget(result)
 
     return wrapper
 
 
-async def try_api_request(method: str, path: str, **kwargs: Any) -> tuple[Any, dict[str, Any] | None]:
-    """:func:`api_request` for an *optional* step: ``(body, None)`` or ``(None, error result)``.
+async def try_api_request(method: str, path: str, **kwargs: Any) -> tuple[Any, ToolFailure | None]:
+    """:func:`api_request` for an *optional* step: ``(body, None)`` or ``(None, failure)``.
 
     For tools that enrich a result with a second call and must say so when
     that call fails instead of failing as a whole (``get_updater_status``'s
-    schedule lookup).  Tool modules contain no ``try`` blocks; this is the
-    sanctioned way to tolerate a failure.
+    schedule lookup), and for workflows that report each step.  Tool modules
+    contain no ``try`` blocks; this is the sanctioned way to tolerate a failure.
+    ``failure.message`` / ``.status_code`` / ``.result`` describe it.
     """
     try:
         return await api_request(method, path, **kwargs), None
     except Exception as exc:
-        return None, error_result(exc)
+        return None, describe_failure(exc)
 
 
 #: ``error`` of a stream result that ended without ``{"done": true}`` or ``{"error": ...}``.

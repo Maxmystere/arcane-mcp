@@ -30,7 +30,7 @@ from fastmcp import FastMCP
 from arcane_mcp import budget
 from arcane_mcp.listing import DEFAULT_LIMIT
 from tests import payloads
-from tests.conftest import build_full_server, call_tool
+from tests.conftest import build_full_server, call_tool, call_tool_any
 from tests.spec_utils import ArcaneSpec, load_spec
 from tests.test_spec_routes import RESOLVED_PROJECT_ID, TOOL_SCHEMAS, _catch_all, dummy_arguments
 
@@ -236,9 +236,9 @@ async def test_only_list_tools_read_list_endpoints(tool_name: str, full_mcp: Fas
     spec = load_spec()
     httpx_mock.add_callback(_catch_all, is_reusable=True)
     args = dummy_arguments(tool_name)
-    result = await call_tool(full_mcp, tool_name, **args)
+    result, _ = await call_tool_any(full_mcp, tool_name, **args)
     if isinstance(result, dict) and result.get("confirmation_token"):
-        await call_tool(full_mcp, "confirm_operation", token=result["confirmation_token"])
+        await call_tool_any(full_mcp, "confirm_operation", token=result["confirmation_token"])
 
     read: set[str] = set()
     for request in httpx_mock.get_requests():

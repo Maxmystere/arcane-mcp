@@ -136,8 +136,8 @@ def register(mcp: FastMCP) -> None:
             body, error = await try_api_request("GET", agent_path(env_id, "projects", name.lower()), agent_token=agent_token)
             if error is None:
                 return {"query": name, "count": 1, "matches": [{**project_summary(_record(body)), "match": "exact"}]}
-            if error.get("status_code") != 404:
-                return error
+            if error.status_code != 404:
+                raise error
             # No project has this ID; a project may still be *named* like a UUID.
 
         found = await lookup_project(name, env_id, agent_token, thorough=True)
@@ -175,14 +175,14 @@ def register(mcp: FastMCP) -> None:
             rows = [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
             more = bool(nested(body, "pagination", "hasNextPage"))
             filtered = "server"
-        elif error.get("status_code") in _REJECTED:
+        elif error.status_code in _REJECTED:
             # The server does not know the filter: fetch the projects and filter here.
             result = await fetch_list(path, limit=500, detail=True, apply_budget=False, agent_token=agent_token)
             rows = [row for row in result["items"] if isinstance(row, dict) and nested(row, "updateInfo", "hasUpdate") is True]
             more = bool(result.get("has_more"))
             filtered = "client"
         else:
-            return error
+            raise error
         out: dict[str, Any] = {
             "count": len(rows),
             "has_more": more,

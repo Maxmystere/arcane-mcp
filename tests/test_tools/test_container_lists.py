@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp import budget
-from tests.conftest import call_tool
+from tests.conftest import call_tool, call_tool_error
 from tests.spec_utils import load_spec
 
 ROUTE = "/agents/{id}/containers"
@@ -138,8 +138,8 @@ async def test_project_filter_is_sent_as_the_compose_project_label(mcp: Any, htt
 @pytest.mark.asyncio
 async def test_project_and_label_together_are_refused(mcp: Any, httpx_mock: Any) -> None:
     """Arcane's label filter takes a single label (``pagination.LabelFilter``, NoSplit), so one of the two would be lost."""
-    result = await call_tool(mcp, "list_containers", project="radarr", label="tier=web")
-    assert "either project or label" in result["error"]
+    result = await call_tool_error(mcp, "list_containers", project="radarr", label="tier=web")
+    assert "either project or label" in result
     assert httpx_mock.get_requests() == []
 
 
@@ -251,8 +251,8 @@ async def test_detail_list_is_cut_to_the_budget_with_a_hint(mcp: Any, httpx_mock
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kwargs", [{"limit": 0}, {"start": -1}])
 async def test_bad_paging_is_an_error_without_a_request(mcp: Any, httpx_mock: Any, kwargs: dict[str, int]) -> None:
-    result = await call_tool(mcp, "list_containers", **kwargs)
-    assert "error" in result
+    result = await call_tool_error(mcp, "list_containers", **kwargs)
+    assert "failed: " in result
     assert httpx_mock.get_requests() == []
 
 
@@ -328,8 +328,8 @@ async def test_update_container_resolves_a_name_to_the_docker_id(mcp: Any, httpx
 @pytest.mark.asyncio
 async def test_update_container_stops_when_the_container_is_unknown(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="GET", status_code=404, json={"detail": "container not found"})
-    result = await call_tool(mcp, "update_container", container="nope")
-    assert result["status_code"] == 404
+    result = await call_tool_error(mcp, "update_container", container="nope")
+    assert "HTTP 404" in result
     assert [r.method for r in httpx_mock.get_requests()] == ["GET"]
 
 
