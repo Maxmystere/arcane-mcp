@@ -36,18 +36,14 @@ knowledge, and all three are strict (a stale entry fails the suite):
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
-import pkgutil
 from typing import Any
 
 import httpx
 import pytest
 from fastmcp import FastMCP
 
-import arcane_mcp.tools as tools_pkg
-from arcane_mcp import safety as safety_mod
-from tests.conftest import call_tool, parse_multipart
+from tests.conftest import build_full_server, call_tool, parse_multipart
 from tests.spec_utils import ArcaneSpec, load_spec
 
 # ── per-tool knowledge (keep small; all three tables are strict) ───────
@@ -56,6 +52,8 @@ from tests.spec_utils import ArcaneSpec, load_spec
 ARG_OVERRIDES: dict[str, dict[str, Any]] = {
     # ToolClass(classification) raises on anything but an enum value.
     "classify_tool": {"classification": "read"},
+    # `project` is sent as the compose label filter, so it cannot be combined with `label`.
+    "list_containers": {"label": None},
     # `since` must parse as a timestamp and only works with the newest-first order.
     "list_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
     "get_environment_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
@@ -133,17 +131,6 @@ KNOWN_DRIFT: dict[str, dict[str, str]] = {
 
 
 # ── server + dummy arguments ───────────────────────────────────────────
-
-
-def build_full_server() -> FastMCP:
-    """A FastMCP server with every ``arcane_mcp.tools`` module registered."""
-    server = FastMCP("spec-route-guard")
-    for info in sorted(pkgutil.iter_modules(tools_pkg.__path__), key=lambda m: m.name):
-        module = importlib.import_module(f"{tools_pkg.__name__}.{info.name}")
-        register = getattr(module, "register", None)
-        if callable(register):
-            register(server)
-    return server
 
 
 def _tool_schemas() -> dict[str, dict[str, Any]]:
@@ -311,15 +298,6 @@ def check_request(spec: ArcaneSpec, request: httpx.Request, supplied: set[str]) 
 @pytest.fixture
 def spec() -> ArcaneSpec:
     return load_spec()
-
-
-@pytest.fixture
-def full_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> FastMCP:
-    """Every tool registered, with a throw-away audit log and token store."""
-    monkeypatch.setenv("ARCANE_MCP_AUDIT_LOG", str(tmp_path / "audit.log"))
-    monkeypatch.setattr(safety_mod, "_audit_log", None)
-    monkeypatch.setattr(safety_mod, "_token_store", None)
-    return build_full_server()
 
 
 #: The ID the catch-all gives to any project looked up by name.

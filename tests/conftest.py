@@ -96,6 +96,41 @@ def project_lookup(name: str, project_id: str = PROJECT_ID, **extra: Any) -> dic
     }
 
 
+def build_full_server() -> FastMCP:
+    """A FastMCP server with every ``arcane_mcp.tools`` module registered, like the real one.
+
+    Modules are discovered, not listed, so a new tool module is covered by the
+    guards without being named anywhere.  The response-budget middleware is
+    installed as ``arcane_mcp.server`` does, so tools without
+    ``@handle_api_errors`` are limited too.
+    """
+    import importlib
+    import pkgutil
+
+    import arcane_mcp.tools as tools_pkg
+    from arcane_mcp.budget import install_response_budget
+
+    server = FastMCP("all-tools")
+    for info in sorted(pkgutil.iter_modules(tools_pkg.__path__), key=lambda m: m.name):
+        module = importlib.import_module(f"{tools_pkg.__name__}.{info.name}")
+        register = getattr(module, "register", None)
+        if callable(register):
+            register(server)
+    install_response_budget(server)
+    return server
+
+
+@pytest.fixture
+def full_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> FastMCP:
+    """Every tool registered (``operations`` included), with a throw-away audit log and token store."""
+    from arcane_mcp import safety
+
+    monkeypatch.setenv("ARCANE_MCP_AUDIT_LOG", str(tmp_path / "audit.log"))
+    monkeypatch.setattr(safety, "_audit_log", None)
+    monkeypatch.setattr(safety, "_token_store", None)
+    return build_full_server()
+
+
 @pytest.fixture
 def mcp() -> FastMCP:
     """Return a FastMCP instance with every resource tool module registered."""

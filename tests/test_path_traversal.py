@@ -32,7 +32,7 @@ from fastmcp import FastMCP
 from arcane_mcp import resolve
 from arcane_mcp import safety as safety_mod
 from tests.conftest import call_tool
-from tests.test_spec_routes import ARG_OVERRIDES, TOOL_SCHEMAS, _catch_all, build_full_server, dummy_arguments
+from tests.test_spec_routes import ARG_OVERRIDES, TOOL_SCHEMAS, _catch_all, dummy_arguments
 
 #: Literal, encoded-slash, fully encoded and backslash forms of the same attack,
 #: then the forms that only become a dot segment once the Docker client has
@@ -108,14 +108,6 @@ def _has_dot_part(raw_path: bytes) -> bool:
         if decoded == previous:
             break
     return False
-
-
-@pytest.fixture
-def full_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> FastMCP:
-    monkeypatch.setenv("ARCANE_MCP_AUDIT_LOG", str(tmp_path / "audit.log"))
-    monkeypatch.setattr(safety_mod, "_audit_log", None)
-    monkeypatch.setattr(safety_mod, "_token_store", None)
-    return build_full_server()
 
 
 async def _drive(server: FastMCP, httpx_mock: Any, tool_name: str, args: dict[str, Any]) -> tuple[Any, list[bytes]]:
