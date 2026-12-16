@@ -91,8 +91,9 @@ async def test_create_registry_maps_name_and_password(v3_mcp: FastMCP, httpx_moc
 
 
 @pytest.mark.asyncio
-async def test_update_registry_uses_patch(v3_mcp: FastMCP, httpx_mock: Any) -> None:
+async def test_update_registry_uses_patch(v3_mcp: FastMCP, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """update_registry PATCHes /api/registries/{id}."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # the request itself; the confirmation is in test_registry_safety.py
     httpx_mock.add_response(url=f"{BASE}/api/registries/r1", method="PATCH", json={"id": "r1"})
     await call_tool(v3_mcp, "update_registry", registry_id="r1", name="renamed")
     request = httpx_mock.get_request()

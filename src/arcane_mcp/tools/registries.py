@@ -143,19 +143,42 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Change a container registry; only the given fields are sent. The answer is the record without credentials."""
+        """Change a container registry; only the given fields are sent. Asks for confirmation; no credential is returned."""
         payload: dict[str, Any] = {}
+        changes: list[str] = []
         if name is not None:
             payload["description"] = name
+            changes.append(f"renames it to '{clip(name, 80)}'")
         if url is not None:
             payload["url"] = url
+            changes.append(f"points it at {clip(url, 120)}")
         if username is not None:
             payload["username"] = username
+            changes.append(f"sets the user to '{clip(username, 80)}'")
         if password is not None:
             payload["token"] = password
+            changes.append("REPLACES the stored password / token (the current one cannot be read back)")
         if not payload:
             raise ValueError("Nothing to update: give at least one of name, url, username, password. Nothing was sent.")
-        return _without_credentials(await api_request("PATCH", api_path("registries", registry_id), json=payload, agent_token=agent_token))
+        endpoint = api_path("registries", registry_id)
+        extra: dict[str, Any] = {}
+        if preview_wanted():  # also the existence check: an unknown id is this request's 404
+            record = nested(await api_request("GET", endpoint, agent_token=agent_token), "data")
+            if isinstance(record, dict):
+                extra["registry"] = _registry_summary(_registry_detail(record))
+        # Gated although it deletes nothing: the stored login is overwritten and Arcane never returns the
+        # old one, and a new URL sends the stored login to another host.
+        return await propose_operation(
+            action="update_registry",
+            target=registry_id,
+            endpoint=endpoint,
+            method="PATCH",
+            body=payload,
+            env_id=None,
+            agent_token=agent_token,
+            warning=f"Changes registry {clip(registry_id, 80)}: {'; '.join(changes)}. Pulls from it use the new settings at once.",
+            extra=extra,
+        )
 
     @tool(mcp)
     async def delete_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:

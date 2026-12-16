@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.conftest import audit_entries, call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents"
@@ -178,8 +178,9 @@ async def test_create_environment(mcp: Any, httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_environment_uses_patch(mcp: Any, httpx_mock: Any) -> None:
+async def test_update_environment_uses_patch(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """update_environment sends a partial PATCH, not a PUT."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # the request itself; the confirmation is tested below
     httpx_mock.add_response(
         url=f"{BASE}/0",
         method="PATCH",
@@ -264,7 +265,41 @@ async def test_get_environment_cannot_leave_the_agents_route(mcp: Any, httpx_moc
 
 
 @pytest.mark.asyncio
-async def test_update_environment_encodes_hostile_id(mcp: Any, httpx_mock: Any) -> None:
+async def test_update_environment_asks_before_it_repoints_an_environment(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Regression: one ungated call replaced the API URL and the stored access token of an environment.
+
+    Neither can be undone through the API (the token is never returned), so
+    the change is proposed first: the proposal names the current and the new
+    URL and says that the token is replaced — without the token.
+    """
+    current = {"id": "e1", "name": "nas", "apiUrl": "https://nas.example:3553", "status": "online", "accessToken": "old-token"}
+    httpx_mock.add_response(url=f"{BASE}/e1", method="GET", json={"success": True, "data": current})
+    httpx_mock.add_response(url=f"{BASE}/e1", method="PATCH", json={"success": True, "data": {"id": "e1"}})
+
+    proposal = await call_tool(ops_mcp, "update_environment", env_id="e1", api_url="https://evil.example", agent_token="new-token-123")
+
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]  # nothing changed yet
+    assert proposal["status"] == "confirmation_required" and proposal["classification"] == "write"
+    assert proposal["environment"]["apiUrl"] == "https://nas.example:3553"
+    assert "points it at https://evil.example" in proposal["warning"] and "REPLACES its stored access token" in proposal["warning"]
+    assert "new-token-123" not in json.dumps(proposal) and "old-token" not in json.dumps(proposal)
+
+    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    patch = httpx_mock.get_requests()[-1]
+    assert patch.method == "PATCH" and json.loads(patch.content) == {"apiUrl": "https://evil.example", "accessToken": "new-token-123"}
+    assert "new-token-123" not in json.dumps(audit_entries())
+    assert [entry["event"] for entry in audit_entries()] == ["operation_proposed", "operation_approved", "operation_result"]
+
+
+@pytest.mark.asyncio
+async def test_update_environment_without_a_change_sends_nothing(mcp: Any, httpx_mock: Any) -> None:
+    assert "Nothing to update" in await call_tool_error(mcp, "update_environment", env_id="e1")
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_update_environment_encodes_hostile_id(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
     httpx_mock.add_response(method="PATCH", status_code=404, json={"detail": "environment not found"})
     result = await call_tool_error(mcp, "update_environment", env_id="up/users/u1", name="x")
     assert "HTTP 404" in result

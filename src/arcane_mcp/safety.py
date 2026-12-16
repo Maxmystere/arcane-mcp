@@ -141,7 +141,9 @@ TOOLS: dict[str, ToolSpec] = {
     "list_environments": _read("List environments"),
     "get_environment": _read("Get environment"),
     "create_environment": _write("Create environment"),
-    "update_environment": _write("Update environment", idempotent=True),
+    # Gated like the destructive rows: a new apiUrl repoints every later request for the environment, and the
+    # stored access token is overwritten for good (the API never returns it).
+    "update_environment": _write("Update environment", idempotent=True, gated=True),
     "remove_environment": _destructive("Remove environment", idempotent=True),
     # images
     "list_images": _read("List images"),
@@ -202,7 +204,8 @@ TOOLS: dict[str, ToolSpec] = {
     "list_registries": _read("List registries"),
     "get_registry": _read("Get registry"),
     "create_registry": _write("Create registry"),
-    "update_registry": _write("Update registry", idempotent=True),
+    # Gated: the stored login is overwritten for good, and a new URL sends it to another host.
+    "update_registry": _write("Update registry", idempotent=True, gated=True),
     "test_registry": _write("Test registry credentials", idempotent=True),
     "delete_registry": _destructive("Delete registry", idempotent=True),
     # system

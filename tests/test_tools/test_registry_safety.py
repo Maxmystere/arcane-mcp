@@ -88,12 +88,26 @@ async def test_create_registry_sends_the_password_to_arcane_and_nowhere_else(reg
 
 
 @pytest.mark.asyncio
-async def test_update_registry_sends_the_password_to_arcane_and_nowhere_else(reg_mcp: FastMCP, httpx_mock: Any) -> None:
+async def test_update_registry_sends_the_password_to_arcane_and_nowhere_else(
+    reg_mcp: FastMCP, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
     httpx_mock.add_response(url=f"{URL}/reg-1", method="PATCH", json=ANSWER)
     result = await call_tool(reg_mcp, "update_registry", registry_id="reg-1", password=PASSWORD)
     assert json.loads(httpx_mock.get_request().content) == {"token": PASSWORD}
     assert_clean(result, audit_entries())
-    assert audit_entries()[0]["arguments"] == {"registry_id": "reg-1", "password": "[redacted]"}
+    assert audit_entries()[0]["arguments"] == {"token": "[redacted]"}
+
+
+@pytest.mark.asyncio
+async def test_update_registry_asks_before_it_replaces_a_login(reg_mcp: FastMCP, httpx_mock: Any) -> None:
+    """Regression: an ungated call overwrote the stored registry login (and could send it to another host)."""
+    httpx_mock.add_response(url=f"{URL}/reg-1", method="GET", json=ANSWER)
+    proposal = await call_tool(reg_mcp, "update_registry", registry_id="reg-1", url="evil.example", password=PASSWORD)
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
+    assert PROPOSAL_KEYS <= set(proposal) and proposal["registry"]["url"] == "https://[redacted]@registry.example.com"
+    assert "points it at evil.example" in proposal["warning"] and "REPLACES the stored password" in proposal["warning"]
+    assert_clean(proposal, audit_entries())
 
 
 @pytest.mark.asyncio

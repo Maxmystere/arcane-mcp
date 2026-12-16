@@ -15,8 +15,8 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import agent_collection_path, agent_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick
-from ..safety import masked_result, propose_operation, tool
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
+from ..safety import masked_result, preview_wanted, propose_operation, tool
 
 
 def _environment_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -66,16 +66,40 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def update_environment(env_id: str, name: str | None = None, api_url: str | None = None, agent_token: str | None = None) -> Any:
-        """Update agent settings (name, API URL, or access token). v3 uses PATCH."""
+        """Change an environment's name, API URL or access token. Asks for confirmation."""
+        endpoint = agent_path(env_id)  # a bad id is refused before anything else
         payload: dict[str, Any] = {}
+        changes: list[str] = []
         if name is not None:
             payload["name"] = name
+            changes.append(f"renames it to '{clip(name, 80)}'")
         if api_url is not None:
             payload["apiUrl"] = api_url
+            changes.append(f"points it at {clip(api_url, 120)} (every later request for this environment goes to that host)")
         if agent_token is not None:
             # Body field (the agent's access token), not the request header.
             payload["accessToken"] = agent_token
-        return await api_request("PATCH", agent_path(env_id), json=payload)
+            changes.append("REPLACES its stored access token (the current one cannot be read back)")
+        if not payload:
+            raise ValueError("Nothing to update: give at least one of name, api_url, agent_token. Nothing was sent.")
+        extra: dict[str, Any] = {}
+        if preview_wanted():  # also the existence check: an unknown id is this request's 404
+            current = nested(await api_request("GET", endpoint), "data")
+            if isinstance(current, dict):
+                extra["environment"] = _environment_summary(current)
+        # Gated although it deletes nothing: one call repoints the environment to another host or overwrites
+        # a token the API never returns again — neither can be undone through this server.
+        return await propose_operation(
+            action="update_environment",
+            target=env_id,
+            endpoint=endpoint,
+            method="PATCH",
+            body=payload,
+            env_id=env_id,
+            agent_token=None,
+            warning=f"Changes environment {clip(env_id, 80)}: {'; '.join(changes)}.",
+            extra=extra,
+        )
 
     @tool(mcp)
     async def remove_environment(env_id: str) -> Any:

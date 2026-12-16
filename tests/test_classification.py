@@ -163,7 +163,14 @@ def test_every_destructive_tool_is_gated() -> None:
 def test_writes_that_are_gated_are_the_documented_ones() -> None:
     """A ``write`` row is gated only for a reason; the reasons are in NOTES.md ("Phase 4 core", "Phase 4 — integration")."""
     gated_writes = sorted(name for name, spec in TOOLS.items() if spec.cls is ToolClass.WRITE and spec.gated)
-    assert gated_writes == ["deploy_project", "restart_project", "start_all_containers", "start_stopped_containers"]
+    assert gated_writes == [
+        "deploy_project",
+        "restart_project",
+        "start_all_containers",
+        "start_stopped_containers",
+        "update_environment",  # repoints an environment / overwrites its access token for good (Phase 4 review)
+        "update_registry",  # overwrites the stored login for good (Phase 4 review)
+    ]
 
 
 # ── the 30 tools of the Hermes deployment ──────────────────────────────
