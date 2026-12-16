@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import importlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -127,26 +131,58 @@ def project_lookup(name: str, project_id: str = PROJECT_ID, **extra: Any) -> dic
     }
 
 
+#: Tool modules whose ``register`` depends on the environment at registration
+#: (``operations``: which tools exist depends on the confirmation mode).  They
+#: are registered for real every time; every other module is built once.
+MODE_DEPENDENT_MODULES = frozenset({"operations"})
+
+
+@functools.cache
+def _module_tools(module_name: str) -> tuple[Any, ...]:
+    """The tools one resource module registers, built once per test session.
+
+    Registering a module builds a pydantic schema for each of its tools; doing
+    that for all 13 modules took 0.16 s per test, which was most of the
+    suite's run time.  A ``Tool`` object holds no reference to its server, so
+    the same objects are added to every test's fresh ``FastMCP`` instead.
+    """
+    template = FastMCP(f"template-{module_name}")
+    importlib.import_module(f"arcane_mcp.tools.{module_name}").register(template)
+    # list_tools() is a coroutine and this may be called from inside a running loop: run it on its own thread.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return tuple(pool.submit(asyncio.run, template.list_tools()).result())
+
+
+def _register_modules(server: FastMCP, module_names: list[str]) -> FastMCP:
+    for name in module_names:
+        if name in MODE_DEPENDENT_MODULES:
+            importlib.import_module(f"arcane_mcp.tools.{name}").register(server)
+        else:
+            for tool in _module_tools(name):
+                server.add_tool(tool)
+    return server
+
+
 def build_full_server() -> FastMCP:
     """A FastMCP server with every ``arcane_mcp.tools`` module registered, like the real one.
 
     Modules are discovered, not listed, so a new tool module is covered by the
     guards without being named anywhere.  The response-budget middleware is
     installed as ``arcane_mcp.server`` does, so tools without
-    ``@handle_api_errors`` are limited too.
+    ``@handle_api_errors`` are limited too.  Each call returns a new server
+    (tests remove tools from it); the tool objects are shared (:func:`_module_tools`).
     """
-    import importlib
     import pkgutil
 
     import arcane_mcp.tools as tools_pkg
     from arcane_mcp.budget import install_response_budget
 
-    server = FastMCP("all-tools")
-    for info in sorted(pkgutil.iter_modules(tools_pkg.__path__), key=lambda m: m.name):
-        module = importlib.import_module(f"{tools_pkg.__name__}.{info.name}")
-        register = getattr(module, "register", None)
-        if callable(register):
-            register(server)
+    names = sorted(
+        info.name
+        for info in pkgutil.iter_modules(tools_pkg.__path__)
+        if callable(getattr(importlib.import_module(f"{tools_pkg.__name__}.{info.name}"), "register", None))
+    )
+    server = _register_modules(FastMCP("all-tools"), names)
     install_response_budget(server)
     return server
 
@@ -160,10 +196,7 @@ def full_mcp() -> FastMCP:
 @pytest.fixture
 def mcp() -> FastMCP:
     """Return a FastMCP instance with every resource tool module registered."""
-    mcp = FastMCP("test-arcane")
-    for module in RESOURCE_MODULES:
-        module.register(mcp)
-    return mcp
+    return _register_modules(FastMCP("test-arcane"), [module.__name__.rsplit(".", 1)[1] for module in RESOURCE_MODULES])
 
 
 #: The keys of a token-mode proposal that carries no ``extra`` (see ``safety.propose_operation``).
