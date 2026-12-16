@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -188,8 +189,8 @@ async def measure_tool(server: FastMCP, arcane: MockArcane, tool_name: str) -> t
             note = f"{result['returned']} of {total if total is not None else 'unknown total'} items"
             if result.get("truncated"):
                 note += ", cut by the budget (has_more, next_start)"
-        elif "logs_dropped" in result:
-            note = f"{len(result['logs']) - 1} of {STREAM_LINES} log lines (head and tail), {result['logs_dropped']} dropped"
+        elif "log_tail" in result:
+            note = f"summary: the last {len(result['log_tail'])} of {result['log_lines']} log lines, each clipped"
         elif "messages_returned" in result:
             note = f"latest {result['messages_returned']} of {ACTIVITY_MESSAGES} log messages"
         elif result.get("truncated"):
@@ -214,16 +215,51 @@ def schema_sizes(server: FastMCP) -> dict[str, int]:
     return asyncio.run(collect())
 
 
-def render(measurements: list[Measurement], schemas: dict[str, int]) -> str:
-    """The Markdown table for ``NOTES.md``."""
+def annotation_values(server: FastMCP) -> dict[str, tuple[str, bool, bool, bool, bool]]:
+    """``{tool: (class, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)}`` as a client is told."""
+    from arcane_mcp.safety import TOOLS
+
+    async def collect() -> dict[str, tuple[str, bool, bool, bool, bool]]:
+        values: dict[str, tuple[str, bool, bool, bool, bool]] = {}
+        for tool in await server.list_tools():
+            hints = tool.annotations
+            assert hints is not None, f"{tool.name} has no annotations"
+            values[tool.name] = (
+                TOOLS[tool.name].cls.value,
+                bool(hints.readOnlyHint),
+                bool(hints.destructiveHint),
+                bool(hints.idempotentHint),
+                bool(hints.openWorldHint),
+            )
+        return values
+
+    return asyncio.run(collect())
+
+
+def render(
+    measurements: list[Measurement], schemas: dict[str, int], annotations: dict[str, tuple[str, bool, bool, bool, bool]] | None = None
+) -> str:
+    """The Markdown table for ``NOTES.md``; with ``annotations`` it also has the four MCP hints of each tool."""
+
+    def hints(tool: str) -> str:
+        if annotations is None:
+            return ""
+        cls, *flags = annotations[tool]
+        return f" {cls} | " + " | ".join("yes" if flag else "no" for flag in flags) + " |"
+
     lines = [
-        "| tool | answer | 1.0 result (chars) | default result now (chars) | what the default result holds | schema (chars) |",
-        "|---|---|---:|---:|---|---:|",
+        "| tool |"
+        + (" class | readOnly | destructive | idempotent | openWorld |" if annotations is not None else "")
+        + " answer | 1.0 result (chars) | default result now (chars) | what the default result holds | schema (chars) |",
+        "|---|" + ("---|:-:|:-:|:-:|:-:|" if annotations is not None else "") + "---|---:|---:|---|---:|",
     ]
     for row in measurements:
-        lines.append(f"| `{row.tool}` | {row.kind} | {row.before:,} | {row.after:,} | {row.note} | {schemas[row.tool]:,} |")
+        lines.append(
+            f"| `{row.tool}` |{hints(row.tool)} {row.kind} | {row.before:,} | {row.after:,} | {row.note} | {schemas[row.tool]:,} |"
+        )
     lines.append(
-        f"| **30 tools** | | {sum(r.before for r in measurements):,} | {sum(r.after for r in measurements):,} | "
+        f"| **30 tools** |{' | | | | |' if annotations is not None else ''} | {sum(r.before for r in measurements):,} | "
+        f"{sum(r.after for r in measurements):,} | "
         f"largest: {max(r.after for r in measurements):,} | {sum(schemas[r.tool] for r in measurements):,} |"
     )
     return "\n".join(lines)
@@ -234,6 +270,9 @@ def main() -> None:
     os.environ.setdefault("ARCANE_BASE_URL", "http://localhost:3552")
     os.environ.setdefault("ARCANE_API_KEY", "report-key")
     os.environ.pop("ARCANE_MCP_MAX_RESPONSE_CHARS", None)
+    os.environ["ARCANE_MCP_CONFIRM"] = "none"  # the deployment's mode: gated action tools run in one call
+    # The action tools are audited: keep the report's entries out of the developer's real audit log.
+    os.environ["ARCANE_MCP_AUDIT_LOG"] = os.path.join(tempfile.mkdtemp(prefix="arcane-mcp-report-"), "audit.log")
 
     from arcane_mcp import client
     from tests.conftest import build_full_server
@@ -241,7 +280,7 @@ def main() -> None:
     arcane = MockArcane()
     client._client = httpx.AsyncClient(base_url="http://localhost:3552", transport=httpx.MockTransport(arcane))
     server = build_full_server()
-    print(render(asyncio.run(measure(server, arcane)), schema_sizes(server)))
+    print(render(asyncio.run(measure(server, arcane)), schema_sizes(server), annotation_values(server)))
 
 
 if __name__ == "__main__":

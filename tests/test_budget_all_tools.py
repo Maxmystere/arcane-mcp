@@ -173,7 +173,7 @@ async def test_no_tool_result_exceeds_the_budget(tool_name: str, mode: str, full
         ("inspect_container", "json", 100_000, "truncated_fields"),
         ("get_activity", "json", 500_000, "messages"),
         ("get_project_compose", "json", 3_000, "truncated"),
-        ("redeploy_project", "stream", 600_000, "logs_dropped"),
+        ("redeploy_project", "stream", 600_000, "log_tail"),  # a summary: the last lines only
         ("pull_image", "stream", 600_000, "logs_dropped"),
         ("update_project_images", "stream", 600_000, "success"),
     ],

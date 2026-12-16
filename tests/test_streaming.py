@@ -119,8 +119,10 @@ def test_empty_body_is_incomplete() -> None:
 
 
 @pytest.mark.asyncio
-async def test_redeploy_project_parses_stream(mcp: Any, httpx_mock: Any) -> None:
-    """redeploy_project returns the parsed stream, not a JSONDecodeError."""
+async def test_redeploy_project_parses_stream(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """redeploy_project reads the stream (no JSONDecodeError) and returns its short summary."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # gated: run it in one call
+    httpx_mock.add_response(method="GET", json={"success": True, "data": {"id": PROJECT_ID, "name": "radarr"}})
     httpx_mock.add_response(
         url=f"http://localhost:3552/api/agents/0/projects/{PROJECT_ID}/deploy",
         method="POST",
@@ -131,5 +133,4 @@ async def test_redeploy_project_parses_stream(mcp: Any, httpx_mock: Any) -> None
     result = await call_tool(mcp, "redeploy_project", project=PROJECT_ID)
     assert result["success"] is True
     assert result["activityId"] == "a1"
-    assert result["logs"] == ["step"]
-    assert result["done"] is True
+    assert result["log_lines"] == 1 and result["log_tail"] == ["step"]

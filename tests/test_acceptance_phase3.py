@@ -199,7 +199,7 @@ async def test_projects_with_updates_names_the_three_outdated_projects(full_mcp:
 async def test_update_radarr_by_name_end_to_end(full_mcp: FastMCP, arcane: ProjectsArcane) -> None:
     """The agent flow: "radarr" -> update_project_images -> one confirmation -> pulled, redeployed, verified."""
     proposal = await call_tool(full_mcp, "update_project_images", project="radarr")
-    assert proposal["project"] == {"id": PROJECT_ID, "name": "radarr"}
+    assert proposal["project_name"] == "radarr" and proposal["target"] == PROJECT_ID
     assert proposal["target"] == PROJECT_ID
     assert not [request for request in arcane.requests if request.method != "GET"], "nothing may change before the confirmation"
     assert chars(proposal) < 3000
@@ -226,9 +226,10 @@ async def test_update_radarr_by_name_end_to_end(full_mcp: FastMCP, arcane: Proje
 @pytest.mark.parametrize(("name", "project_id"), [("radarr", PROJECT_ID), ("sync-in", SYNC_IN_ID)])
 @pytest.mark.parametrize(("tool_name", "action"), [("pull_project_images", "pull"), ("redeploy_project", "redeploy")])
 async def test_the_plain_action_tools_take_the_name_too(
-    full_mcp: FastMCP, arcane: ProjectsArcane, tool_name: str, action: str, name: str, project_id: str
+    full_mcp: FastMCP, arcane: ProjectsArcane, tool_name: str, action: str, name: str, project_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """What the failed session tried: pull and redeploy `radarr` and `sync-in` — by name, without a UUID in sight."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # redeploy_project is gated; the client approves (the Hermes setup)
     result = await call_tool(full_mcp, tool_name, project=name)
     assert result["success"] is True
     writes = [(request.url.path, request.url.params.get("action")) for request in arcane.requests if request.method != "GET"]

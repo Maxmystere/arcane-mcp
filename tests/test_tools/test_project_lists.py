@@ -152,8 +152,10 @@ async def test_compose_name_is_shown_only_when_distinct(mcp: Any, httpx_mock: An
 async def test_detail_returns_the_full_records(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(json={"data": FORTY[:2], "pagination": {"hasNextPage": False, "totalItems": 2}})
     result = await call_tool(mcp, "list_projects", detail=True)
-    assert result["items"] == FORTY[:2]
-    assert result["items"][0]["composeContent"] == COMPOSE
+    # Full records, except that the secret-looking env values in the compose text are masked.
+    assert [{**item, "composeContent": None} for item in result["items"]] == [{**item, "composeContent": None} for item in FORTY[:2]]
+    assert "KEY=" in COMPOSE and "KEY=[redacted]" in result["items"][0]["composeContent"]
+    assert result["items"][0]["composeContent"].splitlines()[:3] == COMPOSE.splitlines()[:3]
 
 
 @pytest.mark.asyncio
@@ -400,29 +402,31 @@ async def test_projects_with_updates_other_errors_are_reported(mcp: Any, httpx_m
 #: tool -> (method, path suffix after /projects/{id}, extra arguments)
 PROJECT_TOOLS: dict[str, tuple[str, str, dict[str, Any]]] = {
     "get_project": ("GET", "", {}),
-    "redeploy_project": ("POST", "/deploy", {}),
     "build_project": ("POST", "/build", {}),
     "archive_project": ("POST", "", {}),
     "unarchive_project": ("POST", "", {}),
     "pull_project_images": ("POST", "/deploy", {}),
     "get_project_compose": ("GET", "/compose", {}),
     "get_project_file": ("GET", "/workspace/file", {}),
-    "update_project_services": ("POST", "", {}),
     "get_project_runtime": ("GET", "/runtime", {}),
 }
+#: Gated tools whose proposal stores one request on the project itself (redeploy_project
+#: and update_project_services have their own tests in test_project_safety.py).
 GATED_PROJECT_TOOLS: dict[str, tuple[str, dict[str, Any]]] = {
     "remove_project": ("DELETE", {}),
     "project_down": ("POST", {}),
     "restart_project": ("POST", {}),
     "update_project": ("PATCH", {"project_name": "renamed"}),
 }
+#: Gated tools that read more than the project record before they propose, or run an executor.
+OTHER_GATED_PROJECT_TOOLS = ("update_project_images", "redeploy_project", "update_project_services")
 
 
 def test_no_project_tool_still_takes_project_id(mcp: Any) -> None:
     import asyncio
 
     tools = {tool.name: tool.parameters["properties"] for tool in asyncio.run(mcp.list_tools())}
-    for name in [*PROJECT_TOOLS, *GATED_PROJECT_TOOLS, "update_project_images"]:
+    for name in [*PROJECT_TOOLS, *GATED_PROJECT_TOOLS, *OTHER_GATED_PROJECT_TOOLS]:
         assert "project" in tools[name], name
         assert "project_id" not in tools[name], name
     offenders = [name for name, properties in tools.items() if "project_id" in properties]
@@ -458,7 +462,7 @@ async def test_gated_project_tool_resolves_a_name_before_proposing(mcp: Any, htt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", sorted([*PROJECT_TOOLS, *GATED_PROJECT_TOOLS, "update_project_images"]))
+@pytest.mark.parametrize("tool_name", sorted([*PROJECT_TOOLS, *GATED_PROJECT_TOOLS, *OTHER_GATED_PROJECT_TOOLS]))
 async def test_unknown_name_sends_no_mutating_request_and_issues_no_token(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
     """Resolution failure: an MCP error naming the candidates; only GET /projects lookups were sent."""
     httpx_mock.add_callback(arcane(FORTY), is_reusable=True)
@@ -515,21 +519,20 @@ async def test_inspect_like_result_is_cut_to_the_budget(mcp: Any, httpx_mock: An
     result = await call_tool(mcp, "get_project_compose", project=PROJECT_ID)
     assert budget.serialized_size(result) <= 3000
     assert result["truncated"] is True
-    assert result["classification"] == "credential_sensitive"
-    assert result["data"]["data"]["name"] == "radarr"
-    assert result["truncated_fields"] == ["data.data.composeContent"]
+    assert result["secrets_redacted"] == 0
+    assert result["data"]["name"] == "radarr"
+    assert result["truncated_fields"] == ["data.composeContent"]
 
 
 @pytest.mark.asyncio
-async def test_stream_result_keeps_head_and_tail_of_logs(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_stream_result_is_a_summary_with_the_last_log_lines(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(budget.ENV_VAR, "2000")
     lines = [json.dumps({"log": f"#{i} pulling layer {i:05d}"}) for i in range(3000)]
     body = "\n".join(['{"activityId":"a1","type":"activity"}', *lines, '{"done":true}']) + "\n"
     httpx_mock.add_response(method="POST", content=body.encode(), headers={"content-type": "application/x-json-stream"})
     result = await call_tool(mcp, "pull_project_images", project=PROJECT_ID)
-    assert budget.serialized_size(result) <= 2000
-    assert result["success"] is True and result["done"] is True and result["activityId"] == "a1"
-    assert result["logs"][0] == "#0 pulling layer 00000"
-    assert result["logs"][-1] == "#2999 pulling layer 02999"
-    kept = [line for line in result["logs"] if "log lines dropped" not in line]
-    assert result["logs_dropped"] == 3000 - len(kept) > 0
+    # 3000 lines in, a summary out: the count and the last lines.  Nothing needs the budget's log trimming.
+    assert budget.serialized_size(result) <= 600 and "truncated" not in result
+    assert result["success"] is True and result["activityId"] == "a1"
+    assert result["log_lines"] == 3000
+    assert result["log_tail"] == [f"#{i} pulling layer {i:05d}" for i in range(2995, 3000)]

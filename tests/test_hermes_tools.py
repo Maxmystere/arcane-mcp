@@ -39,7 +39,7 @@ from tests.test_list_tools import LIST_TOOLS, MAX_LIST_DESCRIPTION
 from tests.test_spec_routes import TOOL_SCHEMAS
 
 #: Upper bound for the 30 tool definitions together (characters of compact
-#: JSON).  Measured: 25,591.  It is sent with every request, so growth has to
+#: JSON).  Measured: 25,873.  It is sent with every request, so growth has to
 #: be a decision, not an accident.
 MAX_TOTAL_SCHEMA = 27_000
 #: No single definition may dominate: the largest is list_containers (10 filters).
@@ -108,8 +108,11 @@ def arcane(httpx_mock: Any) -> MockArcane:
 @pytest.mark.asyncio
 @pytest.mark.httpx_mock(assert_all_responses_were_requested=False, can_send_already_matched_responses=True)
 @pytest.mark.parametrize("tool_name", HERMES_TOOLS)
-async def test_default_result_fits_the_budget_with_realistic_data(tool_name: str, full_mcp: FastMCP, arcane: MockArcane) -> None:
+async def test_default_result_fits_the_budget_with_realistic_data(
+    tool_name: str, full_mcp: FastMCP, arcane: MockArcane, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Worst-case default output: full-size records, long texts, and as many of them as a busy host has."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # the deployment's mode: the client approves, action tools run in one call
     measured, result = await measure_tool(full_mcp, arcane, tool_name)
     assert "error" not in result, result
     assert measured.after <= budget.DEFAULT_MAX_RESPONSE_CHARS, f"{tool_name}: {measured.after} chars"
@@ -131,10 +134,11 @@ async def test_default_result_fits_the_budget_with_realistic_data(tool_name: str
         # The old tool merged every page of full records: several times as much, usually far more.
         assert measured.before >= 5 * measured.after
     elif measured.kind == "stream":
-        assert result["success"] is True and result["done"] is True
-        assert result["logs_dropped"] == STREAM_LINES - (len(result["logs"]) - 1)
-        # Head and tail survive: the first line and the last one are both there.
-        assert result["logs"][0].startswith("0000 ") and result["logs"][-1].startswith(f"{STREAM_LINES - 1:04d} ")
+        # A summary instead of the log: the count, and the last lines (each clipped).
+        assert result["success"] is True and result["action"] == tool_name and result["project"]["name"] == "radarr"
+        assert result["log_lines"] == STREAM_LINES and len(result["log_tail"]) == 5
+        assert result["log_tail"][-1].startswith(f"{STREAM_LINES - 1:04d} ")
+        assert measured.after < 1500 and measured.before > 50 * measured.after
     else:
         assert result.get("truncated") is not True, f"{tool_name} needed truncation: {result.get('hint')}"
 
@@ -161,7 +165,7 @@ async def test_total_default_output_of_all_30_tools(full_mcp: FastMCP, arcane: M
         measured, _ = await measure_tool(full_mcp, arcane, tool_name)
         total += measured.after
     assert total <= 30 * budget.DEFAULT_MAX_RESPONSE_CHARS
-    assert total < 300_000  # measured: about 247,000, against 15.6 million characters before
+    assert total < 300_000  # measured: about 218,000, against 16.2 million characters before
 
 
 # ── schema size ────────────────────────────────────────────────────────

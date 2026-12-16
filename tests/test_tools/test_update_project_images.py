@@ -171,7 +171,7 @@ async def test_happy_path_one_confirmation_then_pull_redeploy_poll(ops_mcp: Any,
     assert arcane.calls == ["GET /updates"]
     assert proposal["action"] == "update_project_images"
     assert proposal["target"] == PROJECT_ID
-    assert proposal["project"] == {"id": PROJECT_ID, "name": "radarr"}
+    assert proposal["project_name"] == "radarr" and proposal["target"] == PROJECT_ID
     assert proposal["classification"] == "destructive"
     assert proposal["plan"]["status"] == "running"
     assert proposal["plan"]["updateStatus"] == "has_update"

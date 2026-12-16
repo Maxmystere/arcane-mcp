@@ -7,6 +7,11 @@ between; it is registered with :func:`arcane_mcp.safety.register_executor`
 under a name, and the operation stores ``executor=<name>, executor_args={...}``
 instead of a request.  Importing this module registers the executors.
 
+``redeploy_project`` is one request, but an executor all the same: the answer
+is an action log of any length, and what the caller needs is a short, honest
+summary (:func:`action_summary`) — including the one thing the log hides, see
+the next paragraph.
+
 ``update_project_images`` — why three steps when ``redeploy`` already pulls:
 Arcane's ``RedeployProject`` pulls the project's images first but **swallows a
 pull failure** (``backend/internal/project/service.go:1919-1926`` logs
@@ -43,13 +48,14 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from .client import STREAM_INCOMPLETE, ToolFailure, agent_path, try_api_request
+from .client import STREAM_INCOMPLETE, ToolFailure, agent_path, api_request, try_api_request
 from .listing import clip, nested, short_id
 from .safety import register_executor, report_progress
 
 logger = logging.getLogger(__name__)
 
 UPDATE_PROJECT_IMAGES = "update_project_images"
+REDEPLOY_PROJECT = "redeploy_project"
 
 DEFAULT_UPDATE_TIMEOUT = 300.0
 DEFAULT_POLL_INTERVAL = 5.0
@@ -60,6 +66,9 @@ MIN_POLL_INTERVAL = 1.0
 MAX_POLL_INTERVAL = 60.0
 _LOG_TAIL_LINES = 8
 _LOG_LINE_CHARS = 200
+#: Log lines kept in the short result of a single streamed action (pull / build / redeploy).
+_ACTION_TAIL_LINES = 5
+_ACTION_LINE_CHARS = 160
 #: The line RedeployProject writes when its own pull failed and it went on with local images.
 _PULL_WARNING = "failed to pull project images"
 
@@ -265,6 +274,71 @@ def _stream_step(body: Any, error: ToolFailure | None) -> dict[str, Any]:
     return step
 
 
+def action_summary(action: str, project_id: str, project_name: str | None, result: Any) -> dict[str, Any]:
+    """The short result of one streamed project action that Arcane reported as done.
+
+    ``{"success": true, "action", "project": {id, name}, "activityId",
+    "log_lines", "log_tail": [last lines], "warnings"}`` — a few hundred
+    characters instead of a whole pull / build log (the complete log is the
+    activity's: ``get_activity(activityId)``).  A redeploy whose own image pull
+    failed additionally says ``"images_pulled": false`` with a ``note``:
+    Arcane deploys with the local images then and still ends the stream with
+    ``done`` (``project/service.go`` RedeployProject).
+
+    ``api_request(stream=True)`` raises for a stream that failed or was cut
+    off, so this only sees what it accepted as a success; anything else is
+    raised here as a :class:`ToolFailure` rather than summarised as a result.
+    """
+    if not isinstance(result, Mapping) or not result.get("success"):
+        error = result.get("error") if isinstance(result, Mapping) else None
+        raise ToolFailure(
+            f"{action}: {clip(str(error), 300) if error else 'the action did not report success'}",
+            result=result if isinstance(result, Mapping) else None,
+        )
+    logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
+    summary: dict[str, Any] = {"success": True, "action": action, "project": {"id": project_id, "name": project_name}}
+    if result.get("activityId"):
+        summary["activityId"] = result["activityId"]
+    summary["log_lines"] = len(logs)
+    summary["log_tail"] = [clip(line, _ACTION_LINE_CHARS) for line in logs[-_ACTION_TAIL_LINES:]]
+    warnings = [clip(line, _ACTION_LINE_CHARS) for line in logs if _PULL_WARNING in line or line.lstrip().upper().startswith("WARNING")]
+    if warnings:
+        summary["warnings"] = warnings[:3]
+    if any(_PULL_WARNING in line for line in warnings):
+        summary["images_pulled"] = False
+        summary["note"] = (
+            "Arcane could not pull the images and redeployed with the images already on the host, "
+            "so the project may not be on the newest images. pull_project_images shows the pull error."
+        )
+    return summary
+
+
+async def run_redeploy_project(args: dict[str, Any]) -> dict[str, Any]:
+    """Redeploy one project (pull, build, recreate) and return :func:`action_summary`.
+
+    ``args``: ``project_id`` (UUID, already resolved), ``project_name``
+    (display only), ``env_id``, ``agent_token``.  One request, sent once; a
+    failed or cut-off stream raises (an MCP error with the last log lines).
+
+    ``build: true``: a redeploy that skips the build would serve a stale image
+    for services built from source, which is what the upstream GitOps sync
+    avoids too.
+    """
+    project_id = str(args["project_id"])
+    env_id = str(args.get("env_id", "0"))
+    name = args.get("project_name")
+    await report_progress(f"Redeploying {name or project_id}")
+    result = await api_request(
+        "POST",
+        agent_path(env_id, "projects", project_id, "deploy"),
+        params={"action": "redeploy"},
+        json={"build": True},
+        stream=True,
+        agent_token=args.get("agent_token"),
+    )
+    return action_summary(REDEPLOY_PROJECT, project_id, name, result)
+
+
 def _service_changes(before: Mapping[str, dict[str, Any]], after: Mapping[str, dict[str, Any]]) -> list[dict[str, Any]]:
     changes: list[dict[str, Any]] = []
     for name in sorted({*before, *after}):
@@ -444,3 +518,4 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
 
 
 register_executor(UPDATE_PROJECT_IMAGES, run_update_project_images)
+register_executor(REDEPLOY_PROJECT, run_redeploy_project)

@@ -18,6 +18,25 @@ from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, parse_mult
 
 BASE = "http://localhost:3552/api/agents/0"
 COMPOSE = "services:\n  a:\n    image: hello-world\n"
+#: ``GET .../updates`` of a project whose service ``app`` has a newer tag.
+UPDATES = {
+    "success": True,
+    "data": {
+        "id": P1,
+        "name": "myapp",
+        "status": "running",
+        "updateInfo": {
+            "hasUpdate": True,
+            "serviceUpdates": {
+                "app": {
+                    "imageRef": "ghcr.io/x/app:1.0",
+                    "updateInfo": {"hasUpdate": True, "updateType": "tag", "currentVersion": "1.0", "latestVersion": "1.1"},
+                },
+                "db": {"imageRef": "postgres:16", "updateInfo": {"hasUpdate": False}},
+            },
+        },
+    },
+}
 
 
 @pytest.fixture
@@ -81,7 +100,7 @@ async def test_get_project(mcp: Any, httpx_mock: Any) -> None:
         json={"id": "p1", "name": "myapp"},
     )
     result = await call_tool(mcp, "get_project", project=P1)
-    assert result["id"] == "p1"
+    assert result == {"secrets_redacted": 0, "data": {"id": "p1", "name": "myapp"}}
 
 
 @pytest.mark.asyncio
@@ -98,15 +117,14 @@ async def test_get_project_counts(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_get_project_compose(mcp: Any, httpx_mock: Any) -> None:
-    """get_project_compose returns the compose payload under a sensitivity warning."""
+    """get_project_compose returns the compose payload, masked by default (nothing to mask in this file)."""
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}/compose",
         method="GET",
         json={"composeContent": COMPOSE},
     )
     result = await call_tool(mcp, "get_project_compose", project=P1)
-    assert result["data"] == {"composeContent": COMPOSE}
-    assert "warning" in result
+    assert result == {"secrets_redacted": 0, "data": {"composeContent": COMPOSE}}
 
 
 @pytest.mark.asyncio
@@ -130,7 +148,7 @@ async def test_get_project_runtime(mcp: Any, httpx_mock: Any) -> None:
         method="GET",
         json={"status": "running"},
     )
-    assert await call_tool(mcp, "get_project_runtime", project=P1) == {"status": "running"}
+    assert await call_tool(mcp, "get_project_runtime", project=P1) == {"secrets_redacted": 0, "data": {"status": "running"}}
 
 
 # ── deploy / redeploy / pull ──────────────────────────────────────────
@@ -185,8 +203,10 @@ async def test_deploy_project_sends_multipart(ops_mcp: Any, httpx_mock: Any) -> 
 
 
 @pytest.mark.asyncio
-async def test_redeploy_project(mcp: Any, httpx_mock: Any) -> None:
-    """redeploy posts to /deploy?action=redeploy with build enabled and parses the stream."""
+async def test_redeploy_project(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """redeploy posts to /deploy?action=redeploy with build enabled and returns a short summary of the stream."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    exists(httpx_mock)
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}/deploy?action=redeploy",
         method="POST",
@@ -194,12 +214,16 @@ async def test_redeploy_project(mcp: Any, httpx_mock: Any) -> None:
         headers={"content-type": "application/x-json-stream"},
     )
     result = await call_tool(mcp, "redeploy_project", project=P1)
-    assert result["success"] is True
-    assert result["activityId"] == "a1"
-    assert result["logs"] == ["recreated"]
-    assert result["done"] is True
+    assert result == {
+        "success": True,
+        "action": "redeploy_project",
+        "project": {"id": P1, "name": "myapp"},
+        "activityId": "a1",
+        "log_lines": 1,
+        "log_tail": ["recreated"],
+    }
 
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     assert request.url.params["action"] == "redeploy"
     assert json.loads(request.content) == {"build": True}
 
@@ -214,8 +238,13 @@ async def test_pull_project_images(mcp: Any, httpx_mock: Any) -> None:
         headers={"content-type": "application/x-json-stream"},
     )
     result = await call_tool(mcp, "pull_project_images", project=P1)
-    assert result["logs"] == ["pulled"]
-    assert result["done"] is True
+    assert result == {
+        "success": True,
+        "action": "pull_project_images",
+        "project": {"id": P1, "name": None},
+        "log_lines": 1,
+        "log_tail": ["pulled"],
+    }
 
     request = httpx_mock.get_requests()[0]
     assert request.url.params["action"] == "pull"
@@ -232,7 +261,7 @@ async def test_build_project(mcp: Any, httpx_mock: Any) -> None:
         headers={"content-type": "application/x-json-stream"},
     )
     result = await call_tool(mcp, "build_project", project=P1)
-    assert result["logs"] == ["built"]
+    assert result["success"] is True and result["action"] == "build_project" and result["log_tail"] == ["built"]
     assert httpx_mock.get_requests()[0].url.path == f"/api/agents/0/projects/{P1}/build"
 
 
@@ -305,29 +334,34 @@ async def test_archive_tools_use_action_param(mcp: Any, httpx_mock: Any, tool_na
 
 
 @pytest.mark.asyncio
-async def test_update_project_services_uses_action_param(mcp: Any, httpx_mock: Any) -> None:
-    """update_project_services is ?action=updateservices with no services filter."""
+async def test_update_project_services_uses_action_param(ops_mcp: Any, httpx_mock: Any) -> None:
+    """update_project_services is ?action=updateservices with no services filter, sent once confirmed."""
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/updates", method="GET", json=UPDATES)
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}?action=updateservices",
         method="POST",
         json={"success": True},
     )
-    result = await call_tool(mcp, "update_project_services", project=P1)
+    proposal = await call_tool(ops_mcp, "update_project_services", project=P1)
+    assert proposal["status"] == "confirmation_required" and sent(httpx_mock) == []
+    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert result == {"success": True}
 
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     assert request.url.params["action"] == "updateservices"
     assert "services" not in request.url.params
 
 
 @pytest.mark.asyncio
-async def test_update_project_services_can_target_services(mcp: Any, httpx_mock: Any) -> None:
+async def test_update_project_services_can_target_services(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.spec_utils import load_spec
 
     assert load_spec().accepts_query_param("POST", "/agents/{id}/projects/{projectId}", "services")
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/updates", method="GET", json=UPDATES)
     httpx_mock.add_response(method="POST", json={"success": True})
     await call_tool(mcp, "update_project_services", project=P1, services=["app", "db"])
-    request = httpx_mock.get_requests()[0]
+    request = sent(httpx_mock)[0]
     # Huma `query:"services,explode"`: one parameter per service
     assert request.url.params.get_list("services") == ["app", "db"]
     assert request.url.params["action"] == "updateservices"
@@ -441,6 +475,7 @@ async def test_remove_project_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
 async def test_update_project_sends_compose_content_key(ops_mcp: Any, httpx_mock: Any) -> None:
     """update_project PATCHes composeContent (never compose) as JSON."""
     exists(httpx_mock)
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", method="GET", json={"success": True, "data": {"composeContent": COMPOSE}})
     httpx_mock.add_response(
         url=f"{BASE}/projects/{P1}",
         method="PATCH",
@@ -492,8 +527,8 @@ async def test_update_project_name_only(ops_mcp: Any, httpx_mock: Any) -> None:
 @pytest.mark.asyncio
 async def test_update_project_empty_payload(mcp: Any, httpx_mock: Any) -> None:
     """update_project returns warning with no update fields."""
-    result = await call_tool(mcp, "update_project", project=P1)
-    assert "warning" in result
+    result = await call_tool_error(mcp, "update_project", project=P1)
+    assert result == "update_project failed: Nothing to update: pass compose_content and/or project_name."
     assert httpx_mock.get_requests() == []
 
 
@@ -645,19 +680,22 @@ async def test_list_projects_http_error_shape(mcp: Any, httpx_mock: Any) -> None
 async def test_proposal_shapes(mcp: Any, httpx_mock: Any) -> None:
     """The shared propose_operation() keeps each tool's response keys."""
     httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="GET", json={"success": True, "data": {"id": P1}}, is_reusable=True)
+    current = COMPOSE.replace("hello-world", "busybox")
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", json={"data": {"composeContent": current}})
     plain = await call_tool(mcp, "project_down", project=P1)
     assert set(plain) == PROPOSAL_KEYS
-    assert plain["warning"] == "Destructive: this removes or replaces something and cannot be undone through this server."
+    assert plain["warning"].startswith(f"Takes project {P1} down: its containers and networks are removed")
     assert plain["status"] == "confirmation_required"
     assert plain["classification"] == "destructive"
 
-    for result in (
-        await call_tool(mcp, "deploy_project", compose_content=COMPOSE, project_name="demo"),
-        await call_tool(mcp, "update_project", project=P1, compose_content=COMPOSE),
-    ):
-        assert set(result) == set(plain) | {"risk_level", "plan"}
-        assert result["risk_level"] == "high"
-        assert "high-risk operation" in result["warning"]
+    created = await call_tool(mcp, "deploy_project", compose_content=COMPOSE, project_name="demo")
+    assert set(created) == set(plain) | {"risk_level", "risks", "plan"}
+    updated = await call_tool(mcp, "update_project", project=P1, compose_content=COMPOSE)
+    assert set(updated) == set(plain) | {"risk_level", "risks", "changes", "plan", "diff"}
+    for result in (created, updated):
+        # hello-world with nothing published or mounted: the level comes from the file, it is no longer a constant "high".
+        assert result["risk_level"] == "low" and result["risks"].startswith("none found")
+        assert result["plan"]["services"] == {"a": {"image": "hello-world"}}
 
 
 # ── a name must mean what it means when the operation is proposed ─────
