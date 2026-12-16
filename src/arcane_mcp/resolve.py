@@ -176,7 +176,7 @@ def _unique(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-async def _query(env_id: str, agent_token: str | None, **filters: str) -> tuple[list[dict[str, Any]], bool]:
+async def _query(env_id: str, **filters: str) -> tuple[list[dict[str, Any]], bool]:
     """``(rows, complete)`` of one project lookup, following ``pagination.hasNextPage``.
 
     ``complete`` is false when :data:`_MAX_PAGES` pages were read and Arcane
@@ -189,7 +189,6 @@ async def _query(env_id: str, agent_token: str | None, **filters: str) -> tuple[
             "GET",
             agent_path(env_id, "projects"),
             params={**filters, "archived": "all", "start": page * _LOOKUP_LIMIT, "limit": _LOOKUP_LIMIT},
-            agent_token=agent_token,
         )
         rows = body.get("data") if isinstance(body, Mapping) else body
         page_rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
@@ -233,7 +232,7 @@ class ProjectLookup:
         return "", []
 
 
-async def lookup_project(ref: str, env_id: str = "0", agent_token: str | None = None, *, thorough: bool = False) -> ProjectLookup:
+async def lookup_project(ref: str, env_id: str = "0", *, thorough: bool = False) -> ProjectLookup:
     """Run the name / search / compose-label / list-scan lookups for ``ref``.
 
     Stops after ``?name=`` when that gives exactly one row (the common case:
@@ -241,21 +240,21 @@ async def lookup_project(ref: str, env_id: str = "0", agent_token: str | None = 
     matches as well.  Each later lookup runs only when the earlier ones found
     no exact match.
     """
-    named, _ = await _query(env_id, agent_token, name=ref)
+    named, _ = await _query(env_id, name=ref)
     by_name = [row for row in named if _matches(row, ref)]
     if len(by_name) == 1 and not thorough:
         return ProjectLookup(by_name, [], [], [])
-    searched, complete = await _query(env_id, agent_token, search=ref)
+    searched, complete = await _query(env_id, search=ref)
     known = {row["id"] for row in by_name}
     by_search = [row for row in searched if _matches(row, ref) and row["id"] not in known]
     related = [row for row in searched if not _matches(row, ref)]
     if by_name or by_search:
         # An exact-name hit stands on its own; a search hit is only safe when the whole answer was read.
         return ProjectLookup(by_name, by_search, [], related, incomplete=not by_name and not complete)
-    by_label, complete = await _query(env_id, agent_token, label=f"{COMPOSE_PROJECT_LABEL}={ref}")
+    by_label, complete = await _query(env_id, label=f"{COMPOSE_PROJECT_LABEL}={ref}")
     if by_label:
         return ProjectLookup([], [], by_label, related, incomplete=not complete)
-    listed, complete = await _query(env_id, agent_token)
+    listed, complete = await _query(env_id)
     by_scan = [row for row in listed if _matches(row, ref)]
     return ProjectLookup([], [], [], related, by_scan, [row for row in listed if not _matches(row, ref)], incomplete=not complete)
 
@@ -304,9 +303,7 @@ def check_reference(ref: str) -> None:
         )
 
 
-async def resolve_project(
-    ref: str, env_id: str = "0", agent_token: str | None = None, *, fresh: bool = False, verify: bool = False
-) -> ProjectRef:
+async def resolve_project(ref: str, env_id: str = "0", *, fresh: bool = False, verify: bool = False) -> ProjectRef:
     """Return the project ``ref`` names in environment ``env_id``.
 
     ``ref`` is a project name (matched case-insensitively against ``name``,
@@ -342,7 +339,7 @@ async def resolve_project(
         project_id = ref.lower()
         if not verify:
             return ProjectRef(id=project_id, name=None, matched="uuid")
-        body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id), agent_token=agent_token)
+        body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id))
         if error is None:
             record = body.get("data", body) if isinstance(body, Mapping) else {}
             name = record.get("name") if isinstance(record, Mapping) else None
@@ -358,7 +355,7 @@ async def resolve_project(
             return cached[1]
         del _cache[key]
 
-    found = await lookup_project(ref, env_id, agent_token)
+    found = await lookup_project(ref, env_id)
     how, rows = found.exact
     if len(rows) == 1 and not found.incomplete:
         resolved = ProjectRef(id=str(rows[0]["id"]), name=str(rows[0].get("name") or "") or None, matched=how)
@@ -414,7 +411,7 @@ async def resolve_project(
 _FULL_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-async def resolve_image_id(image: str, env_id: str = "0", agent_token: str | None = None) -> str:
+async def resolve_image_id(image: str, env_id: str = "0") -> str:
     """Return the complete ``sha256:...`` ID for an image reference.
 
     A full ID is returned as is (no request).  Anything else — the short ID
@@ -425,6 +422,6 @@ async def resolve_image_id(image: str, env_id: str = "0", agent_token: str | Non
     """
     if _FULL_IMAGE_ID.fullmatch(image):
         return image
-    body = await api_request("GET", agent_path(env_id, "images", image), agent_token=agent_token)
+    body = await api_request("GET", agent_path(env_id, "images", image))
     resolved = nested(body, "data", "id")
     return resolved if isinstance(resolved, str) and resolved else image

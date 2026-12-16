@@ -147,7 +147,6 @@ def register(mcp: FastMCP) -> None:
                 description="true: also update containers excluded from auto-update (opt-out label or settings); default leaves them alone."
             ),
         ] = False,
-        agent_token: str | None = None,
     ) -> Any:
         """Run Arcane's updater now: pull newer images and recreate every container with a pending update. Asks for confirmation.
 
@@ -158,7 +157,7 @@ def register(mcp: FastMCP) -> None:
         # parameter a manual run also updates the containers the user excluded from updates.
         params = None if include_excluded else {"automatic": "true"}
         if dry_run:
-            body = await api_request("POST", path, params=params, json={"dryRun": True}, agent_token=agent_token)
+            body = await api_request("POST", path, params=params, json={"dryRun": True})
             return _dry_run_summary(_unwrap(body))
         return await propose_operation(
             action="run_updater",
@@ -167,23 +166,22 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             params=params,
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Runs the updater on environment {env_id}: every container with a pending image update"
             + (", INCLUDING those excluded from auto-update," if include_excluded else "")
             + " is recreated on the newer image, one after the other. Use dry_run=true first to see which.",
         )
 
     @tool(mcp)
-    async def get_updater_status(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_updater_status(env_id: str = "0") -> Any:
         """Get what the updater is updating right now, plus the auto-update schedule (cron, next and last run).
 
         `schedule` is null and `schedule_note` says why when the schedule cannot be read.
         """
-        status = await api_request("GET", agent_path(env_id, "updater", "status"), agent_token=agent_token)
+        status = await api_request("GET", agent_path(env_id, "updater", "status"))
         result: dict[str, Any] = dict(status) if isinstance(status, dict) else {"data": status}
 
-        schedules, schedules_error = await try_api_request("GET", agent_path(env_id, "jobs", "schedules"), agent_token=agent_token)
-        jobs, jobs_error = await try_api_request("GET", agent_path(env_id, "jobs"), agent_token=agent_token)
+        schedules, schedules_error = await try_api_request("GET", agent_path(env_id, "jobs", "schedules"))
+        jobs, jobs_error = await try_api_request("GET", agent_path(env_id, "jobs"))
         schedule: dict[str, Any] = {}
         notes: list[str] = []
         if schedules_error is None:
@@ -216,7 +214,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List past auto-update records, newest first (compact: resource, status, updateApplied, times, error, old/new image versions).
 
@@ -234,5 +231,4 @@ def register(mcp: FastMCP) -> None:
             paginated=False,
             total_exact=False,
             extra={"note": HISTORY_NOTE},
-            agent_token=agent_token,
         )

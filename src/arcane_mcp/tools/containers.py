@@ -84,14 +84,14 @@ def _details_summary(details: Any) -> dict[str, Any]:
     return out
 
 
-async def _lookup(container: str, env_id: str, agent_token: str | None) -> tuple[str, dict[str, Any], dict[str, Any]]:
+async def _lookup(container: str, env_id: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """One inspect call: ``(full Docker ID, compact summary, full details)``.
 
     What a gated tool shows before it acts, and the ID for the endpoints that
     match IDs only.  An unknown container is the inspect request's 404, so
     nothing is proposed for it; an answer without an ID keeps the reference.
     """
-    body = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
+    body = await api_request("GET", agent_path(env_id, "containers", container))
     details = nested(body, "data")
     details = details if isinstance(details, dict) else {}
     found = details.get("id")
@@ -106,7 +106,7 @@ def _label(container: str, summary: dict[str, Any]) -> str:
     return f"'{clip(name or found or container, 80)}'"
 
 
-async def _shown(container: str, env_id: str, agent_token: str | None) -> tuple[str, dict[str, Any]]:
+async def _shown(container: str, env_id: str) -> tuple[str, dict[str, Any]]:
     """``(label for the warning, extra for the proposal)`` of a tool that takes the reference as it is.
 
     One inspect call when somebody will read the result (an unknown container
@@ -115,7 +115,7 @@ async def _shown(container: str, env_id: str, agent_token: str | None) -> tuple[
     """
     if not preview_wanted():
         return f"'{clip(container, 80)}'", {}
-    _, summary, _ = await _lookup(container, env_id, agent_token)
+    _, summary, _ = await _lookup(container, env_id)
     return _label(container, summary), {"container": summary}
 
 
@@ -134,7 +134,6 @@ async def _run_redeploy_container(args: dict[str, Any]) -> dict[str, Any]:
     body = await api_request(
         "POST",
         agent_path(args["env_id"], "containers", args["container_id"], "redeploy"),
-        agent_token=args.get("agent_token"),
     )
     result: dict[str, Any] = {"success": True, "replaced": short_id(args["container_id"])}
     summary = _details_summary(nested(body, "data"))
@@ -173,7 +172,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List containers, running and stopped (compact: id, name, image, state, status, project, service, hasUpdate).
 
@@ -203,7 +201,6 @@ def register(mcp: FastMCP) -> None:
             detail=detail,
             extra_keys=("counts",),
             filters_hint=_FILTERS_HINT,
-            agent_token=agent_token,
         )
         return listing
 
@@ -212,37 +209,35 @@ def register(mcp: FastMCP) -> None:
         container: Container,
         env_id: str = "0",
         reveal_secrets: RevealSecrets = False,
-        agent_token: str | None = None,
     ) -> Any:
         """Get one container's full details: config, env vars, labels, mounts, networks, state. Secret values are redacted."""
-        result = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
+        result = await api_request("GET", agent_path(env_id, "containers", container))
         return secret_bearing_result(result, reveal=reveal_secrets, action="inspect_container", target=container, env_id=env_id)
 
     @tool(mcp)
-    async def start_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def start_container(container: Container, env_id: str = "0") -> Any:
         """Start a stopped container."""
-        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "start"}, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "start"})
 
     @tool(mcp)
-    async def stop_container(container: Container, timeout: int = 10, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def stop_container(container: Container, timeout: int = 10, env_id: str = "0") -> Any:
         """Stop a running container gracefully."""
-        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "stop"}, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "stop"})
 
     @tool(mcp)
-    async def restart_container(container: Container, timeout: int = 10, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def restart_container(container: Container, timeout: int = 10, env_id: str = "0") -> Any:
         """Restart a running container."""
-        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "restart"}, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "restart"})
 
     @tool(mcp)
     async def remove_container(
         container: Container,
         force: bool = False,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Remove a container; force=true also removes a running one. Asks for confirmation."""
         endpoint = agent_path(env_id, "containers", container)
-        label, extra = await _shown(container, env_id, agent_token)
+        label, extra = await _shown(container, env_id)
         warning = f"Destructive: removes container {label}; everything written inside it outside its volumes is lost."
         if nested(extra, "container", "state") == "running":
             warning += " It is running" + (" and force=true stops it first." if force else ": Docker refuses that unless force=true.")
@@ -253,7 +248,6 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             params={"force": str(force).lower()},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
@@ -263,7 +257,6 @@ def register(mcp: FastMCP) -> None:
         image: str,
         name: str,
         env_id: str = "0",
-        agent_token: str | None = None,
         command: str | None = None,
         env: str | None = None,
         labels: str | None = None,
@@ -280,10 +273,10 @@ def register(mcp: FastMCP) -> None:
             payload["env"] = env
         if labels:
             payload["labels"] = labels
-        return await api_request("POST", agent_path(env_id, "containers"), json=payload, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers"), json=payload)
 
     @tool(mcp)
-    async def exec_in_container(container: Container, command: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def exec_in_container(container: Container, command: str, env_id: str = "0") -> Any:
         """Execute a command inside a running container.
 
         NOTE: The Arcane API does not expose a container exec endpoint.
@@ -292,7 +285,7 @@ def register(mcp: FastMCP) -> None:
         raise ToolFailure("Arcane API does not expose a container exec endpoint.", hint=_STUB_HINT)
 
     @tool(mcp)
-    async def get_container_logs(container: Container, tail: int = 100, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_container_logs(container: Container, tail: int = 100, env_id: str = "0") -> Any:
         """Fetch logs from a container.
 
         NOTE: The Arcane API only offers a log file download
@@ -301,7 +294,7 @@ def register(mcp: FastMCP) -> None:
         raise ToolFailure("Logs endpoint not available in Arcane API (only a /logs/download file).", hint=_STUB_HINT)
 
     @tool(mcp)
-    async def get_container_stats(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_container_stats(container: Container, env_id: str = "0") -> Any:
         """Get live resource usage stats for a container.
 
         NOTE: The Arcane API does not expose a stats endpoint.
@@ -314,7 +307,6 @@ def register(mcp: FastMCP) -> None:
         container: Container,
         signal: str | None = None,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Force-kill a running container (SIGKILL). Asks for confirmation."""
         params = {"action": "kill"}
@@ -327,7 +319,7 @@ def register(mcp: FastMCP) -> None:
                 )
             params["signal"] = signal
         endpoint = agent_path(env_id, "containers", container)
-        label, extra = await _shown(container, env_id, agent_token)
+        label, extra = await _shown(container, env_id)
         return await propose_operation(
             action="kill_container",
             target=container,
@@ -335,52 +327,48 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             params=params,
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive: sends {signal or 'SIGKILL'} to container {label}; its process gets no chance to shut down cleanly "
             "(unsaved state is lost, a restart policy may start it again).",
             extra=extra,
         )
 
     @tool(mcp)
-    async def pause_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def pause_container(container: Container, env_id: str = "0") -> Any:
         """Pause a running container (freeze its processes)."""
-        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "pause"}, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "pause"})
 
     @tool(mcp)
-    async def unpause_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def unpause_container(container: Container, env_id: str = "0") -> Any:
         """Unpause a paused container."""
-        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "unpause"}, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "unpause"})
 
     @tool(mcp)
-    async def redeploy_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def redeploy_container(container: Container, env_id: str = "0") -> Any:
         """Pull a container's image, remove the container and create it again with the same configuration. Asks for confirmation."""
-        container_id, summary, _ = await _lookup(container, env_id, agent_token)
+        container_id, summary, _ = await _lookup(container, env_id)
         agent_path(env_id, "containers", container_id, "redeploy")  # a bad segment is refused here, before anything is proposed
         return await propose_operation(
             action="redeploy_container",
             target=container_id,
             executor=REDEPLOY_CONTAINER,
-            executor_args={"env_id": env_id, "container_id": container_id, "agent_token": agent_token},
+            executor_args={"env_id": env_id, "container_id": container_id},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive: pulls the image of container {_label(container, summary)}, removes the container and creates it again "
             "with the same configuration. Everything written inside the container outside its volumes is lost; it is down meanwhile.",
             extra={"container": summary},
         )
 
     @tool(mcp)
-    async def commit_container(
-        container: Container, repo: str = "", tag: str = "latest", env_id: str = "0", agent_token: str | None = None
-    ) -> Any:
+    async def commit_container(container: Container, repo: str = "", tag: str = "latest", env_id: str = "0") -> Any:
         """Commit a container's current state to a new image."""
         payload = {"repo": repo, "tag": tag}
-        return await api_request("POST", agent_path(env_id, "containers", container, "commit"), json=payload, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "containers", container, "commit"), json=payload)
 
     @tool(mcp)
-    async def update_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def update_container(container: Container, env_id: str = "0") -> Any:
         """Pull the newest image for one container and recreate the container on it. Asks for confirmation."""
         # The update endpoint only matches IDs (module docstring), so a name is looked up first.
-        container_id, summary, details = await _lookup(container, env_id, agent_token)
+        container_id, summary, details = await _lookup(container, env_id)
         info = details.get("updateInfo")
         update = pick(info, "hasUpdate", "currentVersion", "latestVersion", "updateType") if isinstance(info, dict) else {}
         return await propose_operation(
@@ -389,19 +377,18 @@ def register(mcp: FastMCP) -> None:
             endpoint=agent_path(env_id, "containers", container_id, "update"),
             method="POST",
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive: pulls the newest image for container {_label(container, summary)} and recreates the container on it. "
             "Everything written inside the container outside its volumes is lost; it is down meanwhile.",
             extra={"container": summary, "update": update},
         )
 
     @tool(mcp)
-    async def set_container_auto_update(container: Container, enabled: bool, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def set_container_auto_update(container: Container, enabled: bool, env_id: str = "0") -> Any:
         """Enable or disable automatic updates for a container."""
         payload = {"enabled": enabled}
-        return await api_request("PUT", agent_path(env_id, "containers", container, "autoupdate"), json=payload, agent_token=agent_token)
+        return await api_request("PUT", agent_path(env_id, "containers", container, "autoupdate"), json=payload)
 
     @tool(mcp)
-    async def get_container_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_container_counts(env_id: str = "0") -> Any:
         """Get container counts by status (running, stopped, paused, etc.)."""
-        return await api_request("GET", agent_path(env_id, "containers", "counts"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "containers", "counts"))

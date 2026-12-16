@@ -37,7 +37,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List container ports, one item per port; isPublished false means reachable only inside Docker networks.
 
@@ -51,5 +50,4 @@ def register(mcp: FastMCP) -> None:
             compact=_port_summary,
             detail=detail,
             filters_hint=_FILTERS_HINT,
-            agent_token=agent_token,
         )

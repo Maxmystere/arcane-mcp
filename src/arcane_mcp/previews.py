@@ -89,9 +89,9 @@ def counted(count: int, incomplete: bool) -> str:
     return f"{count}{'+' if incomplete else ''}"
 
 
-async def scan(path: str, params: dict[str, Any], agent_token: str | None) -> tuple[list[dict[str, Any]], bool]:
+async def scan(path: str, params: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     """The full records of one preview category: ``(up to PREVIEW_SCAN records, more exist)``.  GET requests only."""
-    found = await fetch_list(path, params=params, limit=PREVIEW_SCAN, detail=True, apply_budget=False, agent_token=agent_token)
+    found = await fetch_list(path, params=params, limit=PREVIEW_SCAN, detail=True, apply_budget=False)
     return [item for item in found["items"] if isinstance(item, dict)], bool(found["has_more"])
 
 

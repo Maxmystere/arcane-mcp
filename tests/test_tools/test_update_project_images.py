@@ -254,7 +254,7 @@ async def test_token_entry_references_the_executor_not_a_request(ops_mcp: Any, h
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
     assert entry.executor == UPDATE_PROJECT_IMAGES
-    assert entry.executor_args == {"project_id": PROJECT_ID, "project_name": "radarr", "env_id": "0", "wait": False, "agent_token": None}
+    assert entry.executor_args == {"project_id": PROJECT_ID, "project_name": "radarr", "env_id": "0", "wait": False}
     assert entry.endpoint == ""
     assert len(proposal["plan"]["steps"]) == 2
 

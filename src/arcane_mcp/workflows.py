@@ -213,13 +213,13 @@ def _settled(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[bool,
     return False, None
 
 
-async def _snapshot(project_id: str, env_id: str, agent_token: str | None) -> tuple[dict[str, Any], list[str]]:
+async def _snapshot(project_id: str, env_id: str) -> tuple[dict[str, Any], list[str]]:
     """``({"status", "update_pending", "services"}, [problems])`` — best effort, never raises."""
     problems: list[str] = []
-    runtime_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "runtime"), agent_token=agent_token)
+    runtime_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "runtime"))
     if error is not None:
         problems.append(f"could not read project runtime: {clip(error.message, 200)}")
-    updates_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "updates"), agent_token=agent_token)
+    updates_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "updates"))
     if error is not None:
         problems.append(f"could not read project update info: {clip(error.message, 200)}")
     runtime, updates = _data(runtime_body), _data(updates_body)
@@ -317,7 +317,7 @@ async def run_redeploy_project(args: dict[str, Any]) -> dict[str, Any]:
     """Redeploy one project (pull, build, recreate) and return :func:`action_summary`.
 
     ``args``: ``project_id`` (UUID, already resolved), ``project_name``
-    (display only), ``env_id``, ``agent_token``.  One request, sent once; a
+    (display only), ``env_id``.  One request, sent once; a
     failed or cut-off stream raises (an MCP error with the last log lines).
 
     ``build: true``: a redeploy that skips the build would serve a stale image
@@ -334,7 +334,6 @@ async def run_redeploy_project(args: dict[str, Any]) -> dict[str, Any]:
         params={"action": "redeploy"},
         json={"build": True},
         stream=True,
-        agent_token=args.get("agent_token"),
     )
     return action_summary(REDEPLOY_PROJECT, project_id, name, result)
 
@@ -365,7 +364,7 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
     """Pull a project's images, redeploy it, and wait until it has settled.
 
     ``args``: ``project_id`` (UUID, already resolved), ``env_id``,
-    ``project_name`` (display only), ``wait`` (default true), ``agent_token``.
+    ``project_name`` (display only), ``wait`` (default true).
 
     Always returns a summary dict — a failed step is reported, not raised:
 
@@ -388,7 +387,6 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
     """
     project_id = str(args["project_id"])
     env_id = str(args.get("env_id", "0"))
-    agent_token: str | None = args.get("agent_token")
     wait = bool(args.get("wait", True))
     deploy_path = agent_path(env_id, "projects", project_id, "deploy")
     errors: list[str] = []
@@ -415,7 +413,7 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
             summary["errors"] = _unique(errors)
         return summary
 
-    before, problems = await _snapshot(project_id, env_id, agent_token)
+    before, problems = await _snapshot(project_id, env_id)
     errors.extend(problems)
     if before.get("name") and not summary["project"]["name"]:
         summary["project"]["name"] = before["name"]
@@ -423,7 +421,7 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
 
     # 1. Pull.  ProjectDeployOptions is optional; {} leaves the pull policy to the project.
     await report_progress(f"Pulling images for {label}")
-    body, error = await try_api_request("POST", deploy_path, params={"action": "pull"}, json={}, stream=True, agent_token=agent_token)
+    body, error = await try_api_request("POST", deploy_path, params={"action": "pull"}, json={}, stream=True)
     summary["pull"] = _stream_step(body, error)
     if not summary["pull"]["success"]:
         errors.append(f"pull failed: {summary['pull'].get('error')}")
@@ -439,11 +437,11 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
     # 2. Redeploy (recreates the containers on the pulled images).
     summary["stage"] = "redeploy"
     await report_progress(f"Images pulled; redeploying {label}")
-    body, error = await try_api_request("POST", deploy_path, params={"action": "redeploy"}, json={}, stream=True, agent_token=agent_token)
+    body, error = await try_api_request("POST", deploy_path, params={"action": "redeploy"}, json={}, stream=True)
     summary["redeploy"] = _stream_step(body, error)
     if not summary["redeploy"]["success"]:
         errors.append(f"redeploy failed: {summary['redeploy'].get('error')}")
-        after, problems = await _snapshot(project_id, env_id, agent_token)
+        after, problems = await _snapshot(project_id, env_id)
         errors.extend(problems)
         summary["services"] = _service_changes(before["services"], after["services"])
         summary["final_status"] = after.get("status")
@@ -460,7 +458,7 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
             errors.append("redeploy reported that its own image pull failed and it used local images")
 
     # 3. Wait until the project has settled (bounded).
-    after, problems = await _snapshot(project_id, env_id, agent_token)
+    after, problems = await _snapshot(project_id, env_id)
     settled, settle_note = _settled(before, after)
     waited = 0.0
     if wait:
@@ -477,7 +475,7 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
                 f"({round(waited)} of {timeout:g} s)"
             )
             await sleep(interval)
-            after, problems = await _snapshot(project_id, env_id, agent_token)
+            after, problems = await _snapshot(project_id, env_id)
             settled, settle_note = _settled(before, after)
         waited = clock() - started
         summary["waited_seconds"] = round(waited, 1)

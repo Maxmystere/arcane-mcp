@@ -33,9 +33,9 @@ _STOPPED_ONLY = (
 )
 
 
-async def _prune_preview(env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _prune_preview(env_id: str) -> dict[str, Any]:
     """What ``POST .../networks/prune`` would remove right now.  GET requests only; networks hold no disk space."""
-    found, incomplete = await scan(agent_path(env_id, "networks"), {"inUse": "false", "sort": "name", "order": "asc"}, agent_token)
+    found, incomplete = await scan(agent_path(env_id, "networks"), {"inUse": "false", "sort": "name", "order": "asc"})
     notes = [ESTIMATE_NOTE, _STOPPED_ONLY]
     rows: list[dict[str, Any]] = []
     for item in found:
@@ -59,7 +59,7 @@ PRUNE_NETWORKS = "prune_networks"
 async def _run_prune_networks(args: dict[str, Any]) -> dict[str, Any]:
     """Executor of ``prune_networks``: one POST, answered with how many networks went and their names."""
     await report_progress("Pruning unused networks")
-    body = await api_request("POST", agent_path(args["env_id"], "networks", "prune"), agent_token=args.get("agent_token"))
+    body = await api_request("POST", agent_path(args["env_id"], "networks", "prune"))
     report = nested(body, "data")
     report = report if isinstance(report, dict) else {}
     deleted = [name for name in report.get("networksDeleted") or [] if isinstance(name, str)]
@@ -94,13 +94,13 @@ def _connected(network: dict[str, Any]) -> list[str]:
     return names
 
 
-async def _removal_preview(network_id: str, env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _removal_preview(network_id: str, env_id: str) -> dict[str, Any]:
     """What ``remove_network`` is about to remove: name, driver and the connected containers.  One GET.
 
     The inspect call is not optional — a network Docker does not know is an
     error and nothing is proposed.
     """
-    body = await api_request("GET", agent_path(env_id, "networks", network_id), agent_token=agent_token)
+    body = await api_request("GET", agent_path(env_id, "networks", network_id))
     network = nested(body, "data")
     network = network if isinstance(network, dict) else {}
     preview: dict[str, Any] = {}
@@ -162,7 +162,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List Docker networks (compact: id, name, driver, scope, inUse).
 
@@ -177,32 +176,30 @@ def register(mcp: FastMCP) -> None:
             detail=detail,
             extra_keys=("counts",),
             filters_hint=_FILTERS_HINT,
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def create_network(name: str, driver: str = "bridge", env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def create_network(name: str, driver: str = "bridge", env_id: str = "0") -> Any:
         """Create a new network in the given environment."""
         payload = {"name": name, "driver": driver}
-        return await api_request("POST", agent_path(env_id, "networks"), json=payload, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "networks"), json=payload)
 
     @tool(mcp)
-    async def inspect_network(network_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def inspect_network(network_id: str, env_id: str = "0") -> Any:
         """Inspect a specific network."""
-        return await api_request("GET", agent_path(env_id, "networks", network_id), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "networks", network_id))
 
     @tool(mcp)
     async def remove_network(
         network_id: Annotated[str, Field(description="Network ID (full or short) or name, as list_networks shows it.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Remove a network. Asks for confirmation, showing its name and the containers connected to it."""
         endpoint = agent_path(env_id, "networks", network_id)
         warning = f"Removes network '{clip(network_id, 80)}'. Containers configured for it fail to start until it exists again."
         extra: dict[str, Any] = {}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            preview = await _removal_preview(network_id, env_id, agent_token)
+            preview = await _removal_preview(network_id, env_id)
             warning = _removal_warning(network_id, preview)
             extra = {"network": preview}
         return await propose_operation(
@@ -211,7 +208,6 @@ def register(mcp: FastMCP) -> None:
             endpoint=endpoint,
             method="DELETE",
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
@@ -221,31 +217,24 @@ def register(mcp: FastMCP) -> None:
         network_id: str,
         container: Annotated[str, Field(description="Container name or ID (full or short).")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Connect a container to a network."""
         payload = {"containerId": container}
-        return await api_request(
-            "POST", agent_path(env_id, "networks", network_id), params={"action": "connect"}, json=payload, agent_token=agent_token
-        )
+        return await api_request("POST", agent_path(env_id, "networks", network_id), params={"action": "connect"}, json=payload)
 
     @tool(mcp)
     async def disconnect_container_from_network(
         network_id: str,
         container: Annotated[str, Field(description="Container name or ID (full or short).")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Disconnect a container from a network."""
         payload = {"containerId": container, "force": False}
-        return await api_request(
-            "POST", agent_path(env_id, "networks", network_id), params={"action": "disconnect"}, json=payload, agent_token=agent_token
-        )
+        return await api_request("POST", agent_path(env_id, "networks", network_id), params={"action": "disconnect"}, json=payload)
 
     @tool(mcp)
     async def prune_networks(
         env_id: str = "0",
-        agent_token: str | None = None,
         dry_run: Annotated[
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
@@ -256,7 +245,7 @@ def register(mcp: FastMCP) -> None:
         """
         agent_path(env_id, "networks", "prune")  # a bad env_id is refused here, before anything is fetched or proposed
         if dry_run:
-            preview = await _prune_preview(env_id, agent_token)
+            preview = await _prune_preview(env_id)
             return {
                 "dry_run": True,
                 "action": "prune_networks",
@@ -269,7 +258,7 @@ def register(mcp: FastMCP) -> None:
         )
         extra: dict[str, Any] = {}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            preview = await _prune_preview(env_id, agent_token)
+            preview = await _prune_preview(env_id)
             count = counted(preview["count"], bool(preview.get("count_is_minimum")))
             warning += f" Right now {count} unused network(s) are listed."
             extra = {"would_remove": preview}
@@ -277,19 +266,18 @@ def register(mcp: FastMCP) -> None:
             action="prune_networks",
             target="unused networks",
             executor=PRUNE_NETWORKS,
-            executor_args={"env_id": env_id, "agent_token": agent_token},
+            executor_args={"env_id": env_id},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
 
     @tool(mcp)
-    async def get_network_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_network_counts(env_id: str = "0") -> Any:
         """Get network counts for the given environment."""
-        return await api_request("GET", agent_path(env_id, "networks", "counts"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "networks", "counts"))
 
     @tool(mcp)
-    async def get_network_topology(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_network_topology(env_id: str = "0") -> Any:
         """Get network topology for the given environment."""
-        return await api_request("GET", agent_path(env_id, "networks", "topology"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "networks", "topology"))

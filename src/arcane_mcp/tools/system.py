@@ -98,13 +98,13 @@ def _image_row(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _prune_preview(body: dict[str, dict[str, str]], env_id: str) -> dict[str, Any]:
     """What ``POST .../system/prune`` with ``body`` would remove right now.  GET requests only.
 
     One :func:`arcane_mcp.previews.category` per selected kind, each with a
     one-line ``summary`` (the line a confirmation shows).
     """
-    usage, usage_failure = await try_api_request("GET", agent_path(env_id, "system", "df"), agent_token=agent_token)
+    usage, usage_failure = await try_api_request("GET", agent_path(env_id, "system", "df"))
     sizes = nested(usage, "data")
     sizes = sizes if isinstance(sizes, dict) else {}
     would: dict[str, Any] = {}
@@ -116,14 +116,14 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
     if "containers" in body:
         # Docker's prune does not know Arcane's "hidden" / "internal" marks: list those too.
         params = {"status": PRUNABLE_STATES, "includeInternal": True, "includeHidden": True}
-        found, more = await scan(agent_path(env_id, "containers"), params, agent_token)
+        found, more = await scan(agent_path(env_id, "containers"), params)
         stopped = found
         rows = [_container_row(item) for item in found]
         would["containers"] = category(rows, incomplete=more, size=byte_count(sizes.get("stoppedContainersBytes")), mode="stopped")
 
     if "images" in body:
         mode = body["images"]["mode"]
-        found, more = await scan(agent_path(env_id, "images"), {"inUse": "false"}, agent_token)
+        found, more = await scan(agent_path(env_id, "images"), {"inUse": "false"})
         unused = [item for item in found if mode == "all" or is_dangling_image(item)]
         if mode == "all":
             size = byte_count(sizes.get("unusedImagesBytes"))
@@ -135,7 +135,7 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
     if "volumes" in body:
         mode = body["volumes"]["mode"]
         params = {"inUse": "false", "label": ANONYMOUS_VOLUME_LABEL if mode == "anonymous" else None}
-        found, more = await scan(agent_path(env_id, "volumes"), params, agent_token)
+        found, more = await scan(agent_path(env_id, "volumes"), params)
         if mode == "all":
             size = byte_count(sizes.get("unusedVolumesBytes"))
         else:
@@ -153,7 +153,7 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
                 would["volumes"]["also_removed_omitted"] = len(at_risk) - PREVIEW_ITEMS
 
     if "networks" in body:
-        found, more = await scan(agent_path(env_id, "networks"), {"inUse": "false"}, agent_token)
+        found, more = await scan(agent_path(env_id, "networks"), {"inUse": "false"})
         rows = [
             {**({"id": short_id(item["id"])} if item.get("id") else {}), **pick(item, "name", "driver")}
             for item in found
@@ -193,7 +193,7 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
     return preview
 
 
-async def _containers_in(states: str, env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _containers_in(states: str, env_id: str) -> dict[str, Any]:
     """Preview of a bulk container action: how many containers are in ``states`` now, and the first names."""
     found = await fetch_list(
         agent_path(env_id, "containers"),
@@ -201,31 +201,30 @@ async def _containers_in(states: str, env_id: str, agent_token: str | None) -> d
         limit=PREVIEW_ITEMS,
         compact=_container_row,
         apply_budget=False,
-        agent_token=agent_token,
     )
     names = [str(row.get("name") or row.get("id") or "?") for row in found["items"] if isinstance(row, dict)]
     total = found["total"] if isinstance(found["total"], int) else len(names)
     return {"count": total, "containers": names, **({"containers_omitted": total - len(names)} if total > len(names) else {})}
 
 
-async def _bulk_extra(what: str, states: str, env_id: str, agent_token: str | None) -> tuple[str, dict[str, Any]]:
+async def _bulk_extra(what: str, states: str, env_id: str) -> tuple[str, dict[str, Any]]:
     """``(sentence for the warning, extra for the proposal)``; nothing is fetched when nobody would read it."""
     if not preview_wanted():
         return "", {}
-    preview = await _containers_in(states, env_id, agent_token)
+    preview = await _containers_in(states, env_id)
     return f" Right now that is {preview['count']} {what} container(s).", preview
 
 
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
-    async def get_docker_info(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_docker_info(env_id: str = "0") -> Any:
         """Get the Docker daemon's information for an environment (version, counts, storage driver, resources)."""
-        return await api_request("GET", agent_path(env_id, "system", "docker", "info"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "system", "docker", "info"))
 
     @tool(mcp)
-    async def get_docker_version(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_docker_version(env_id: str = "0") -> Any:
         """Get Docker version for the given environment."""
-        return await api_request("GET", agent_path(env_id, "version"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "version"))
 
     @tool(mcp)
     async def prune_system(
@@ -246,7 +245,6 @@ def register(mcp: FastMCP) -> None:
             Field(description="none: keep the build cache. unused: records not in use. all: the whole cache."),
         ] = "none",
         env_id: str = "0",
-        agent_token: str | None = None,
         dry_run: Annotated[
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
@@ -273,7 +271,7 @@ def register(mcp: FastMCP) -> None:
             )
         target = f"system:{env_id}"
         if dry_run:
-            preview = await _prune_preview(body, env_id, agent_token)
+            preview = await _prune_preview(body, env_id)
             preview.pop("cascade")
             return {
                 "dry_run": True,
@@ -285,7 +283,7 @@ def register(mcp: FastMCP) -> None:
         extra: dict[str, Any] = {}
         cascade = ""
         if preview_wanted():  # whoever approves sees one line per category
-            preview = await _prune_preview(body, env_id, agent_token)
+            preview = await _prune_preview(body, env_id)
             extra = {"would_remove": {name: entry["summary"] for name, entry in preview["would_remove"].items()}}
             if "reclaimable" in preview:
                 extra["reclaimable"] = preview["reclaimable"]
@@ -301,19 +299,18 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             body=body,
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive: permanently removes unused Docker resources in environment {env_id}: {selected}.{cascade} "
             "Runs in the background; the outcome is in the activity the result names.",
             extra=extra,
         )
 
     @tool(mcp)
-    async def get_system_health(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_system_health(env_id: str = "0") -> Any:
         """Get system health metrics for the given environment."""
         # v3 serves HEAD only on this route (GET 404s) and HEAD has no body,
         # so the status code *is* the answer: 200 = daemon responsive.
         # `healthy: False` is a real result, not an error, so no raise_for_status.
-        resp = await api_request("HEAD", agent_path(env_id, "system", "health"), raw=True, agent_token=agent_token)
+        resp = await api_request("HEAD", agent_path(env_id, "system", "health"), raw=True)
         return {
             "status": resp.status_code,
             "healthy": resp.status_code == 200,
@@ -321,12 +318,12 @@ def register(mcp: FastMCP) -> None:
         }
 
     @tool(mcp)
-    async def check_system_upgrade(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def check_system_upgrade(env_id: str = "0") -> Any:
         """Check if a system upgrade is available for the given environment."""
-        return await api_request("GET", agent_path(env_id, "system", "upgrade", "check"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "system", "upgrade", "check"))
 
     @tool(mcp)
-    async def trigger_upgrade(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def trigger_upgrade(env_id: str = "0") -> Any:
         """Upgrade Arcane itself to the newest version (it restarts). Asks for confirmation."""
         # v3 moved system upgrade onto the job system: POST /system/upgrade/jobs
         # returns 202 JSON (an UpgradeJob envelope), not an action stream — the
@@ -338,7 +335,6 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             body={"environmentIds": [env_id]},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive: upgrades Arcane in environment {env_id}. Its container is replaced and the API is "
             "unavailable while it restarts; there is no downgrade through this server.",
         )
@@ -346,11 +342,10 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def start_all_containers(
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Start every container that is not running (exited or created). Asks for confirmation."""
         endpoint = agent_path(env_id, "system", "containers")
-        now, extra = await _bulk_extra("exited or created", "exited,created", env_id, agent_token)
+        now, extra = await _bulk_extra("exited or created", "exited,created", env_id)
         return await propose_operation(
             action="start_all_containers",
             target=f"system:{env_id}",
@@ -358,7 +353,6 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             params={"action": "startall"},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Starts every exited or created container in environment {env_id}, also ones that were stopped on purpose.{now}",
             extra=extra,
         )
@@ -366,11 +360,10 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def start_stopped_containers(
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Start every exited container (not ones that were created but never started). Asks for confirmation."""
         endpoint = agent_path(env_id, "system", "containers")
-        now, extra = await _bulk_extra("exited", "exited", env_id, agent_token)
+        now, extra = await _bulk_extra("exited", "exited", env_id)
         return await propose_operation(
             action="start_stopped_containers",
             target=f"system:{env_id}",
@@ -378,7 +371,6 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             params={"action": "startstopped"},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Starts every exited container in environment {env_id}, also ones that were stopped on purpose.{now}",
             extra=extra,
         )
@@ -386,11 +378,10 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def stop_all_containers(
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Stop every container in the environment except Arcane's own. Asks for confirmation."""
         endpoint = agent_path(env_id, "system", "containers")
-        now, extra = await _bulk_extra("running", "running", env_id, agent_token)
+        now, extra = await _bulk_extra("running", "running", env_id)
         return await propose_operation(
             action="stop_all_containers",
             target=f"system:{env_id}",
@@ -398,7 +389,6 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             params={"action": "stopall"},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive: stops every container in environment {env_id} except Arcane's own; every service on it goes down.{now}",
             extra=extra,
         )

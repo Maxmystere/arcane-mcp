@@ -86,7 +86,6 @@ async def fetch_events(
     limit: int,
     start: int = 0,
     detail: bool = False,
-    agent_token: str | None = None,
 ) -> dict[str, Any]:
     """Fetch one window of an event collection (``/events`` or ``/events/agent/{id}``).
 
@@ -109,7 +108,6 @@ async def fetch_events(
             detail=detail,
             include_total=True,
             filters_hint=EVENT_FILTERS_HINT,
-            agent_token=agent_token,
         )
 
     cutoff = parse_since(since)
@@ -131,7 +129,6 @@ async def fetch_events(
             start=offset,
             detail=True,
             apply_budget=False,
-            agent_token=agent_token,
         )
         rows = page["items"]
         reached_cutoff = False

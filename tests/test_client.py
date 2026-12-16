@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -37,18 +38,6 @@ def test_require_client_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """require_client returns a client when env vars are set."""
     c = client.require_client()
     assert c is not None
-
-
-def test_build_headers_empty() -> None:
-    """_build_headers returns empty dict when no agent_token."""
-    result = client._build_headers()
-    assert result == {}
-
-
-def test_build_headers_with_token() -> None:
-    """_build_headers returns agent token header."""
-    result = client._build_headers(agent_token="tok_abc")
-    assert result == {"X-Arcane-Agent-Token": "tok_abc"}
 
 
 # ── path building ─────────────────────────────────────────────────────
@@ -404,20 +393,26 @@ async def test_api_request_returns_json_and_sends_api_key(httpx_mock: HTTPXMock)
 
 
 @pytest.mark.asyncio
-async def test_api_request_params_json_and_agent_token(httpx_mock: HTTPXMock) -> None:
+async def test_api_request_params_and_json(httpx_mock: HTTPXMock) -> None:
     httpx_mock.add_response(json={"ok": True})
-    await client.api_request(
-        "POST",
-        client.agent_path("0", "projects", "p1", "deploy"),
-        params={"action": "pull"},
-        json={},
-        agent_token="tok_abc",
-    )
+    await client.api_request("POST", client.agent_path("0", "projects", "p1", "deploy"), params={"action": "pull"}, json={})
     request = httpx_mock.get_requests()[0]
     assert str(request.url) == f"{HOST}/api/agents/0/projects/p1/deploy?action=pull"
     assert request.content == b"{}"
     assert request.headers["content-type"] == "application/json"
-    assert request.headers["X-Arcane-Agent-Token"] == "tok_abc"
+    assert "X-Arcane-Agent-Token" not in request.headers
+
+
+@pytest.mark.asyncio
+async def test_api_request_takes_no_credential_and_no_header(httpx_mock: HTTPXMock) -> None:
+    """Phase 5: the API key on the client is the only credential; a caller cannot add or replace a header."""
+    parameters = inspect.signature(client.api_request).parameters
+    assert set(parameters) == {"method", "path", "params", "json", "files", "stream", "raw"}
+    with pytest.raises(TypeError):
+        await client.api_request("GET", client.agent_path("0", "version"), agent_token="tok_abc")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        await client.api_request("GET", client.agent_path("0", "version"), headers={"X-Api-Key": "other"})  # type: ignore[call-arg]
+    assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio

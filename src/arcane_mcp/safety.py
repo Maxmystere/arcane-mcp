@@ -471,7 +471,6 @@ class Operation:
     body: dict[str, Any] | None = None
     params: dict[str, Any] | None = None
     encoding: str = "json"
-    agent_token: str | None = None
     executor: str | None = None
     executor_args: dict[str, Any] | None = None
     warning: str = ""
@@ -620,7 +619,6 @@ async def execute_operation(operation: Operation, *, mode: str) -> Any:
                 json=json_body,
                 files=files,
                 stream=operation.encoding == "stream",
-                agent_token=operation.agent_token,
             )
     except Exception as exc:
         clear_cache()  # the request may have been applied before it failed
@@ -796,7 +794,6 @@ async def propose_operation(
     body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     env_id: str | None = "0",
-    agent_token: str | None = None,
     encoding: str = "json",
     warning: str | None = None,
     extra: dict[str, Any] | None = None,
@@ -871,7 +868,6 @@ async def propose_operation(
         body=body,
         params=params,
         encoding=encoding,
-        agent_token=agent_token,
         executor=executor,
         executor_args=executor_args,
         extra=dict(extra or {}),

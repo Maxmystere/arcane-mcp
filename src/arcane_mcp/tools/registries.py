@@ -88,7 +88,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List the configured container registries (compact: id, url, username, registryType, enabled, description).
 
@@ -102,7 +101,6 @@ def register(mcp: FastMCP) -> None:
             # Not fetch_list's own detail switch: full records are filtered too.
             compact=_registry_detail if detail else _registry_summary,
             filters_hint="Filters: search.",
-            agent_token=agent_token,
         )
         return unmasked(listing)  # every item passed _registry_detail / _registry_summary
 
@@ -113,7 +111,6 @@ def register(mcp: FastMCP) -> None:
         username: str = "",
         password: Password = "",
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Add a container registry with its login. The answer is the stored record without credentials."""
         # v3 ``ContainerRegistry`` has no ``name`` / ``password``: they are ``description`` / ``token``.
@@ -124,12 +121,12 @@ def register(mcp: FastMCP) -> None:
             payload["username"] = username
         if password:
             payload["token"] = password
-        return _without_credentials(await api_request("POST", api_path("registries"), json=payload, agent_token=agent_token))
+        return _without_credentials(await api_request("POST", api_path("registries"), json=payload))
 
     @tool(mcp)
-    async def get_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_registry(registry_id: RegistryId, env_id: str = "0") -> Any:
         """Get one container registry's settings (url, username, type, enabled); credentials are never returned."""
-        return _without_credentials(await api_request("GET", api_path("registries", registry_id), agent_token=agent_token))
+        return _without_credentials(await api_request("GET", api_path("registries", registry_id)))
 
     @tool(mcp)
     async def update_registry(
@@ -141,7 +138,6 @@ def register(mcp: FastMCP) -> None:
             str | None, Field(description="New password or access token. It is stored by Arcane and never returned or logged.")
         ] = None,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Change a container registry; only the given fields are sent. Asks for confirmation; no credential is returned."""
         payload: dict[str, Any] = {}
@@ -163,7 +159,7 @@ def register(mcp: FastMCP) -> None:
         endpoint = api_path("registries", registry_id)
         extra: dict[str, Any] = {}
         if preview_wanted():  # also the existence check: an unknown id is this request's 404
-            record = nested(await api_request("GET", endpoint, agent_token=agent_token), "data")
+            record = nested(await api_request("GET", endpoint), "data")
             if isinstance(record, dict):
                 extra["registry"] = _registry_summary(_registry_detail(record))
         # Gated although it deletes nothing: the stored login is overwritten and Arcane never returns the
@@ -175,20 +171,19 @@ def register(mcp: FastMCP) -> None:
             method="PATCH",
             body=payload,
             env_id=None,
-            agent_token=agent_token,
             warning=f"Changes registry {clip(registry_id, 80)}: {'; '.join(changes)}. Pulls from it use the new settings at once.",
             extra=extra,
         )
 
     @tool(mcp)
-    async def delete_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def delete_registry(registry_id: RegistryId, env_id: str = "0") -> Any:
         """Delete a container registry and its stored login. Asks for confirmation."""
         endpoint = api_path("registries", registry_id)
         warning = "Destructive: deletes the registry entry and its stored login; pulls from that registry then run without credentials."
         extra: dict[str, Any] = {}
         if preview_wanted():  # nobody reads a preview when the call executes at once
             # Also the existence check: an unknown id is this request's 404 and nothing is proposed.
-            record = nested(await api_request("GET", endpoint, agent_token=agent_token), "data")
+            record = nested(await api_request("GET", endpoint), "data")
             if isinstance(record, dict):
                 summary = _registry_summary(_registry_detail(record))  # masked first: the warning is free text
                 extra = {"registry": summary}
@@ -201,17 +196,15 @@ def register(mcp: FastMCP) -> None:
             endpoint=endpoint,
             method="DELETE",
             env_id=None,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
 
     @tool(mcp)
-    async def test_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def test_registry(registry_id: RegistryId, env_id: str = "0") -> Any:
         """Try the stored login against the registry; a failed login is an error."""
         return await api_request(
             "POST",
             api_path("registries", registry_id),
             params={"action": "test"},
-            agent_token=agent_token,
         )

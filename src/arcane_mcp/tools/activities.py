@@ -53,7 +53,7 @@ _MESSAGE_LENGTH = 200
 FINISHED_STATUSES = ("success", "failed", "cancelled")
 
 
-async def _finished_count(env_id: str, agent_token: str | None) -> int | None:
+async def _finished_count(env_id: str) -> int | None:
     """How many activities a history clear would delete right now (one GET); ``None`` when Arcane reports no total."""
     found = await fetch_list(
         agent_path(env_id, "activities"),
@@ -62,7 +62,6 @@ async def _finished_count(env_id: str, agent_token: str | None) -> int | None:
         detail=True,
         include_total=True,
         apply_budget=False,
-        agent_token=agent_token,
     )
     total = found["total"]
     return total if isinstance(total, int) else None
@@ -123,7 +122,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List Arcane's long-running operations (pulls, deploys, auto-updates), in progress first, then newest.
 
@@ -145,7 +143,6 @@ def register(mcp: FastMCP) -> None:
             detail=detail,
             include_total=True,
             filters_hint=_ACTIVITY_FILTERS_HINT,
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -154,14 +151,13 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         tail: Annotated[int, Field(description="How many of the latest log messages to return (max 500).")] = 50,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """Get one activity (status, resource, times, error) with its latest log messages, oldest first."""
         if isinstance(tail, bool) or not isinstance(tail, int) or tail < 1:
             raise ValueError(f"tail must be an integer >= 1, got {tail!r}.")
         tail = min(tail, MAX_ACTIVITY_MESSAGES)
         # Arcane returns the newest `limit` messages in chronological order.
-        body = await api_request("GET", agent_path(env_id, "activities", activity_id), params={"limit": tail}, agent_token=agent_token)
+        body = await api_request("GET", agent_path(env_id, "activities", activity_id), params={"limit": tail})
         if detail:
             return body
         data = nested(body, "data")
@@ -179,19 +175,17 @@ def register(mcp: FastMCP) -> None:
         return result
 
     @tool(mcp)
-    async def cancel_activity(activity_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def cancel_activity(activity_id: str, env_id: str = "0") -> Any:
         """Cancel a running background activity."""
         return await api_request(
             "POST",
             agent_path(env_id, "activities", activity_id),
             params={"action": "cancel"},
-            agent_token=agent_token,
         )
 
     @tool(mcp)
     async def clear_activity_history(
         env_id: str = "0",
-        agent_token: str | None = None,
         dry_run: Annotated[
             bool, Field(description="true: only count what would be deleted. false: delete (asks for confirmation).")
         ] = True,
@@ -203,7 +197,7 @@ def register(mcp: FastMCP) -> None:
         endpoint = agent_path(env_id, "activities", "history")  # a bad env_id is refused before anything is fetched
         kept = "Queued and running activities stay."
         if dry_run:
-            count = await _finished_count(env_id, agent_token)
+            count = await _finished_count(env_id)
             return {
                 "dry_run": True,
                 "action": "clear_activity_history",
@@ -215,7 +209,7 @@ def register(mcp: FastMCP) -> None:
         warning = f"Deletes every finished activity of environment {env_id} with its log messages; this cannot be undone. {kept}"
         extra: dict[str, Any] = {}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            count = await _finished_count(env_id, agent_token)
+            count = await _finished_count(env_id)
             if count is not None:
                 warning += f" Right now that is {count} activities."
                 extra = {"would_delete": count}
@@ -225,7 +219,6 @@ def register(mcp: FastMCP) -> None:
             endpoint=endpoint,
             method="DELETE",
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
@@ -241,7 +234,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List Arcane's event log (container start/die, deploys, pulls, errors, logins) for all environments, newest first.
 
@@ -258,7 +250,6 @@ def register(mcp: FastMCP) -> None:
             limit=limit,
             start=start,
             detail=detail,
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -273,7 +264,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List the event log of one environment, newest first.
 
@@ -292,13 +282,11 @@ def register(mcp: FastMCP) -> None:
             limit=limit,
             start=start,
             detail=detail,
-            agent_token=agent_token,
         )
 
     @tool(mcp)
     async def delete_event(
         event_id: Annotated[str, Field(description="Event id from list_events.")],
-        agent_token: str | None = None,
     ) -> Any:
         """Delete one record from Arcane's event log for good. Asks for confirmation."""
         return await propose_operation(
@@ -307,6 +295,5 @@ def register(mcp: FastMCP) -> None:
             endpoint=api_path("events", event_id),
             method="DELETE",
             env_id=None,
-            agent_token=agent_token,
             warning=f"Deletes event {clip(event_id, 80)} from Arcane's event log; the record cannot be restored.",
         )

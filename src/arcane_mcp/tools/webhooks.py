@@ -94,7 +94,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List webhooks (compact: id, name, targetType, targetName or targetId, actionType, enabled, lastTriggeredAt).
 
@@ -107,7 +106,6 @@ def register(mcp: FastMCP) -> None:
             start=start,
             # Not fetch_list's own detail switch: full records are filtered too.
             compact=_without_secrets if detail else _webhook_summary,
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -117,7 +115,6 @@ def register(mcp: FastMCP) -> None:
         action_type: str,
         target_id: str = "",
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Create a webhook that triggers a container, project or updater action.
 
@@ -134,28 +131,25 @@ def register(mcp: FastMCP) -> None:
         }
         if target_id:
             body["targetId"] = target_id
-        return _created(await api_request("POST", agent_path(env_id, "webhooks"), json=body, agent_token=agent_token))
+        return _created(await api_request("POST", agent_path(env_id, "webhooks"), json=body))
 
     @tool(mcp)
     async def update_webhook(
         webhook_id: str,
         enabled: bool,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Enable or disable a webhook."""
         return await api_request(
             "PATCH",
             agent_path(env_id, "webhooks", webhook_id),
             json={"enabled": enabled},
-            agent_token=agent_token,
         )
 
     @tool(mcp)
     async def delete_webhook(
         webhook_id: Annotated[str, Field(description="Webhook id from list_webhooks.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Delete a webhook; its token stops working for good. Asks for confirmation, showing what the hook triggers."""
         endpoint = agent_path(env_id, "webhooks", webhook_id)
@@ -164,7 +158,7 @@ def register(mcp: FastMCP) -> None:
         extra: dict[str, Any] = {}
         if preview_wanted():  # nobody reads a preview when the call executes at once
             # The list is the only read the API has; it is optional here — the DELETE itself answers 404 for an unknown id.
-            body, _ = await try_api_request("GET", agent_path(env_id, "webhooks"), agent_token=agent_token)
+            body, _ = await try_api_request("GET", agent_path(env_id, "webhooks"))
             rows = nested(body, "data")
             hook = (
                 next((row for row in rows if isinstance(row, dict) and row.get("id") == webhook_id), None)
@@ -183,7 +177,6 @@ def register(mcp: FastMCP) -> None:
             endpoint=endpoint,
             method="DELETE",
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )

@@ -11,6 +11,7 @@ import json
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import PROJECT_ID as P1
@@ -634,7 +635,7 @@ async def test_gated_tool_keeps_action_param_separate(ops_mcp: Any, httpx_mock: 
     assert dict(request.url.params) == {"action": "restart"}
 
 
-# ── agent_token plumbing ──────────────────────────────────────────────
+# ── no agent token (Phase 5) ──────────────────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -642,19 +643,22 @@ async def test_gated_tool_keeps_action_param_separate(ops_mcp: Any, httpx_mock: 
     "tool_name",
     ["list_projects", "get_project_counts", "get_project", "redeploy_project", "archive_project", "get_project_compose"],
 )
-async def test_agent_token_is_forwarded(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
-    httpx_mock.add_response(json={"success": True, "data": []})
+async def test_agent_token_is_not_an_argument(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
     kwargs: dict[str, Any] = {} if tool_name in ("list_projects", "get_project_counts") else {"project": P1}
-    await call_tool(mcp, tool_name, agent_token="tok_abc", **kwargs)
-    assert httpx_mock.get_requests()[0].headers["X-Arcane-Agent-Token"] == "tok_abc"
+    with pytest.raises(ValidationError, match="agent_token"):  # refused by the schema, before the tool runs
+        await call_tool(mcp, tool_name, agent_token="tok_abc", **kwargs)
+    assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio
-async def test_agent_token_is_replayed_on_confirm(ops_mcp: Any, httpx_mock: Any) -> None:
+async def test_a_remote_environment_is_reached_with_the_api_key_alone(ops_mcp: Any, httpx_mock: Any) -> None:
+    """Arcane attaches the agent's own token when it proxies (docs/api-notes.md §1.6); the replay sends none either."""
     httpx_mock.add_response(json={"success": True, "data": {"id": P1, "name": "myapp"}}, is_reusable=True)
-    proposal = await call_tool(ops_mcp, "project_down", project=P1, agent_token="tok_abc")
+    proposal = await call_tool(ops_mcp, "project_down", project=P1, env_id="env-remote")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert [r.headers["X-Arcane-Agent-Token"] for r in httpx_mock.get_requests()] == ["tok_abc", "tok_abc"]  # verification and replay
+    requests = httpx_mock.get_requests()
+    assert [r.url.path for r in requests] == [f"/api/agents/env-remote/projects/{P1}"] * 2  # verification and replay
+    assert all(r.headers["X-Api-Key"] == "test-key-abc123" and "X-Arcane-Agent-Token" not in r.headers for r in requests)
 
 
 # ── error shape ───────────────────────────────────────────────────────

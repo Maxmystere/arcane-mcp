@@ -54,7 +54,7 @@ def _image_row(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def _prune_preview(mode: str, env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _prune_preview(mode: str, env_id: str) -> dict[str, Any]:
     """What ``POST .../images/prune`` with ``{"mode": mode}`` would remove right now.  GET requests only.
 
     Candidates are the images no container uses (``inUse=false`` — Arcane
@@ -62,14 +62,14 @@ async def _prune_preview(mode: str, env_id: str, agent_token: str | None) -> dic
     Docker's rule); ``dangling`` keeps those without a tag, exactly what
     Docker's ``dangling=true`` filter selects.  Largest first.
     """
-    unused, incomplete = await scan(agent_path(env_id, "images"), {"inUse": "false", "sort": "size", "order": "desc"}, agent_token)
+    unused, incomplete = await scan(agent_path(env_id, "images"), {"inUse": "false", "sort": "size", "order": "desc"})
     selected = unused if mode == "all" else [item for item in unused if not image_tags(item)]
     notes = [ESTIMATE_NOTE]
 
     size: int | None = None
     if mode == "all":
         # Arcane's own figure for "all unused images": unique bytes, shared layers not counted twice.
-        usage, _ = await try_api_request("GET", agent_path(env_id, "system", "df"), agent_token=agent_token)
+        usage, _ = await try_api_request("GET", agent_path(env_id, "system", "df"))
         size = byte_count(nested(usage, "data", "unusedImagesBytes"))
     if size is None:
         size = sum(byte_count(item.get("size")) or 0 for item in selected)
@@ -102,7 +102,6 @@ async def _run_prune_images(args: dict[str, Any]) -> dict[str, Any]:
         "POST",
         agent_path(args["env_id"], "images", "prune"),
         json={"mode": mode},
-        agent_token=args.get("agent_token"),
     )
     report = nested(body, "data")
     report = report if isinstance(report, dict) else {}
@@ -132,7 +131,7 @@ def _used_by(item: dict[str, Any]) -> list[str]:
     return users
 
 
-async def _removal_preview(image: str, env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _removal_preview(image: str, env_id: str) -> dict[str, Any]:
     """What ``remove_image`` is about to remove: id, tags, size and who uses the image.  GET requests only.
 
     The inspect call is not optional — an image Docker does not know is an
@@ -140,7 +139,7 @@ async def _removal_preview(image: str, env_id: str, agent_token: str | None) -> 
     ``search`` matches the ID); when the image is not found there the preview
     says that usage is unknown rather than "unused".
     """
-    body = await api_request("GET", agent_path(env_id, "images", image), agent_token=agent_token)
+    body = await api_request("GET", agent_path(env_id, "images", image))
     details = nested(body, "data")
     details = details if isinstance(details, dict) else {}
     preview: dict[str, Any] = _image_row(details)
@@ -155,7 +154,6 @@ async def _removal_preview(image: str, env_id: str, agent_token: str | None) -> 
         limit=5,
         detail=True,
         apply_budget=False,
-        agent_token=agent_token,
     )
     # Docker tries the reference as a name first (``nginx`` = ``nginx:latest``), then as a prefix of the ID.
     named = bool({image, f"{image}:latest"} & set(image_tags(details)))
@@ -258,7 +256,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List images (compact: id, repoTags, size in bytes, inUse, hasUpdate).
 
@@ -280,14 +277,13 @@ def register(mcp: FastMCP) -> None:
             compact=_image_summary,
             detail=detail,
             filters_hint="Filters: search, in_use, updates, hardened, label.",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def pull_image(repository: str, tag: str = "latest", env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def pull_image(repository: str, tag: str = "latest", env_id: str = "0") -> Any:
         """Pull image from registry into environment."""
         body = {"repository": repository, "tag": tag}
-        return await api_request("POST", agent_path(env_id, "images", "pull"), json=body, stream=True, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "images", "pull"), json=body, stream=True)
 
     @tool(mcp)
     async def remove_image(
@@ -298,14 +294,13 @@ def register(mcp: FastMCP) -> None:
             bool, Field(description="true: remove although a container uses the image or it has tags in several repositories.")
         ] = False,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Remove an image (or one tag of it) from the environment. Asks for confirmation, showing its tags and what uses it."""
         endpoint = agent_path(env_id, "images", image_id)
         warning: str | None = None
         extra: dict[str, Any] = {"force": force}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            preview = await _removal_preview(image_id, env_id, agent_token)
+            preview = await _removal_preview(image_id, env_id)
             warning = _removal_warning(image_id, force, preview)
             extra = {"image": preview, "force": force}
         return await propose_operation(
@@ -315,22 +310,21 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             params={"force": force},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
 
     @tool(mcp)
-    async def inspect_image(image_id: str, env_id: str = "0", reveal_secrets: RevealSecrets = False, agent_token: str | None = None) -> Any:
+    async def inspect_image(image_id: str, env_id: str = "0", reveal_secrets: RevealSecrets = False) -> Any:
         """Inspect one image: tags, size, layers and config (cmd, env, labels). Secret-looking env values are redacted."""
-        result = await api_request("GET", agent_path(env_id, "images", image_id), agent_token=agent_token)
+        result = await api_request("GET", agent_path(env_id, "images", image_id))
         return secret_bearing_result(result, reveal=reveal_secrets, action="inspect_image", target=image_id, env_id=env_id)
 
     @tool(mcp)
-    async def tag_image(source: str, target: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def tag_image(source: str, target: str, env_id: str = "0") -> Any:
         """Tag an existing image with a new repository name."""
         body = {"repo": target}
-        return await api_request("POST", agent_path(env_id, "images", source, "tag"), json=body, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "images", source, "tag"), json=body)
 
     @tool(mcp)
     async def prune_images(
@@ -342,7 +336,6 @@ def register(mcp: FastMCP) -> None:
         dry_run: Annotated[
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
-        agent_token: str | None = None,
     ) -> Any:
         """Remove unused images; by default a dry run that lists what would be removed and how much space it frees.
 
@@ -350,7 +343,7 @@ def register(mcp: FastMCP) -> None:
         """
         agent_path(env_id, "images", "prune")  # a bad env_id is refused here, before anything is fetched or proposed
         if dry_run:
-            preview = await _prune_preview(mode, env_id, agent_token)
+            preview = await _prune_preview(mode, env_id)
             return {
                 "dry_run": True,
                 "action": "prune_images",
@@ -361,7 +354,7 @@ def register(mcp: FastMCP) -> None:
         warning = f"Destructive: deletes {what} in environment {env_id}. Deleted images have to be pulled or built again."
         extra: dict[str, Any] = {"mode": mode}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            preview = await _prune_preview(mode, env_id, agent_token)
+            preview = await _prune_preview(mode, env_id)
             count = counted(preview["count"], bool(preview.get("count_is_minimum")))
             warning += f" Right now that is {count} image(s), about {preview['reclaimable']}."
             extra = {"would_remove": preview}
@@ -369,62 +362,60 @@ def register(mcp: FastMCP) -> None:
             action="prune_images",
             target=f"{mode} images",
             executor=PRUNE_IMAGES,
-            executor_args={"env_id": env_id, "mode": mode, "agent_token": agent_token},
+            executor_args={"env_id": env_id, "mode": mode},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
 
     @tool(mcp)
-    async def get_image_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_image_counts(env_id: str = "0") -> Any:
         """Get image count statistics for the environment."""
-        return await api_request("GET", agent_path(env_id, "images", "counts"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", "counts"))
 
     @tool(mcp)
-    async def build_image(dockerfile_content: str, tag: str = "latest", env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def build_image(dockerfile_content: str, tag: str = "latest", env_id: str = "0") -> Any:
         """Build an image from Dockerfile content."""
         body = {"dockerfile": dockerfile_content, "tag": tag}
-        return await api_request("POST", agent_path(env_id, "images", "build"), json=body, stream=True, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "images", "build"), json=body, stream=True)
 
     @tool(mcp)
-    async def search_images(query: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def search_images(query: str, env_id: str = "0") -> Any:
         """Search images by name/query in the environment."""
         params = {"query": query}
-        return await api_request("GET", agent_path(env_id, "images", "search"), params=params, agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", "search"), params=params)
 
     @tool(mcp)
-    async def upload_image(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def upload_image(env_id: str = "0") -> Any:
         """Upload an image to the environment.
 
         Note: This tool calls the upload endpoint but does NOT handle
         multipart file uploads. Use a direct API client (curl, Postman)
         with a multipart/form-data request for actual file uploads.
         """
-        return await api_request("POST", agent_path(env_id, "images", "upload"), agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "images", "upload"))
 
     @tool(mcp)
-    async def get_image_history(image_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_image_history(image_id: str, env_id: str = "0") -> Any:
         """Get the build history for an image."""
-        return await api_request("GET", agent_path(env_id, "images", image_id, "history"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", image_id, "history"))
 
     @tool(mcp)
-    async def get_image_export(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_image_export(name: str, env_id: str = "0") -> Any:
         """Export an image by name (download its tar archive)."""
-        return await api_request("GET", agent_path(env_id, "images", name, "export"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", name, "export"))
 
     @tool(mcp)
-    async def get_image_attestations(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_image_attestations(name: str, env_id: str = "0") -> Any:
         """Get attestations for an image."""
-        return await api_request("GET", agent_path(env_id, "images", name, "attestations"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", name, "attestations"))
 
     @tool(mcp)
-    async def scan_image_vulnerabilities(image_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def scan_image_vulnerabilities(image_id: str, env_id: str = "0") -> Any:
         """Trigger a vulnerability scan on an image."""
         return await api_request(
             "POST",
             agent_path(env_id, "images", image_id, "vulnerabilities", "scan"),
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -441,20 +432,17 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List the vulnerabilities of one scanned image, worst first; `scan` has the scan status and counts per severity.
 
         Compact items: vulnerabilityId, severity, pkgName, installedVersion, fixedVersion (absent: no fix yet), title.
         """
-        full_id = await resolve_image_id(image_id, env_id, agent_token)
+        full_id = await resolve_image_id(image_id, env_id)
         if sort is None:
             sort, order = "severity", order or "desc"
         # The scan header is optional: the findings are the answer, and the
         # paginated list endpoint reports a missing scan itself.
-        summary, _ = await try_api_request(
-            "GET", agent_path(env_id, "images", full_id, "vulnerabilities", "summary"), agent_token=agent_token
-        )
+        summary, _ = await try_api_request("GET", agent_path(env_id, "images", full_id, "vulnerabilities", "summary"))
         header = nested(summary, "data")
         scan = pick(header, "status", "scanTime", "summary", "error") if isinstance(header, dict) else {}
         return await fetch_list(
@@ -466,36 +454,34 @@ def register(mcp: FastMCP) -> None:
             detail=detail,
             extra={"scan": scan} if scan else None,
             filters_hint="Filters: severity, search.",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def get_vulnerability_summary(image_id: ImageRef, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_vulnerability_summary(image_id: ImageRef, env_id: str = "0") -> Any:
         """Get one image's vulnerability counts per severity, from its last scan."""
-        full_id = await resolve_image_id(image_id, env_id, agent_token)
+        full_id = await resolve_image_id(image_id, env_id)
         return await api_request(
             "GET",
             agent_path(env_id, "images", full_id, "vulnerabilities", "summary"),
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def check_image_update(reference: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def check_image_update(reference: str, env_id: str = "0") -> Any:
         """Check the registry for a newer version of one image (reference: repo:tag)."""
         # v3 moved the image-update routes under /images/updates and renamed the
         # reference query parameter to `imageRef`.
         params = {"imageRef": reference}
-        return await api_request("GET", agent_path(env_id, "images", "updates", "check"), params=params, agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", "updates", "check"), params=params)
 
     @tool(mcp)
-    async def check_all_image_updates(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def check_all_image_updates(env_id: str = "0") -> Any:
         """Check for updates on all images in the environment."""
         # POST /images/updates/check?action=all — a batch body (`imageRefs`) is
         # only needed for action=batch.
         params = {"action": "all"}
-        return await api_request("POST", agent_path(env_id, "images", "updates", "check"), params=params, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "images", "updates", "check"), params=params)
 
     @tool(mcp)
-    async def get_image_update_summary(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_image_update_summary(env_id: str = "0") -> Any:
         """Get a summary of available image updates."""
-        return await api_request("GET", agent_path(env_id, "images", "updates", "summary"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "images", "updates", "summary"))

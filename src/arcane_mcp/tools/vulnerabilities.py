@@ -45,9 +45,9 @@ def _ignore_summary(item: dict[str, Any]) -> dict[str, Any]:
 
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
-    async def get_vulnerability_summary_all(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_vulnerability_summary_all(env_id: str = "0") -> Any:
         """Get the vulnerability counts per severity across all scanned images."""
-        return await api_request("GET", agent_path(env_id, "vulnerabilities", "summary"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "vulnerabilities", "summary"))
 
     @tool(mcp)
     async def list_all_vulnerabilities(
@@ -67,7 +67,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List vulnerabilities across all scanned images, worst first; there can be thousands, so filter by severity or image_name.
 
@@ -91,7 +90,6 @@ def register(mcp: FastMCP) -> None:
             compact=_finding_summary,
             detail=detail,
             filters_hint="Filters: severity, image_name, fix_available, search.",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -101,20 +99,19 @@ def register(mcp: FastMCP) -> None:
         pkg_name: str,
         reason: str = "",
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Ignore one vulnerability of one image; image_id, vulnerability_id and pkg_name as list_all_vulnerabilities shows them."""
         # v3 keys an ignore record on (imageId, vulnerabilityId, pkgName) and
         # matches the complete sha256 ID, so a short ID or repo:tag is looked
         # up first; an unknown image is an error and nothing is stored.
         payload: dict[str, Any] = {
-            "imageId": await resolve_image_id(image_id, env_id, agent_token),
+            "imageId": await resolve_image_id(image_id, env_id),
             "vulnerabilityId": vulnerability_id,
             "pkgName": pkg_name,
         }
         if reason:
             payload["reason"] = reason
-        return await api_request("POST", agent_path(env_id, "vulnerabilities", "ignored"), json=payload, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "vulnerabilities", "ignored"), json=payload)
 
     @tool(mcp)
     async def list_ignored_vulnerabilities(
@@ -125,7 +122,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List the vulnerability ignore records; an item's id is the `ignore_id` of unignore_vulnerability.
 
@@ -139,14 +135,12 @@ def register(mcp: FastMCP) -> None:
             compact=_ignore_summary,
             detail=detail,
             filters_hint="Filters: search.",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
     async def unignore_vulnerability(
         ignore_id: Annotated[str, Field(description="The ignore record's id, as list_ignored_vulnerabilities shows it.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Delete a vulnerability ignore record, so the finding counts again. Asks for confirmation."""
         return await propose_operation(
@@ -155,12 +149,11 @@ def register(mcp: FastMCP) -> None:
             endpoint=agent_path(env_id, "vulnerabilities", "ignored", ignore_id),
             method="DELETE",
             env_id=env_id,
-            agent_token=agent_token,
             warning="Deletes the ignore record with its reason: the finding is reported and counted again. "
             "It can be ignored again with ignore_vulnerability.",
         )
 
     @tool(mcp)
-    async def get_scanner_status(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_scanner_status(env_id: str = "0") -> Any:
         """Get vulnerability scanner (Trivy) status."""
-        return await api_request("GET", agent_path(env_id, "vulnerabilities", "scanner"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "vulnerabilities", "scanner"))

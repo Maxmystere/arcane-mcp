@@ -173,7 +173,6 @@ async def fetch_list(
     extra: Mapping[str, Any] | None = None,
     filters_hint: str | None = None,
     apply_budget: bool = True,
-    agent_token: str | None = None,
 ) -> dict[str, Any]:
     """Fetch up to ``limit`` items of a collection, starting at offset ``start``.
 
@@ -243,7 +242,7 @@ async def fetch_list(
     extras: dict[str, Any] = {}
 
     if not paginated:
-        body = await api_request("GET", path, params=query or None, agent_token=agent_token)
+        body = await api_request("GET", path, params=query or None)
         rows = _rows(body)
         items = rows[start : start + limit]
         total = len(rows) if total_exact else None
@@ -256,7 +255,7 @@ async def fetch_list(
             page_query: dict[str, Any] = {**query, "start": offset, "limit": min(PAGE_SIZE, limit - len(items))}
             if include_total and first:
                 page_query["includeTotal"] = "true"
-            body = await api_request("GET", path, params=page_query, agent_token=agent_token)
+            body = await api_request("GET", path, params=page_query)
             rows = _rows(body)
             pagination = body.get("pagination") if isinstance(body, Mapping) else None
             pagination = pagination if isinstance(pagination, Mapping) else {}

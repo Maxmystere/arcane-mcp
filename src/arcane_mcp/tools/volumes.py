@@ -119,9 +119,9 @@ def _volume_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def _computed_sizes(env_id: str, agent_token: str | None) -> dict[str, int]:
+async def _computed_sizes(env_id: str) -> dict[str, int]:
     """``{volume name: bytes}`` from ``GET .../volumes/sizes``; empty when that (slow, optional) call fails."""
-    body, _ = await try_api_request("GET", agent_path(env_id, "volumes", "sizes"), agent_token=agent_token)
+    body, _ = await try_api_request("GET", agent_path(env_id, "volumes", "sizes"))
     rows = nested(body, "data")
     sizes: dict[str, int] = {}
     for row in rows if isinstance(rows, list) else []:
@@ -132,21 +132,21 @@ async def _computed_sizes(env_id: str, agent_token: str | None) -> dict[str, int
     return sizes
 
 
-async def _prune_preview(env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _prune_preview(env_id: str) -> dict[str, Any]:
     """What ``POST .../volumes/prune`` would remove right now.  GET requests only.
 
     Candidates are the volumes no container references (``inUse=false``;
     Arcane's own volumes are not listed and not pruned).  Of those the prune
     takes the anonymous ones; the named ones are counted as kept.
     """
-    found, incomplete = await scan(agent_path(env_id, "volumes"), {"inUse": "false", "sort": "size", "order": "desc"}, agent_token)
+    found, incomplete = await scan(agent_path(env_id, "volumes"), {"inUse": "false", "sort": "size", "order": "desc"})
     unused = [item for item in found if isinstance(item.get("name"), str)]
     selected = [item for item in unused if is_anonymous_volume(item)]
     notes = [ESTIMATE_NOTE]
 
     sizes = {item["name"]: _volume_size(item) for item in selected}
     if any(size is None for size in sizes.values()):
-        computed = await _computed_sizes(env_id, agent_token)
+        computed = await _computed_sizes(env_id)
         sizes = {name: computed.get(name) if size is None else size for name, size in sizes.items()}
     unknown = sum(1 for size in sizes.values() if size is None)
     total = sum(size for size in sizes.values() if size is not None)
@@ -178,7 +178,7 @@ PRUNE_VOLUMES = "prune_volumes"
 async def _run_prune_volumes(args: dict[str, Any]) -> dict[str, Any]:
     """Executor of ``prune_volumes``: one POST, answered with how many volumes went and the space freed."""
     await report_progress("Pruning unused anonymous volumes")
-    body = await api_request("POST", agent_path(args["env_id"], "volumes", "prune"), agent_token=args.get("agent_token"))
+    body = await api_request("POST", agent_path(args["env_id"], "volumes", "prune"))
     report = nested(body, "data")
     report = report if isinstance(report, dict) else {}
     deleted = [name for name in report.get("volumesDeleted") or [] if isinstance(name, str)]
@@ -200,11 +200,9 @@ async def _run_prune_volumes(args: dict[str, Any]) -> dict[str, Any]:
 register_executor(PRUNE_VOLUMES, _run_prune_volumes)
 
 
-async def _container_names(ids: list[str], env_id: str, agent_token: str | None) -> list[str]:
+async def _container_names(ids: list[str], env_id: str) -> list[str]:
     """Names for the container IDs a volume reports as its users (one optional request; an unknown ID stays a short ID)."""
-    body, _ = await try_api_request(
-        "GET", agent_path(env_id, "containers"), params={"start": 0, "limit": _CONTAINER_LOOKUP}, agent_token=agent_token
-    )
+    body, _ = await try_api_request("GET", agent_path(env_id, "containers"), params={"start": 0, "limit": _CONTAINER_LOOKUP})
     rows = nested(body, "data")
     known: dict[str, str] = {}
     for row in rows if isinstance(rows, list) else []:
@@ -214,20 +212,20 @@ async def _container_names(ids: list[str], env_id: str, agent_token: str | None)
     return [known.get(container_id) or str(short_id(container_id)) for container_id in ids]
 
 
-async def _removal_preview(name: str, env_id: str, agent_token: str | None) -> dict[str, Any]:
+async def _removal_preview(name: str, env_id: str) -> dict[str, Any]:
     """What ``remove_volume`` is about to delete: driver, size, and the containers that reference it.  GET requests only.
 
     The inspect call is not optional — a volume Docker does not know is an
     error and nothing is proposed.  Size and container names are best effort.
     """
-    body = await api_request("GET", agent_path(env_id, "volumes", name), agent_token=agent_token)
+    body = await api_request("GET", agent_path(env_id, "volumes", name))
     volume = nested(body, "data")
     volume = volume if isinstance(volume, dict) else {}
     preview: dict[str, Any] = {"name": clip(volume.get("name") if isinstance(volume.get("name"), str) else name, 80)}
     preview.update(pick(volume, "driver"))
     size = _volume_size(volume)
     if size is None:
-        size = (await _computed_sizes(env_id, agent_token)).get(name)
+        size = (await _computed_sizes(env_id)).get(name)
     if size is None:
         preview["size"] = "unknown"
     else:
@@ -236,7 +234,7 @@ async def _removal_preview(name: str, env_id: str, agent_token: str | None) -> d
     users = [container_id for container_id in volume.get("containers") or [] if isinstance(container_id, str)]
     preview["in_use"] = bool(volume.get("inUse")) or bool(users)
     if users:
-        names = await _container_names(users[:USED_BY_ITEMS], env_id, agent_token)
+        names = await _container_names(users[:USED_BY_ITEMS], env_id)
         preview["used_by"] = names
         if len(users) > USED_BY_ITEMS:
             preview["used_by_omitted"] = len(users) - USED_BY_ITEMS
@@ -296,7 +294,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List volumes (compact: name, driver, inUse, size in bytes once Arcane has computed it).
 
@@ -318,7 +315,6 @@ def register(mcp: FastMCP) -> None:
             detail=detail,
             extra_keys=("counts",),
             filters_hint="Filters: search, in_use, label.",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -327,19 +323,18 @@ def register(mcp: FastMCP) -> None:
         driver: str = "local",
         labels: str | None = None,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Create a new volume. ``labels`` is a comma-separated ``key=value`` list."""
         body: dict[str, Any] = {"name": name, "driver": driver}
         parsed_labels = _labels_to_dict(labels)
         if parsed_labels:
             body["labels"] = parsed_labels
-        return await api_request("POST", agent_path(env_id, "volumes"), json=body, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "volumes"), json=body)
 
     @tool(mcp)
-    async def inspect_volume(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def inspect_volume(name: str, env_id: str = "0") -> Any:
         """Inspect a volume by name."""
-        return await api_request("GET", agent_path(env_id, "volumes", name), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "volumes", name))
 
     @tool(mcp)
     async def remove_volume(
@@ -348,14 +343,13 @@ def register(mcp: FastMCP) -> None:
             bool, Field(description="Passed to Docker's volume remove; it does not detach the volume from a container.")
         ] = False,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Remove a volume and the data in it. Asks for confirmation, showing its size and the containers that use it."""
         endpoint = agent_path(env_id, "volumes", name)
         warning = f"Deletes volume '{clip(name, 80)}' and everything stored in it. Only a backup can bring it back."
         extra: dict[str, Any] = {"force": force}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            preview = await _removal_preview(name, env_id, agent_token)
+            preview = await _removal_preview(name, env_id)
             warning = _removal_warning(preview)
             extra = {"volume": preview, "force": force}
         return await propose_operation(
@@ -365,7 +359,6 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             params={"force": str(force).lower()},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
@@ -373,7 +366,6 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def prune_volumes(
         env_id: str = "0",
-        agent_token: str | None = None,
         dry_run: Annotated[
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
@@ -384,7 +376,7 @@ def register(mcp: FastMCP) -> None:
         """
         agent_path(env_id, "volumes", "prune")  # a bad env_id is refused here, before anything is fetched or proposed
         if dry_run:
-            preview = await _prune_preview(env_id, agent_token)
+            preview = await _prune_preview(env_id)
             return {
                 "dry_run": True,
                 "action": "prune_volumes",
@@ -394,7 +386,7 @@ def register(mcp: FastMCP) -> None:
         warning = f"Destructive: deletes every unused anonymous volume in environment {env_id} with its data. This cannot be undone."
         extra: dict[str, Any] = {}
         if preview_wanted():  # nobody reads a preview when the call executes at once
-            preview = await _prune_preview(env_id, agent_token)
+            preview = await _prune_preview(env_id)
             count = counted(preview["count"], bool(preview.get("count_is_minimum")))
             warning += f" Right now that is {count} volume(s), about {preview['reclaimable']}."
             extra = {"would_remove": preview}
@@ -402,9 +394,8 @@ def register(mcp: FastMCP) -> None:
             action="prune_volumes",
             target="unused anonymous volumes",
             executor=PRUNE_VOLUMES,
-            executor_args={"env_id": env_id, "agent_token": agent_token},
+            executor_args={"env_id": env_id},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
@@ -412,9 +403,9 @@ def register(mcp: FastMCP) -> None:
     # ── Volume counts & sizes ──────────────────────────────────────────────
 
     @tool(mcp)
-    async def get_volume_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_volume_counts(env_id: str = "0") -> Any:
         """Get volume counts (in use vs total) for the given environment."""
-        return await api_request("GET", agent_path(env_id, "volumes", "counts"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "volumes", "counts"))
 
     @tool(mcp)
     async def get_volume_sizes(
@@ -422,7 +413,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List the disk usage of every volume (compact: name, size in bytes, refCount = containers using it)."""
         # GET /volumes/sizes takes no query parameters and returns every volume
@@ -435,13 +425,12 @@ def register(mcp: FastMCP) -> None:
             compact=_size_summary,
             detail=detail,
             filters_hint="For the largest volumes use list_volumes(sort='size', order='desc').",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def get_volume_usage(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_volume_usage(name: str, env_id: str = "0") -> Any:
         """Get disk usage for a specific volume."""
-        return await api_request("GET", agent_path(env_id, "volumes", name, "usage"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "volumes", name, "usage"))
 
     # ── Volume backups ─────────────────────────────────────────────────────
 
@@ -461,7 +450,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List the backups of one volume, newest first (compact: id, volumeName, createdAt, status, size, type, error).
 
@@ -477,20 +465,18 @@ def register(mcp: FastMCP) -> None:
             include_total=True,
             extra_keys=("warnings",),
             filters_hint="Filters: search, backup_type.",
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def create_volume_backup(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def create_volume_backup(name: str, env_id: str = "0") -> Any:
         """Create a new backup of a volume. Streams progress; returns the collected log."""
-        return await api_request("POST", agent_path(env_id, "volumes", name, "backups"), stream=True, agent_token=agent_token)
+        return await api_request("POST", agent_path(env_id, "volumes", name, "backups"), stream=True)
 
     @tool(mcp)
     async def restore_volume_backup(
         volume_name: Annotated[str, Field(description="Name of the volume the backup was made of.")],
         backup_id: Annotated[str, Field(description="Backup id from list_volume_backups.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Replace a volume's current contents with one of its backups. Asks for confirmation.
 
@@ -510,7 +496,6 @@ def register(mcp: FastMCP) -> None:
                 limit=20,
                 detail=True,
                 apply_budget=False,
-                agent_token=agent_token,
             )
             row = next((item for item in found["items"] if isinstance(item, dict) and item.get("id") == backup_id), None)
             if row is None:
@@ -524,7 +509,6 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             params={"action": "restore"},
             env_id=env_id,
-            agent_token=agent_token,
             warning=warning,
             extra=extra,
         )
@@ -533,7 +517,6 @@ def register(mcp: FastMCP) -> None:
     async def delete_volume_backup(
         backup_id: Annotated[str, Field(description="Backup id from list_volume_backups.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Delete one volume backup for good; the volume itself is not touched. Asks for confirmation."""
         return await propose_operation(
@@ -542,14 +525,13 @@ def register(mcp: FastMCP) -> None:
             endpoint=agent_path(env_id, "volumes", "backups", backup_id),
             method="DELETE",
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Deletes volume backup {clip(backup_id, 80)} for good; this cannot be undone. The volume is not touched.",
         )
 
     @tool(mcp)
-    async def download_volume_backup(backup_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def download_volume_backup(backup_id: str, env_id: str = "0") -> Any:
         """Download a volume backup."""
-        return await api_request("GET", agent_path(env_id, "volumes", "backups", backup_id, "download"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "volumes", "backups", backup_id, "download"))
 
     # ── Volume workspace (read side of the v2 file browser) ────────────────
 
@@ -558,14 +540,12 @@ def register(mcp: FastMCP) -> None:
         name: str,
         path: str = "/",
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """List files and directories at a path inside a volume (v3 workspace tree)."""
         return await api_request(
             "GET",
             agent_path(env_id, "volumes", name, "workspace"),
             params={"path": path},
-            agent_token=agent_token,
         )
 
     @tool(mcp)
@@ -574,14 +554,12 @@ def register(mcp: FastMCP) -> None:
         path: str,
         env_id: str = "0",
         reveal_secrets: RevealSecrets = False,
-        agent_token: str | None = None,
     ) -> Any:
         """Read a file inside a volume. Values of secret-looking NAME=value / NAME: value lines are redacted."""
         result = await api_request(
             "GET",
             agent_path(env_id, "volumes", name, "workspace", "file"),
             params={"relativePath": path},
-            agent_token=agent_token,
         )
         return secret_bearing_result(result, reveal=reveal_secrets, action="read_volume_file", target=f"volume:{name}", env_id=env_id)
 
@@ -590,7 +568,6 @@ def register(mcp: FastMCP) -> None:
         name: str,
         path: str,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Not supported on Arcane v3: directory creation needs a workspace manifest."""
         raise _unsupported_workspace_write(
@@ -608,7 +585,6 @@ def register(mcp: FastMCP) -> None:
         path: str,
         content: str,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Not supported on Arcane v3: uploads need a workspace manifest plus file parts."""
         raise _unsupported_workspace_write(
@@ -625,7 +601,6 @@ def register(mcp: FastMCP) -> None:
         name: str,
         path: str,
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Not supported on Arcane v3: file deletion needs a workspace manifest entry."""
         raise _unsupported_workspace_write(

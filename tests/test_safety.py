@@ -7,6 +7,7 @@ The three confirmation modes are tested end to end in
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Any
 
@@ -432,14 +433,16 @@ async def test_audit_holds_summaries_not_bodies_or_logs(ops_mcp: FastMCP, httpx_
 
 
 @pytest.mark.asyncio
-async def test_agent_token_never_reaches_the_audit_log_or_the_proposal(ops_mcp: FastMCP, httpx_mock: Any) -> None:
-    httpx_mock.add_response(method="POST", json={"success": True})
+async def test_a_stored_operation_carries_no_credential(ops_mcp: FastMCP, httpx_mock: Any) -> None:
+    """Phase 5: an operation is a request line and a body; the token store never holds a credential to replay."""
+    assert "agent_token" not in {f.name for f in dataclasses.fields(Operation)}
     httpx_mock.add_response(method="DELETE", json={"success": True})
-    await call_tool(ops_mcp, "start_container", container="web", agent_token="agt-secret-1")  # ungated write
-    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data", agent_token="agt-secret-2")
+    proposal = await call_tool(ops_mcp, "delete_volume_backup", backup_id="data", env_id="env-remote")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert httpx_mock.get_requests()[-1].headers["X-Arcane-Agent-Token"] == "agt-secret-2"  # still sent to Arcane
-    assert "agt-secret" not in json.dumps(audit_entries()) and "agt-secret" not in json.dumps(proposal)
+    request = httpx_mock.get_requests()[-1]
+    assert request.url.path == "/api/agents/env-remote/volumes/backups/data"
+    assert request.headers["X-Api-Key"] == "test-key-abc123" and "X-Arcane-Agent-Token" not in request.headers
+    assert "test-key-abc123" not in json.dumps(audit_entries()) and "test-key-abc123" not in json.dumps(proposal)
 
 
 # ── changes made by ungated tools ──────────────────────────────────────

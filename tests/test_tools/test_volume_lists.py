@@ -114,7 +114,7 @@ def test_list_volume_backups_exposes_every_filter_the_spec_has() -> None:
 )
 async def test_tool_arguments_are_the_filters_plus_paging(mcp: Any, tool_name: str, filters: dict[str, Any]) -> None:
     tool = await mcp.get_tool(tool_name)
-    expected = {*filters, "env_id", "limit", "start", "detail", "agent_token"}
+    expected = {*filters, "env_id", "limit", "start", "detail"}
     if tool_name == "list_volume_backups":
         expected.add("name")
     assert set(tool.parameters["properties"]) == expected

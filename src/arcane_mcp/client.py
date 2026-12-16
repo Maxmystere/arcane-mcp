@@ -76,14 +76,6 @@ def require_client() -> httpx.AsyncClient:
     return client
 
 
-def _build_headers(agent_token: str | None = None) -> dict[str, str]:
-    """Add X-Arcane-Agent-Token header if provided."""
-    headers: dict[str, str] = {}
-    if agent_token:
-        headers["X-Arcane-Agent-Token"] = agent_token
-    return headers
-
-
 # ── Path building ──
 
 
@@ -288,7 +280,6 @@ async def api_request(
     files: Mapping[str, Any] | None = None,
     stream: bool = False,
     raw: bool = False,
-    agent_token: str | None = None,
 ) -> Any:
     """Send one request to Arcane and return the parsed response body.
 
@@ -314,9 +305,6 @@ async def api_request(
         Return the :class:`httpx.Response` itself **without**
         ``raise_for_status()`` — for the rare caller whose answer is the status
         code or headers (``HEAD /system/health``).
-    agent_token:
-        Sent as ``X-Arcane-Agent-Token`` when set.  (Scheduled for removal: the
-        manager injects the environment's token itself.)
 
     Raises
     ------
@@ -341,7 +329,10 @@ async def api_request(
     changes = sent_changes.get()
     if changes is not None and method.upper() not in SAFE_METHODS:
         changes.append(request_line(method, path, params))
-    kwargs: dict[str, Any] = {"headers": _build_headers(agent_token)}
+    # No per-request headers: the one credential (``X-Api-Key``) is set on the
+    # client from the environment, so nothing a caller passes can add or
+    # replace a header.  Arcane attaches a remote agent's token itself.
+    kwargs: dict[str, Any] = {}
     if params is not None:
         kwargs["params"] = params
     if json is not None:

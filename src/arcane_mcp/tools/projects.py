@@ -125,7 +125,6 @@ def register(mcp: FastMCP) -> None:
         limit: Limit = DEFAULT_LIMIT,
         start: Start = 0,
         detail: Detail = False,
-        agent_token: str | None = None,
     ) -> Any:
         """List Compose projects (compact: id, name, status, hasUpdate, updateStatus, serviceCount, runningCount).
 
@@ -149,26 +148,24 @@ def register(mcp: FastMCP) -> None:
             compact=project_summary,
             detail=detail,
             filters_hint=_FILTERS_HINT,
-            agent_token=agent_token,
         )
 
     @tool(mcp)
     async def find_project(
         name: Annotated[str, Field(description="Project name, part of it, or a UUID.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Find a project by name and get its id; exact matches first, close names as suggestions when nothing matches."""
         check_reference(name)
         if is_uuid(name):
-            body, error = await try_api_request("GET", agent_path(env_id, "projects", name.lower()), agent_token=agent_token)
+            body, error = await try_api_request("GET", agent_path(env_id, "projects", name.lower()))
             if error is None:
                 return {"query": name, "count": 1, "matches": [{**project_summary(_record(body)), "match": "exact"}]}
             if error.status_code != 404:
                 raise error
             # No project has this ID; a project may still be *named* like a UUID.
 
-        found = await lookup_project(name, env_id, agent_token, thorough=True)
+        found = await lookup_project(name, env_id, thorough=True)
         matches = [{**project_summary(row), "match": "exact"} for row in (*found.by_name, *found.by_search, *found.by_scan)]
         matches += [{**project_summary(row), "match": "compose-label"} for row in found.by_label]
         matches += [{**project_summary(row), "match": "search"} for row in found.related]
@@ -189,15 +186,13 @@ def register(mcp: FastMCP) -> None:
         return result
 
     @tool(mcp)
-    async def projects_with_updates(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def projects_with_updates(env_id: str = "0") -> Any:
         """List the projects that have an image update available (compact, with ids and updatedImages).
 
         Update one with update_project_images; items marked isDiscovered are not managed by Arcane and cannot be updated.
         """
         path = agent_path(env_id, "projects")
-        body, error = await try_api_request(
-            "GET", path, params={"updates": "has_update", "start": 0, "limit": 100}, agent_token=agent_token
-        )
+        body, error = await try_api_request("GET", path, params={"updates": "has_update", "start": 0, "limit": 100})
         if error is None:
             data = body.get("data") if isinstance(body, dict) else body
             rows = [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
@@ -205,7 +200,7 @@ def register(mcp: FastMCP) -> None:
             filtered = "server"
         elif error.status_code in _REJECTED:
             # The server does not know the filter: fetch the projects and filter here.
-            result = await fetch_list(path, limit=500, detail=True, apply_budget=False, agent_token=agent_token)
+            result = await fetch_list(path, limit=500, detail=True, apply_budget=False)
             rows = [row for row in result["items"] if isinstance(row, dict) and nested(row, "updateInfo", "hasUpdate") is True]
             more = bool(result.get("has_more"))
             filtered = "client"
@@ -226,15 +221,14 @@ def register(mcp: FastMCP) -> None:
         project: Project,
         env_id: str = "0",
         wait: Annotated[bool, Field(description="true: poll until the project is running again (default 300 s at most).")] = True,
-        agent_token: str | None = None,
     ) -> Any:
         """Update a project to the newest images: pull, redeploy, wait until it runs again; returns a before/after summary.
 
         One confirmation covers all steps; a failed pull stops before anything is recreated.
         """
-        ref = await resolve_project(project, env_id, agent_token, fresh=True)
+        ref = await resolve_project(project, env_id, fresh=True)
         # This GET is also what verifies a UUID: an unknown project fails here, before a token exists.
-        body = await api_request("GET", agent_path(env_id, "projects", ref.id, "updates"), agent_token=agent_token)
+        body = await api_request("GET", agent_path(env_id, "projects", ref.id, "updates"))
         current = _record(body)
         name = ref.name or current.get("name")
         timeout = update_timeout()
@@ -262,20 +256,17 @@ def register(mcp: FastMCP) -> None:
             action="update_project_images",
             target=ref.id,
             executor=UPDATE_PROJECT_IMAGES,
-            executor_args={"project_id": ref.id, "project_name": name, "env_id": env_id, "wait": wait, "agent_token": agent_token},
+            executor_args={"project_id": ref.id, "project_name": name, "env_id": env_id, "wait": wait},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"This pulls new images for project '{clip(name or ref.id, 80)}' and recreates its containers (all steps in one run).",
             extra={**_named(name), "plan": plan},
         )
 
     @tool(mcp)
-    async def get_project(
-        project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False, agent_token: str | None = None
-    ) -> Any:
+    async def get_project(project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False) -> Any:
         """Get one Compose project: status, services, compose and .env content. Secret-looking values are redacted."""
-        ref = await resolve_project(project, env_id, agent_token)
-        result = await api_request("GET", agent_path(env_id, "projects", ref.id), agent_token=agent_token)
+        ref = await resolve_project(project, env_id)
+        result = await api_request("GET", agent_path(env_id, "projects", ref.id))
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project", target=ref.id, env_id=env_id)
 
     @tool(mcp)
@@ -283,7 +274,6 @@ def register(mcp: FastMCP) -> None:
         compose_content: Annotated[str, Field(description="The complete compose file (YAML).")],
         project_name: Annotated[str, Field(description="Name of the new project.")],
         env_id: str = "0",
-        agent_token: str | None = None,
     ) -> Any:
         """Create a new Compose project from compose content; it is created stopped — start it with redeploy_project.
 
@@ -307,7 +297,6 @@ def register(mcp: FastMCP) -> None:
             method="POST",
             body=body,
             env_id=env_id,
-            agent_token=agent_token,
             encoding="multipart",
             # project/service.go CreateProject: writes the project directory, Status: stopped; nothing is started.
             warning=f"Creates project '{project_name}' with {plan['service_count']} service(s) on the Arcane host. "
@@ -316,19 +305,18 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def redeploy_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def redeploy_project(project: Project, env_id: str = "0") -> Any:
         """Redeploy a Compose project: pull images, rebuild, recreate its containers. Asks for confirmation.
 
         Returns a short summary (success, activityId, last log lines); images_pulled=false means Arcane used local images.
         """
-        ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
+        ref = await resolve_project(project, env_id, fresh=True, verify=True)
         return await propose_operation(
             action="redeploy_project",
             target=ref.id,
             executor=REDEPLOY_PROJECT,
-            executor_args={"project_id": ref.id, "project_name": ref.name, "env_id": env_id, "agent_token": agent_token},
+            executor_args={"project_id": ref.id, "project_name": ref.name, "env_id": env_id},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Recreates every container of project {_label(ref)}: its services are down while images are pulled, "
             "built and the containers are replaced. Data outside volumes is lost with the old containers.",
             extra=_named(ref.name),
@@ -342,10 +330,9 @@ def register(mcp: FastMCP) -> None:
             bool, Field(description="Also delete the project directory on disk (compose file, .env, any data kept in it).")
         ] = False,
         remove_volumes: Annotated[bool, Field(description="Also delete the project's named volumes.")] = False,
-        agent_token: str | None = None,
     ) -> Any:
         """Remove a Compose project: compose down, then delete it from Arcane. Files and volumes stay unless asked for."""
-        ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
+        ref = await resolve_project(project, env_id, fresh=True, verify=True)
         # Always send both flags: without a body Arcane defaults removeFiles to
         # TRUE (project/handler.go DestroyProject, `.OrElse(true)`) and deletes
         # the whole project directory.
@@ -358,7 +345,6 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             body={"removeFiles": remove_files, "removeVolumes": remove_volumes},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Destructive operation: stops and removes the containers of project {label} and deletes the project from Arcane"
             + (f", AND DELETES {' and '.join(also)}" if also else "; its files on disk and its volumes are kept")
             + ".",
@@ -369,7 +355,6 @@ def register(mcp: FastMCP) -> None:
     async def update_project(
         project: Project,
         env_id: str = "0",
-        agent_token: str | None = None,
         compose_content: Annotated[
             str | None, Field(description="The complete new compose file (YAML); it replaces the current one.")
         ] = None,
@@ -386,7 +371,7 @@ def register(mcp: FastMCP) -> None:
         if project_name is not None:
             _checked_name(project_name)
         plan = compose_plan(compose_content) if compose_content is not None else None
-        ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
+        ref = await resolve_project(project, env_id, fresh=True, verify=True)
         payload: dict[str, Any] = {}
         extra: dict[str, Any] = dict(_named(ref.name))
         parts: list[str] = []
@@ -396,7 +381,7 @@ def register(mcp: FastMCP) -> None:
             parts.append(f"renames it to '{project_name}'")
         if compose_content is not None and plan is not None:
             payload["composeContent"] = compose_content
-            body, failure = await try_api_request("GET", agent_path(env_id, "projects", ref.id, "compose"), agent_token=agent_token)
+            body, failure = await try_api_request("GET", agent_path(env_id, "projects", ref.id, "compose"))
             current = _record(body).get("composeContent") if failure is None else None
             diff = compose_diff(current if isinstance(current, str) else None, compose_content)
             extra.update({"risk_level": plan["risk_level"], "risks": risks_text(plan), "changes": changes_text(diff)})
@@ -412,37 +397,35 @@ def register(mcp: FastMCP) -> None:
             method="PATCH",
             body=payload,
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Updates project {_label(ref)}: {' and '.join(parts)}. "
             "Running containers are not touched until the project is redeployed." + (_risk_sentence(plan) if plan is not None else ""),
             extra=extra,
         )
 
     @tool(mcp)
-    async def get_project_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def get_project_counts(env_id: str = "0") -> Any:
         """Get counts of Compose projects in the given environment."""
-        return await api_request("GET", agent_path(env_id, "projects", "counts"), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "projects", "counts"))
 
     @tool(mcp)
-    async def project_down(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def project_down(project: Project, env_id: str = "0") -> Any:
         """Take a Compose project down: stop and remove its containers and networks (volumes and files stay). Asks for confirmation."""
-        ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
+        ref = await resolve_project(project, env_id, fresh=True, verify=True)
         return await propose_operation(
             action="project_down",
             target=ref.id,
             endpoint=agent_path(env_id, "projects", ref.id),
             params={"action": "down"},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Takes project {_label(ref)} down: its containers and networks are removed and its services stop. "
             "Volumes and the compose file are kept; redeploy_project brings it back.",
             extra=_named(ref.name),
         )
 
     @tool(mcp)
-    async def restart_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def restart_project(project: Project, env_id: str = "0") -> Any:
         """Restart a Compose project's containers (no pull, nothing recreated). Asks for confirmation."""
-        ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
+        ref = await resolve_project(project, env_id, fresh=True, verify=True)
         # An empty services list (i.e. no ``services`` query parameter) targets
         # every service in the project.
         return await propose_operation(
@@ -451,53 +434,49 @@ def register(mcp: FastMCP) -> None:
             endpoint=agent_path(env_id, "projects", ref.id),
             params={"action": "restart"},
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Restarts every service container of project {_label(ref)}; its services are briefly unavailable. "
             "Nothing is recreated.",
             extra=_named(ref.name),
         )
 
     @tool(mcp)
-    async def build_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def build_project(project: Project, env_id: str = "0") -> Any:
         """Build a Compose project's images without recreating containers; returns a short summary (activityId, last log lines)."""
-        ref = await resolve_project(project, env_id, agent_token, fresh=True)
+        ref = await resolve_project(project, env_id, fresh=True)
         result = await api_request(
             "POST",
             agent_path(env_id, "projects", ref.id, "build"),
             stream=True,
-            agent_token=agent_token,
         )
         return action_summary("build_project", ref.id, ref.name, result)
 
     @tool(mcp)
-    async def archive_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def archive_project(project: Project, env_id: str = "0") -> Any:
         """Archive a Compose project."""
-        ref = await resolve_project(project, env_id, agent_token, fresh=True)
+        ref = await resolve_project(project, env_id, fresh=True)
         return await api_request(
             "POST",
             agent_path(env_id, "projects", ref.id),
             params={"action": "archive"},
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def unarchive_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def unarchive_project(project: Project, env_id: str = "0") -> Any:
         """Unarchive a Compose project."""
-        ref = await resolve_project(project, env_id, agent_token, fresh=True)
+        ref = await resolve_project(project, env_id, fresh=True)
         return await api_request(
             "POST",
             agent_path(env_id, "projects", ref.id),
             params={"action": "unarchive"},
-            agent_token=agent_token,
         )
 
     @tool(mcp)
-    async def pull_project_images(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def pull_project_images(project: Project, env_id: str = "0") -> Any:
         """Pull a Compose project's images without recreating anything; returns a short summary (activityId, last log lines).
 
         Running containers keep their old image until redeploy_project; update_project_images does both.
         """
-        ref = await resolve_project(project, env_id, agent_token, fresh=True)
+        ref = await resolve_project(project, env_id, fresh=True)
         # Empty ProjectDeployOptions: the ``pull`` action is itself the
         # instruction to pull, so leave the policy to the server/project
         # rather than forcing ``"always"`` over a policy the user chose.
@@ -507,29 +486,23 @@ def register(mcp: FastMCP) -> None:
             params={"action": "pull"},
             json={},
             stream=True,
-            agent_token=agent_token,
         )
         return action_summary("pull_project_images", ref.id, ref.name, result)
 
     @tool(mcp)
-    async def get_project_compose(
-        project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False, agent_token: str | None = None
-    ) -> Any:
+    async def get_project_compose(project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False) -> Any:
         """Get a project's compose file. Secret-looking values are redacted: use reveal_secrets=true to edit and save it."""
-        ref = await resolve_project(project, env_id, agent_token)
-        result = await api_request("GET", agent_path(env_id, "projects", ref.id, "compose"), agent_token=agent_token)
+        ref = await resolve_project(project, env_id)
+        result = await api_request("GET", agent_path(env_id, "projects", ref.id, "compose"))
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project_compose", target=ref.id, env_id=env_id)
 
     @tool(mcp)
-    async def get_project_file(
-        project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False, agent_token: str | None = None
-    ) -> Any:
+    async def get_project_file(project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False) -> Any:
         """Get the project file content for a Compose project. Secret-looking values are redacted."""
-        ref = await resolve_project(project, env_id, agent_token)
+        ref = await resolve_project(project, env_id)
         result = await api_request(
             "GET",
             agent_path(env_id, "projects", ref.id, "workspace", "file"),
-            agent_token=agent_token,
         )
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project_file", target=ref.id, env_id=env_id)
 
@@ -538,15 +511,14 @@ def register(mcp: FastMCP) -> None:
         project: Project,
         env_id: str = "0",
         services: Annotated[list[str] | None, Field(description="Service names to update; omit for every service.")] = None,
-        agent_token: str | None = None,
     ) -> Any:
         """Apply available image updates: may REWRITE image tags in the compose file, then pulls and recreates the services.
 
         Asks for confirmation. Arcane's own "update" action (covers new-tag updates); update_project_images only re-pulls the current tags.
         """
-        ref = await resolve_project(project, env_id, agent_token, fresh=True)
+        ref = await resolve_project(project, env_id, fresh=True)
         # This GET is also what verifies a UUID: an unknown project fails here, before anything is proposed.
-        body = await api_request("GET", agent_path(env_id, "projects", ref.id, "updates"), agent_token=agent_token)
+        body = await api_request("GET", agent_path(env_id, "projects", ref.id, "updates"))
         current = _record(body)
         name = ref.name or current.get("name")
         images = service_images({}, current)
@@ -579,17 +551,14 @@ def register(mcp: FastMCP) -> None:
             endpoint=agent_path(env_id, "projects", ref.id),
             params=params,
             env_id=env_id,
-            agent_token=agent_token,
             warning=f"Updates {scope} of project '{clip(name or ref.id, 80)}': Arcane may REWRITE image tags in the compose file, "
             "then pulls the images and recreates those containers. The old tags are not kept anywhere.",
             extra={**_named(name), "plan": plan},
         )
 
     @tool(mcp)
-    async def get_project_runtime(
-        project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False, agent_token: str | None = None
-    ) -> Any:
+    async def get_project_runtime(project: Project, env_id: str = "0", reveal_secrets: RevealSecrets = False) -> Any:
         """Get the runtime info (services, containers, status) for a Compose project. Secret-looking values are redacted."""
-        ref = await resolve_project(project, env_id, agent_token)
-        result = await api_request("GET", agent_path(env_id, "projects", ref.id, "runtime"), agent_token=agent_token)
+        ref = await resolve_project(project, env_id)
+        result = await api_request("GET", agent_path(env_id, "projects", ref.id, "runtime"))
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project_runtime", target=ref.id, env_id=env_id)

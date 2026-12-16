@@ -69,7 +69,7 @@ async def test_updater_status_includes_the_schedule(mcp: FastMCP, httpx_mock: An
     httpx_mock.add_response(url=f"{BASE}/status", json=STATUS)
     httpx_mock.add_response(url=f"{JOBS_BASE}/schedules", json=SCHEDULES)
     httpx_mock.add_response(url=JOBS_BASE, json=JOBS)
-    result = await call_tool(mcp, "get_updater_status", agent_token="tok")
+    result = await call_tool(mcp, "get_updater_status")
     assert result["data"] == STATUS["data"]
     assert result["schedule"] == {
         "cron": "0 4 * * *",
@@ -83,7 +83,6 @@ async def test_updater_status_includes_the_schedule(mcp: FastMCP, httpx_mock: An
         },
     }
     assert "autoUpdate and pollingEnabled" in result["schedule_note"]
-    assert all(request.headers["X-Arcane-Agent-Token"] == "tok" for request in httpx_mock.get_requests())
     assert len(httpx_mock.get_requests()) == 3
 
 

@@ -76,7 +76,7 @@ def test_list_webhooks_endpoint_has_no_query_parameters_in_the_v311_spec() -> No
 @pytest.mark.asyncio
 async def test_list_webhooks_arguments(mcp: Any) -> None:
     tool = await mcp.get_tool("list_webhooks")
-    assert set(tool.parameters["properties"]) == {"env_id", "limit", "start", "detail", "agent_token"}
+    assert set(tool.parameters["properties"]) == {"env_id", "limit", "start", "detail"}
 
 
 @pytest.mark.asyncio

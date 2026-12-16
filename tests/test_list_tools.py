@@ -125,8 +125,8 @@ def test_list_tool_description_is_short_and_parameters_are_described(tool_name: 
     assert 20 <= len(full) <= MAX_LIST_DESCRIPTION, f"{tool_name}: {len(full)} chars"
     assert "\n\n\n" not in full
     for name, schema in TOOL_SCHEMAS[tool_name]["properties"].items():
-        if name in ("env_id", "agent_token"):
-            continue  # the same on every tool; `agent_token` leaves the schema in Phase 5
+        if name == "env_id":
+            continue  # the same on every tool
         description = schema.get("description")
         assert description, f"{tool_name}.{name} has no description"
         assert len(description) <= MAX_PARAMETER_DESCRIPTION, f"{tool_name}.{name}: {len(description)} chars"

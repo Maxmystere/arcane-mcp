@@ -96,7 +96,6 @@ def register(mcp: FastMCP) -> None:
             method="PATCH",
             body=payload,
             env_id=env_id,
-            agent_token=None,
             warning=f"Changes environment {clip(env_id, 80)}: {'; '.join(changes)}.",
             extra=extra,
         )
@@ -110,7 +109,6 @@ def register(mcp: FastMCP) -> None:
             endpoint=agent_path(env_id),
             method="DELETE",
             env_id=env_id,
-            agent_token=None,
             warning=f"Destructive: removes environment {env_id} from Arcane. Its containers keep running, but Arcane (and this "
             "server) can no longer manage that host until it is registered again.",
         )
