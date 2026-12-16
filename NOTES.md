@@ -143,8 +143,8 @@ in `KNOWN_DRIFT` in `tests/test_spec_routes.py` with the same wording.
 
 | Tool | Request | Problem | Effect | Suggested phase |
 |---|---|---|---|---|
-| `list_containers` | `GET /containers?all=` | `all` is not a parameter | ignored; list always includes stopped containers | 3 |
-| `list_webhooks` | `GET /webhooks?start=&limit=` | endpoint takes no query params and is not paginated | ignored; works by accident | 3 |
+| `list_containers` | `GET /containers?all=` | `all` is not a parameter | ignored; list always includes stopped containers | 3 — **fixed** (`d8f5cbe`, argument removed) |
+| `list_webhooks` | `GET /webhooks?start=&limit=` | endpoint takes no query params and is not paginated | ignored; works by accident | 3 — **fixed** (`6cc548b`, window cut client-side) |
 | `search_images` | `GET /images/search?query=` | parameter is `term` | 400 "term is required" — tool is broken | 6 |
 | `pull_image` | `POST /images/pull` | sends `repository`; schema wants `imageName` (+`tag`) | 422 — tool is broken | 6 |
 | `tag_image` | `POST /images/{name}/tag` | sends `repo`; schema wants `repository` | 422 — tool is broken | 6 |
@@ -488,8 +488,8 @@ are converted afterwards with the same helpers (recipe:
 | `tools/projects.py` | `find_project`, `projects_with_updates`, `update_project_images` (new); `list_projects` filters; `project` instead of `project_id` everywhere | 20 tools (was 17) |
 | `tools/updater.py` | `get_updater_status` with `schedule`, `get_updater_history(limit, start, detail)` | |
 
-Tool count: 130 (127 + 3). `paginate_all` is still used by the unconverted list
-tools; whoever converts the last one deletes it.
+Tool count: 130 (127 + 3). `paginate_all` was still used by the unconverted
+list tools at this point; it is deleted in the integration step below.
 
 ### Response size budget — how it is applied and what it measures
 
@@ -678,6 +678,239 @@ tools; whoever converts the last one deletes it.
   is one tool call (one to three GETs) returning well under 2 KB; `list_projects()`
   over 40 full records (>80 KB raw) returns under 8 KB.
 
+## Phase 3 — integration (every list tool converted, acceptance, measured sizes)
+
+Commits `d8f5cbe..HEAD`. Four parallel conversions (containers/networks/ports,
+images/registries/vulnerabilities, volumes/webhooks, activities/events/
+environments) were reviewed, made consistent and finished here. **No live
+Arcane was available**: API statements come from
+`docs/arcane-openapi-v3.1.1.json` and the Go source at tag `v3.1.1`.
+
+Tool count: **130** (127 in 1.0.0 + `find_project`, `projects_with_updates`,
+`update_project_images`). `list_image_vulnerabilities`, added during the
+parallel conversions, was folded into `get_image_vulnerabilities` (below).
+`paginate_all` is deleted.
+
+### Which tools return lists (all 130 classified)
+
+`tests/test_list_tools.py` drives every registered tool once and looks each
+`GET` it sends up in the spec. A tool whose request answers with a list must be
+in `LIST_TOOLS` or justified in `OTHER_LIST_READERS`; both tables are strict.
+
+* **18 list tools** — `limit` (50) / `start` (0) / `detail` (false), compact
+  items, `{total, returned, start, limit, has_more, [next_start], items}`:
+  `list_projects`, `list_containers`, `list_images`, `list_volumes`,
+  `list_networks`, `list_ports`, `list_events`, `get_environment_events`,
+  `list_activities`, `list_volume_backups`, `get_volume_sizes`,
+  `list_registries`, `list_webhooks`, `list_environments`,
+  `list_all_vulnerabilities`, `list_ignored_vulnerabilities`,
+  `get_image_vulnerabilities`, `get_updater_history`.
+* **4 other tools read a list endpoint** and are bounded differently:
+  `find_project` (at most `MAX_CANDIDATES` compact matches),
+  `projects_with_updates` (first page, at most 100 compact projects, `has_more`
+  and a hint to `list_projects(updates=...)`), `get_image_history` (one record
+  per image layer) and `search_images` (registry search; its request is known
+  drift, Phase 6). The last two are limited by the response budget only.
+* Everything else returns one object, counts, or an action log; the budget
+  covers those (`tests/test_budget_all_tools.py`).
+
+### Changes made while integrating (beyond what the four reports list)
+
+* **`get_image_vulnerabilities` is now the paged list.** It returned the whole
+  scan report — megabytes for an image with thousands of findings, shortened
+  only by the generic budget, which keeps the *first* fields it meets. The
+  deployment in `HERMES.md` registers this tool but not
+  `list_image_vulnerabilities`, so the bounded version has to live under the
+  old name: `severity` / `search` / `sort` / `order` / `limit` / `start` /
+  `detail`, compact findings from `GET .../vulnerabilities/list`, plus `scan`
+  (`status`, `scanTime`, `summary` counts) from `.../vulnerabilities/summary`
+  (optional: omitted if that request fails). `list_image_vulnerabilities` is
+  removed again.
+* **`get_volume_sizes` is a list tool** (`name`, `size`, `refCount`; window cut
+  client-side — the endpoint has no paging). 300 volumes were 52 KB.
+* **`get_activity`** sends the spec's `limit` (new argument `tail`, default 50,
+  Arcane caps at 500 — `defaultActivityMessages`,
+  `backend/internal/activity/service.go:61`) and returns
+  `{activity, messages_returned, [note], messages}` with each message as one
+  `"<time> <level> <text>"` line cut to 200 characters. Before: the raw
+  envelope with up to 500 full messages (the generic budget would have kept
+  the *oldest* lines). `detail=True` returns Arcane's answer unchanged.
+* **`list_containers(project=...)`** — the deployment asked for a project
+  filter; v3.1.1 has none, so it is sent as
+  `label=com.docker.compose.project=<name>`. Arcane's label filter takes a
+  single label (`pagination.LabelFilter`, `NoSplit`), so `project` together
+  with `label` is refused with an error result instead of silently dropping one.
+* **Vulnerability lists are worst first by default**: `list_all_vulnerabilities`
+  and `get_image_vulnerabilities` send `sort=severity&order=desc` unless the
+  caller names a sort column (`SeverityRank`: CRITICAL=4 … UNKNOWN=0,
+  `backend/pkg/vuln/risk.go:84`).
+* **Truncation note.** A list cut by the budget says
+  `"N of M items shown, K omitted. Continue with start=X, or narrow the request
+  with filters. Filters: ..."`. When not even the first item can be shortened
+  enough, the result keeps its envelope with an empty list and says so,
+  instead of the raw-JSON `preview` of the last resort.
+* Smaller compact items: event `title` cut to 120 and `description` to 160
+  characters (was: title unbounded, description 200); ignore `reason` to 120;
+  updater-history `error` to 200 and at most 3 entries of
+  `oldImageVersions` / `newImageVersions` (a `"..."` key says how many more).
+* `update_project_images` / `find_project` no longer raise on a list-shaped
+  answer (`_record`), found by the oversized-answer guard.
+* `fetch_list(extra={...})`: keys a tool adds itself (`note`, `scan`) are now
+  inside the budget; `get_updater_history` used to add its note afterwards.
+
+### Tool descriptions (the schema is sent with every request)
+
+* Verified in fastmcp 3.3.1 (probe script, and `tests/test_list_tools.py`): a
+  parameter annotated `Annotated[T, pydantic.Field(description="...")]` gets
+  that text as `description` in the tool's `inputSchema`; the docstring
+  becomes the tool `description` unchanged.
+* Every list tool, every tool among the 30 pinned ones and every tool touched
+  in this phase now has a one- or two-sentence description (≤ 300 characters,
+  guarded) and per-parameter descriptions (≤ 140 characters, guarded).
+  `listing.Limit` / `Start` / `Detail` / `Order` are shared types.
+* No `ge=` / `le=` on arguments: FastMCP would reject the call with a
+  validation error before the tool runs, and the convention is an
+  `{"error": ...}` result.
+* **Schema size went up, not down** — measured as compact JSON of
+  `{name, description, inputSchema}`:
+
+  | revision | all tools | the 30 pinned tools |
+  |---|---:|---:|
+  | 1.0.0 (`f6a31e1`), 127 tools, no filters | 46,035 | 9,037 |
+  | Phase 3 core (`9cd5316`), 130 tools | 52,464 | 12,681 |
+  | after the parallel conversions (`6790757`), long docstrings | 78,930 | 29,524 |
+  | now (short descriptions, described parameters) | 69,991 | 25,591 |
+
+  The growth is the filters themselves: an optional string parameter costs
+  about 60 characters of JSON Schema (`anyOf` / `default`) before its
+  description, and the brief asks for every filter the spec has. Moving the
+  guidance out of the docstrings saved 13 % against the converted state, but
+  the 30 tools are still 2.8 times their 1.0 size. Known remaining savings:
+  `agent_token` leaves every schema in Phase 5 (about 70 characters per tool);
+  a deployment that wants fewer filters needs a lean variant, which is a
+  Phase 7 (toolset) decision. `tests/test_hermes_tools.py` caps the 30 tools
+  at 27,000 characters so further growth is a decision.
+
+### Measured result sizes — the 30 tools of the `HERMES.md` deployment
+
+`uv run python -m tests.hermes_report` (asserted in
+`tests/test_hermes_tools.py`). Arcane is mocked with records generated from the
+v3.1.1 response schemas (`tests/payloads.py`): **every** optional field
+present, 12 labels, free-text fields of 400 characters — heavier than typical
+records (a generated container is 6.4 KB; the brief's 138 KB list was about 50
+containers), so compact items are at their maximum length. Amounts: 300
+containers, 500 images, 120 networks, 600 ports, 300 volumes, 40 projects,
+2,000 vulnerabilities (per image and overall), 200 ignore records, 200 update
+records, 300 activities (705 KB), 300 events, an activity with 500 messages of
+1,400 characters, deploy streams of 300 lines of 400 characters.
+
+"1.0 result" is what the old tool handed over for the same data: every page
+merged (lists), the raw answer (objects), every log line (streams).
+"Default result now" is the text block of a call with default arguments;
+budget 20,000 characters, the client's spill limit is 50,000.
+
+| tool | answer | 1.0 result (chars) | default result now (chars) | what the default result holds | schema (chars) |
+|---|---|---:|---:|---|---:|
+| `list_containers` | list | 1,921,915 | 13,145 | 50 of 300 items | 2,239 |
+| `get_container_counts` | object | 149 | 149 |  | 304 |
+| `list_images` | list | 2,341,557 | 19,880 | 42 of 500 items, cut by the budget (has_more, next_start) | 1,746 |
+| `get_image_counts` | object | 162 | 162 |  | 283 |
+| `list_networks` | list | 402,353 | 7,690 | 50 of 120 items | 1,397 |
+| `get_network_counts` | object | 65 | 65 |  | 283 |
+| `list_ports` | list | 239,141 | 9,865 | 50 of 600 items | 1,182 |
+| `list_volumes` | list | 853,271 | 4,665 | 50 of 300 items | 1,526 |
+| `get_volume_counts` | object | 65 | 65 |  | 299 |
+| `get_volume_sizes` | list | 51,941 | 3,390 | 50 of 300 items | 634 |
+| `list_projects` | list | 464,548 | 10,614 | 40 of 40 items | 2,046 |
+| `get_project_counts` | object | 140 | 140 |  | 294 |
+| `get_docker_info` | object | 10,082 | 10,082 |  | 291 |
+| `check_image_update` | object | 1,834 | 1,834 |  | 367 |
+| `get_image_update_summary` | object | 109 | 109 |  | 285 |
+| `get_updater_status` | object | 251 | 459 |  | 423 |
+| `get_updater_history` | list | 606,901 | 19,229 | 24 of unknown total items, cut by the budget (has_more, next_start) | 740 |
+| `get_image_vulnerabilities` | list | 3,041,263 | 15,396 | 50 of 2000 items | 1,516 |
+| `get_vulnerability_summary` | object | 709 | 709 |  | 422 |
+| `get_vulnerability_summary_all` | object | 181 | 181 |  | 317 |
+| `list_all_vulnerabilities` | list | 3,713,593 | 19,912 | 40 of 2000 items, cut by the budget (has_more, next_start) | 1,882 |
+| `list_ignored_vulnerabilities` | list | 169,401 | 19,735 | 42 of 200 items, cut by the budget (has_more, next_start) | 1,179 |
+| `get_scanner_status` | object | 72 | 72 |  | 279 |
+| `list_activities` | list | 704,771 | 19,788 | 40 of 300 items, cut by the budget (has_more, next_start) | 1,690 |
+| `get_activity` | object | 845,772 | 14,502 | latest 50 of 500 log messages | 615 |
+| `list_events` | list | 589,001 | 19,980 | 48 of 300 items, cut by the budget (has_more, next_start) | 1,679 |
+| `restart_container` | object | 489 | 489 |  | 416 |
+| `start_container` | object | 489 | 489 |  | 370 |
+| `pull_project_images` | stream | 128,190 | 19,710 | 48 of 300 log lines (head and tail), 252 dropped | 464 |
+| `redeploy_project` | stream | 128,190 | 19,710 | 48 of 300 log lines (head and tail), 252 dropped | 423 |
+| **30 tools** | | 16,216,605 | 252,216 | largest: 19,980 | 25,591 |
+
+Reading the table:
+
+* Every default result is ≤ 20,000 characters; the largest is 19,980. The 30
+  together are 252 K characters against 16.2 M before.
+* "cut by the budget" rows: with maximum-length compact items, 50 of them do
+  not fit, so the page is shorter (24–48 items) and carries `truncated`,
+  `has_more`, `next_start` and the omitted count. That is the worst case by
+  construction; with typical records (short titles, one or two tags) the same
+  calls return all 50. Nothing is lost — the next page starts at `next_start`.
+* `get_updater_status` grew (251 → 459): it now includes the schedule.
+* Unchanged pass-through objects (`get_docker_info` 10 KB, counts, summaries)
+  were measured with every field of their schema filled in.
+* Not measured against a live server. Real record sizes and real totals are
+  unknown; the brief's own figures (86 KB / 138 KB / 278 KB / 700 KB) are the
+  only real data points and all are below what the fixtures hold.
+
+### Acceptance scenario (brief 3.8) — mocked
+
+`tests/test_acceptance_phase3.py`, 40 generated `Project` records (465 KB raw;
+the real list was 86 KB) named like a homelab, including `radarr`,
+`radarr-4k` and `sync-in`, behind a fake that implements `name` / `search` /
+`updates` / `label` / paging:
+
+| step | result |
+|---|---|
+| `find_project("radarr")` | one tool call, 2 list requests, exact match with the UUID; `radarr-4k` only as a "search" match; 397 chars (limit 2,000) |
+| `find_project("ar-sync-in")` | no match, `sync-in` suggested, nothing chosen; `pull_project_images("ar-sync-in")` is refused with candidates and sends no write |
+| `list_projects()` | 40 of 40, not truncated, 6,598 chars for 465 KB of records, one request |
+| `projects_with_updates()` | the three outdated projects, < 2,000 chars |
+| `update_project_images("radarr")` → `confirm_operation` | nothing written before the confirmation; then pull and redeploy on radarr's UUID, polled to `running`, digests before/after; < 4,000 chars |
+| `pull_project_images` / `redeploy_project` with `"radarr"` / `"sync-in"` | one write each, on the right UUID |
+
+The live read-only half of the acceptance step was **not** run (no server).
+
+### Budget across all tools
+
+`tests/test_budget_all_tools.py`: every registered tool is called with dummy
+arguments (list tools with `limit=300`, with and without `detail`) against
+answers of 120 full records per page with 3,000-character texts and
+`hasNextPage` forever, objects with 300-item arrays, and — in a second mode,
+because the spec declares every response `application/json` — a 300-line
+NDJSON stream with 2,000-character lines for every non-GET request. The text
+of the tool result, and of `confirm_operation` for gated tools, must be
+≤ 20,000 characters. Ten named cases prove the answers were oversized
+(`list_activities` receives over 700 KB) and check what was cut.
+
+### Open after Phase 3
+
+* `get_registry` and `list_environments(detail=True)` return records as Arcane
+  sends them (`get_registry`: credential fields are write-only in the spec;
+  environments: mTLS certificate details). Redaction is Phase 4/5.
+* The audit log still stores whole results (review finding 3, Phase 4);
+  `read_audit_log` is limited by the budget middleware
+  (`test_audit_log_of_oversized_results_is_read_within_the_budget`).
+* `pull_project_images` / `redeploy_project` are still ungated (Phase 4.2).
+* `stop_container` / `restart_container` still ignore `timeout`;
+  `search_images`, `create_container`, `commit_container`, `create_network`,
+  `update_container` (`{}` body) keep their `KNOWN_DRIFT` entries (Phase 6).
+* `README.md`, `CHANGELOG.md` and the rest of `.skills/arcane-mcp/SKILL.md`
+  still describe 1.0 (Phase 8). `AGENTS.md` and the two wrong statements in the
+  skill file (`paginate_all`, IDs only) were corrected.
+* The test suite takes about 5.5 minutes (was 3): the two all-tools guards add
+  roughly 100 seconds.
+* From source reading only, never observed on a server: short IDs and names in
+  path segments; the name → ID lookup for `update_container`; scans keyed by
+  the complete image ID; event order without `sort`; sort column names; the
+  comma-separated `status` / `severity` values; the 500-message cap.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -711,3 +944,62 @@ From Phase 3 core:
 * New environment variables: `ARCANE_MCP_MAX_RESPONSE_CHARS`,
   `ARCANE_MCP_UPDATE_TIMEOUT`, `ARCANE_MCP_UPDATE_POLL_INTERVAL`.
 * New tools: `find_project`, `projects_with_updates`, `update_project_images`.
+
+From Phase 3 integration (list tools of every module):
+
+* **Result shape.** `list_containers`, `list_images`, `list_volumes`,
+  `list_networks`, `list_ports`, `list_events`, `get_environment_events`,
+  `list_activities`, `list_volume_backups`, `list_registries`,
+  `list_webhooks`, `list_environments`, `list_all_vulnerabilities` and
+  `list_ignored_vulnerabilities` return
+  `{total, returned, start, limit, has_more, [next_start], items}` with
+  compact items and at most `limit` items (default 50), instead of Arcane's
+  `{data, pagination}` envelope with every page of full records merged.
+  `detail=True` returns full records. `counts` (containers, networks,
+  volumes) and `warnings` (volume backups) are still passed through;
+  `list_images` no longer returns `maxImageUploadSize`.
+* **Short IDs.** Compact container, image and network items carry the
+  12-character Docker ID (no `sha256:` prefix); vulnerability and ignore items
+  keep the full `imageId`.
+* **Renamed parameter `container_id` → `container`** (name or ID) on
+  `inspect_container`, `start_container`, `stop_container`,
+  `restart_container`, `remove_container`, `kill_container`,
+  `pause_container`, `unpause_container`, `redeploy_container`,
+  `commit_container`, `update_container`, `set_container_auto_update`,
+  `exec_in_container`, `get_container_logs`, `get_container_stats`,
+  `connect_container_to_network`, `disconnect_container_from_network`. The
+  three stub tools echo it under the key `container`.
+* **Removed parameter:** `list_containers(all=...)` (not in the v3.1.1 spec;
+  stopped containers are always listed — narrow with `status`).
+* **`get_image_vulnerabilities`** returns a paged, compact list of findings
+  (list shape above, plus `scan`) instead of the whole scan report; new
+  arguments `severity`, `search`, `sort`, `order`, `limit`, `start`, `detail`.
+* **`get_volume_sizes`** returns the list shape with `{name, size, refCount}`
+  items instead of Arcane's envelope; new arguments `limit`, `start`, `detail`.
+* **`get_activity`** returns `{activity, messages_returned, [note], messages}`
+  with the newest `tail` (default 50) messages as text lines instead of the
+  raw `{success, data: {activity, messages}}` with up to 500 messages;
+  `detail=True` gives the raw answer.
+* **Default order changes.** `list_events` / `get_environment_events` are
+  newest first (they send `sort=timestamp&order=desc`);
+  `list_all_vulnerabilities` and `get_image_vulnerabilities` are worst first
+  (`sort=severity&order=desc`). Naming a `sort` restores Arcane's behaviour.
+* **Extra requests.** `update_container` sends one inspect `GET` first (name →
+  ID); `get_image_vulnerabilities`, `get_vulnerability_summary` and
+  `ignore_vulnerability` send one `GET /images/{ref}` unless given a complete
+  `sha256:` ID; `get_image_vulnerabilities` also reads the scan summary. An
+  unknown container / image now fails at that lookup.
+* **`list_registries`** never returns `token`, `awsSecretAccessKey`,
+  `ecrToken` or `password`, also with `detail=True`; **`list_webhooks`** drops
+  `token` / `tokenHash` / `secret` if a server sends them, and no longer sends
+  `start` / `limit` to Arcane.
+* **`get_updater_history`**: compact `error` is cut at 200 characters (was
+  300) and the image-version maps at 3 entries; the `note` text changed.
+* **Truncation hint wording** changed ("N of M items shown, K omitted. …").
+* **New arguments** (all optional): the filters of each list tool (see the
+  tool schemas), `list_containers(project=...)`, `since` on the two event
+  tools, `get_activity(tail=, detail=)`.
+* **Tool descriptions** of the list tools and of the project / container tools
+  were rewritten (shorter); clients that match on description text are affected.
+* `client.paginate_all` is removed (internal).
+

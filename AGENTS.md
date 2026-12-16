@@ -3,7 +3,7 @@
 MCP server that exposes the [Arcane API](https://getarcane.app/api-reference) to AI agents.
 Built with **FastMCP (Python)** and managed with **UV**.
 
-**Status:** Active development. 127 tools across 14 categories covering all major Arcane API endpoints.
+**Status:** Active development. 130 tools across 14 categories covering all major Arcane API endpoints.
 
 ---
 
@@ -73,8 +73,8 @@ If `ARCANE_BASE_URL` or `ARCANE_API_KEY` is missing it raises at tool-call time,
 and `@handle_api_errors` hands that to the agent as an `{"error": ...}` result.
 
 **Tool modules never call `require_client()` or touch `httpx` themselves.** `api_request()` is the
-only caller; a tool module imports the path builders, `api_request` / `paginate_all` and
-`handle_api_errors`, nothing else from `client.py`. `tests/test_tool_module_hygiene.py` enforces this.
+only caller; a tool module imports the path builders, `api_request` / `try_api_request` and
+`handle_api_errors`, nothing else from `client.py` (lists: `listing.fetch_list`). `tests/test_tool_module_hygiene.py` enforces this.
 
 ### Tool pattern
 
@@ -126,9 +126,23 @@ def register(mcp: FastMCP) -> None:
 - `tests/test_tool_module_hygiene.py` — static check that tool modules contain no `httpx`,
   `require_client`, `raise_for_status`, `try` blocks, hand-built paths or direct token-store use.
 - `tests/test_budget.py` — property-style check that any result shape fits the response budget.
+- `tests/test_budget_all_tools.py` — drives **every** tool against oversized answers (JSON and
+  NDJSON stream): no result, proposal or confirmation may exceed the budget.
+- `tests/test_list_tools.py` — the list contract. `LIST_TOOLS` names every list tool; each must
+  have `limit` / `start` / `detail`, return the `fetch_list` envelope with compact items, keep its
+  description under 300 characters and describe every parameter. Every tool is driven once and
+  each GET is looked up in the spec: a tool that reads a list endpoint must be in `LIST_TOOLS`
+  or justified in `OTHER_LIST_READERS`.
+- `tests/test_hermes_tools.py` — 30 tool names one deployment filters on are **pinned** (do not
+  rename them); their default results are measured against realistic amounts of data
+  (`uv run python -m tests.hermes_report` prints the table kept in `NOTES.md`) and their schemas
+  together must stay under `MAX_TOTAL_SCHEMA`.
+- `tests/test_acceptance_phase3.py` — the "radarr" scenario on 40 full-size projects.
+- `tests/payloads.py` — full-size example records generated from the spec's response schemas.
 - `tests/conftest.py` — autouse fixtures clear the project-resolution cache and replace
   `workflows.sleep` / `clock` so no test waits. The `mcp` fixture registers every resource module (`RESOURCE_MODULES`);
-  `operations` is added per test with `register_operations(mcp)`. There is no API-version pinning:
+  `operations` is added per test with `register_operations(mcp)`; `full_mcp` /
+  `build_full_server()` is every tool module plus the budget middleware. There is no API-version pinning:
   the server speaks v3 only and `ARCANE_API_VERSION` is not read anywhere.
 
 ### Key conventions
@@ -141,6 +155,17 @@ def register(mcp: FastMCP) -> None:
   `fetch_list`'s `{total, returned, start, limit, has_more, items}` with **compact** items
   (a projector built from `listing.pick` / `nested` / `short_id` / `clip`). Every filter must be
   checked against the spec in a test (`tests.spec_utils.load_spec().accepts_query_param`).
+  Events are requested newest first and take a client-side `since`; vulnerability lists default
+  to worst first; `list_containers(project=...)` is sent as the compose-project `label` filter.
+- **Descriptions are schema, and the schema is sent with every request.** A tool docstring is one
+  or two sentences (what it returns, what the item id is for). Per-parameter guidance goes into
+  the argument: `search: Annotated[str | None, Field(description="...")] = None`; use
+  `listing.Limit` / `Start` / `Detail` / `Order` for the shared ones. No `ge=` / `le=` on tool
+  arguments — a bad value must come back as an `{"error": ...}` result, not a validation error.
+- **Container tools take `container`** — a name or ID (full or the 12-character one the lists
+  show); Arcane hands it to Docker's inspect. `update_container` resolves it to the ID first
+  (`resolve_container_id`) because that endpoint matches IDs only. Scan reports and ignore
+  records are keyed by the complete image ID: use `resolve_image_id`.
 - **Project tools take `project: str`** — a name or UUID — and start with
   `ref = await resolve_project(project, env_id, agent_token)`; use `ref.id` in the path. A failed
   or ambiguous resolution is an `{"error", "candidates", "hint"}` result and nothing else is sent.
@@ -163,8 +188,9 @@ src/arcane_mcp/
 ├── server.py              # FastMCP entrypoint — calls all register() functions
 ├── client.py              # httpx client factory, path builders, api_request, error handling, pagination
 ├── budget.py              # response size budget (ARCANE_MCP_MAX_RESPONSE_CHARS) + FastMCP middleware
-├── listing.py             # fetch_list(): bounded paging, one list shape, compact projection helpers
-├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s)
+├── listing.py             # fetch_list(): bounded paging, one list shape, compact projection helpers, Limit/Start/Detail/Order
+├── events.py              # event lists: compact items, newest-first default, client-side `since`
+├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s); image / container ID lookups
 ├── safety.py              # confirmation tokens, propose_operation, named executors, audit log
 ├── workflows.py           # multi-step executors run after one confirmation (update_project_images)
 └── tools/
@@ -172,14 +198,14 @@ src/arcane_mcp/
     ├── activities.py      # 7 tools: list_activities, get_activity, cancel_activity, clear_activity_history, list_events, get_environment_events, delete_event
     ├── containers.py      # 18 tools: list, inspect, create, start, stop, restart, kill, pause, unpause, remove, redeploy, commit, update, exec, logs, stats, set_auto_update, counts
     ├── environments.py    # 5 tools: list, get, create, update, remove
-    ├── images.py          # 19 tools: list, inspect, pull, remove, tag, prune, counts, build, search, upload, history, export, attestations, scan_vulns, get_vulns, vuln_summary, check_update, check_all_updates, update_summary
+    ├── images.py          # 19 tools: list, inspect, pull, remove, tag, prune, counts, build, search, upload, history, export, attestations, scan_vulns, get_vulns (paged list), vuln_summary, check_update, check_all_updates, update_summary
     ├── networks.py        # 9 tools: list, create, inspect, remove, connect, disconnect, prune, counts, topology
     ├── ports.py           # 1 tool: list_ports
     ├── projects.py        # 20 tools: list, find_project, projects_with_updates, update_project_images, get, deploy, redeploy, update, remove, counts, down, restart, build, archive, unarchive, pull_images, compose, file, update_services, runtime
     ├── registries.py      # 6 tools: list, create, get, update, delete, test
     ├── system.py          # 9 tools: get_docker_info, get_docker_version, prune_system, health, check_upgrade, trigger_upgrade, start_all, start_stopped, stop_all
     ├── updater.py         # 3 tools: run, status, history
-    ├── volumes.py         # 18 tools: list, create, inspect, remove, prune, counts, sizes, usage, list_backups, create_backup, restore_backup, delete_backup, download_backup, browse, read_file, create_dir, upload, delete_file
+    ├── volumes.py         # 18 tools: list, create, inspect, remove, prune, counts, sizes (list), usage, list_backups, create_backup, restore_backup, delete_backup, download_backup, browse, read_file, create_dir, upload, delete_file
     ├── vulnerabilities.py # 6 tools: summary_all, list_all, ignore, list_ignored, unignore, scanner_status
     └── webhooks.py        # 5 tools: trigger, list, create, update, delete
 ```
@@ -214,7 +240,8 @@ is no runtime branching left.
 | `await try_api_request(method, path, ...)` | `(body, None)` or `(None, error result)` — for an optional second call |
 | `await listing.fetch_list(path, params=, limit=, start=, compact=, detail=, ...)` | `{total, returned, start, limit, has_more, items}` — what every list tool returns |
 | `await resolve.resolve_project(ref, env_id)` | `ProjectRef(id, name, matched)` for a project name or UUID; raises an error result otherwise |
-| `await paginate_all(path, params, agent_token)` | legacy: one merged envelope of every page (only until the last list tool is converted) |
+| `await events.fetch_events(path, severity=, event_type=, since=, ...)` | `fetch_list` for the two event lists: newest first, client-side `since` |
+| `await resolve.resolve_image_id(ref, env_id)` / `resolve_container_id(ref, env_id)` | the complete Docker ID, for the endpoints that need one (scan reports, ignore records, container update) |
 
 The path helpers are synchronous and make no request.
 

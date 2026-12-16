@@ -49,8 +49,12 @@ import — and reads `ARCANE_BASE_URL` / `ARCANE_API_KEY`.
   `POST /projects/{id}?action=down|restart|archive|unarchive|updateservices`,
   `POST /system/containers?action=startall|startstopped|stopall`. Project up/redeploy/pull is
   `POST /projects/{id}/deploy?action=...` with a `ProjectDeployOptions` body.
-- **Lists paginate at 20.** Every list tool must use `client.paginate_all(url, agent_token=...)`,
-  which walks `pagination.hasNextPage`. Without it an agent silently sees the first 20 of 35.
+- **Lists paginate at 20.** Every list tool goes through `listing.fetch_list(path, params=, limit=,
+  start=, compact=, detail=)`: it pages up to the tool's `limit` (default 50) and returns
+  `{total, returned, start, limit, has_more, next_start, items}` with compact items unless
+  `detail=True`. `paginate_all` (every page merged, full records) is gone.
+- **Any result above `ARCANE_MCP_MAX_RESPONSE_CHARS`** (default 20000) is shortened and marked
+  `truncated`; a cut list says how many items were omitted and the `start` to continue with.
 - **Project create is multipart only**: parts `project` (JSON, compose text inside `composeContent`)
   and `manifest` (`{"fileChanges": []}`). A JSON body returns 422.
 - **Several action endpoints stream NDJSON** (`application/x-json-stream`), not JSON. Use
@@ -82,7 +86,11 @@ import — and reads `ARCANE_BASE_URL` / `ARCANE_API_KEY`.
 
 - **`env_id: str = "0"`** — targets a specific Arcane agent (local Docker is `"0"`, remote agents UUIDs)
 - **`agent_token: str | None = None`** — optional remote-agent auth, sent as `X-Arcane-Agent-Token`;
-  pass it to `paginate_all` too or paginated lists lose it
+  pass it to `fetch_list` too or paginated lists lose it
+- **Names, not IDs** — project tools take `project` (name or UUID), container tools take
+  `container` (name or ID, full or the 12-character one the lists show); volumes go by `name`.
+- **Tool descriptions are one or two sentences**; per-parameter guidance is a pydantic
+  `Field(description=...)` on the argument (it lands in the input schema).
 - **Error handling** — always returns a dict, never raises: `{"error", "status_code", "detail"}`
 - **Destructive safety (three layers):**
   1. **Confirmation tokens** — destructive tools return a short-lived `confirmation_token` instead

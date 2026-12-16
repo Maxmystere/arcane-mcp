@@ -841,6 +841,13 @@ Item schema `NetworkSummary`:
 
 Three endpoints; none has a `since` parameter.
 
+**Default order is not chronological.** Without `sort`, `PaginateAndSortDB`
+(`backend/pkg/pagination/reflect.go`) orders by the `id` column only — a
+UUID. The event tools therefore always send `sort=timestamp&order=desc`
+unless the caller names another column, and implement `since` client-side by
+reading newest first and stopping at the first older event
+(`src/arcane_mcp/events.py`). Source reading only; not observed on a server.
+
 #### `GET /api/events` — listEvents
 
 | query param | type | default | enum | required | meaning |
