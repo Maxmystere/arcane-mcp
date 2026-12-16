@@ -7,16 +7,19 @@ from typing import Any
 from fastmcp import FastMCP
 
 from ..client import agent_path, api_request, handle_api_errors, try_api_request
-from ..listing import DEFAULT_LIMIT, MAX_LIMIT, clip, fetch_list, pick, short_id
+from ..listing import DEFAULT_LIMIT, MAX_LIMIT, Detail, Limit, Start, clip, fetch_list, pick, short_id
 from ..safety import propose_operation
 
 #: ID of the scheduler job that runs the automatic updater
 #: (``backend/internal/scheduler/auto_update_job.go``).
 AUTO_UPDATE_JOB = "auto-update"
 
+#: Entries of oldImageVersions / newImageVersions kept in a compact history record.
+MAX_VERSION_ENTRIES = 3
+
 HISTORY_NOTE = (
-    "Records identify a container or project by resourceType/resourceId/resourceName; container records have no project "
-    'field, and a record id is not an activity id (see list_activities(type="auto_update")).'
+    "Records name containers, not projects; a record id is not an activity id "
+    '(the activities are list_activities(activity_type="auto_update")).'
 )
 
 
@@ -59,10 +62,22 @@ def _history_summary(record: dict[str, Any]) -> dict[str, Any]:
         out["resourceId"] = short_id(record["resourceId"])
     out.update(pick(record, "status", "updateAvailable", "updateApplied", "startTime", "endTime"))
     if record.get("error"):
-        out["error"] = clip(record["error"], 300)
+        out["error"] = clip(record["error"], 200)
     if record.get("updateApplied"):
-        out.update(pick(record, "oldImageVersions", "newImageVersions"))
+        for field in ("oldImageVersions", "newImageVersions"):
+            versions = _first_entries(record.get(field))
+            if versions:
+                out[field] = versions
     return out
+
+
+def _first_entries(value: Any, count: int = MAX_VERSION_ENTRIES) -> Any:
+    """The first ``count`` entries of a version map (a project record lists one per service)."""
+    if not isinstance(value, dict) or len(value) <= count:
+        return value
+    kept = dict(list(value.items())[:count])
+    kept["..."] = f"{len(value) - count} more (detail=true shows all)"
+    return kept
 
 
 def register(mcp: FastMCP) -> None:
@@ -82,14 +97,9 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
     async def get_updater_status(env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get the updater status: what is updating right now, plus the auto-update schedule.
+        """Get what the updater is updating right now, plus the auto-update schedule (cron, next and last run).
 
-        The status itself (updatingContainers, updatingProjects, containerIds,
-        projectIds) says what is being updated at this moment. `schedule` adds
-        when the automatic updater runs: `cron` (the autoUpdateInterval
-        setting) and, from the scheduler, the auto-update job's `enabled`,
-        `nextRun`, `lastRun`, `lastSuccess`, `lastError`. If the schedule
-        cannot be read, `schedule` is null and `schedule_note` says why.
+        `schedule` is null and `schedule_note` says why when the schedule cannot be read.
         """
         status = await api_request("GET", agent_path(env_id, "updater", "status"), agent_token=agent_token)
         result: dict[str, Any] = dict(status) if isinstance(status, dict) else {"data": status}
@@ -126,26 +136,16 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def get_updater_history(
         env_id: str = "0",
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """Get past auto-update records, newest first (compact by default).
+        """List past auto-update records, newest first (compact: resource, status, updateApplied, times, error, old/new image versions).
 
-        Each record is about one container or project: resourceType,
-        resourceName, resourceId, status, updateApplied, start/end time, error,
-        and the old/new image versions when an update was applied.
-
-        Records carry container IDs/names but NO project field: to learn which
-        project a container belongs to, use inspect_container (composeInfo) or
-        list_containers. A record's id is not an activity id; the matching
-        activities are list_activities(type="auto_update").
-
-        limit: max records (default 50); start: offset; detail=True returns
-        the full records.
+        Records name containers, not projects; a record id is not an activity id.
         """
-        result = await fetch_list(
+        return await fetch_list(
             agent_path(env_id, "updater", "history"),
             # The endpoint is not paginated: it only takes `limit`.  One extra
             # record tells us whether there are more.
@@ -156,8 +156,6 @@ def register(mcp: FastMCP) -> None:
             detail=detail,
             paginated=False,
             total_exact=False,
-            filters_hint="Lower `limit` or page with `start`.",
+            extra={"note": HISTORY_NOTE},
             agent_token=agent_token,
         )
-        result["note"] = HISTORY_NOTE
-        return result

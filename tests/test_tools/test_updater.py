@@ -166,8 +166,9 @@ async def test_updater_history_is_compact_and_limited(mcp: FastMCP, httpx_mock: 
         "oldImageVersions": {"radarr": "6.0.4"},
         "newImageVersions": {"radarr": "6.1.0"},
     }
-    assert "no project field" in result["note"]
+    assert "not projects" in result["note"]
     assert "not an activity id" in result["note"]
+    assert 'activity_type="auto_update"' in result["note"]  # the argument list_activities really has
 
 
 @pytest.mark.asyncio
@@ -191,12 +192,12 @@ async def test_updater_history_detail_and_project_records(mcp: FastMCP, httpx_mo
     compact = (await call_tool(mcp, "get_updater_history"))["items"][0]
     assert compact["resourceId"] == project_id  # a project UUID is never shortened
     assert "oldImageVersions" not in compact  # nothing was applied
-    assert len(compact["error"]) == 303
+    assert len(compact["error"]) == 203
     assert "details" not in compact
 
     full = await call_tool(mcp, "get_updater_history", detail=True)
     assert full["items"] == rows
-    assert "no project field" in full["note"]
+    assert "not projects" in full["note"]
 
 
 @pytest.mark.asyncio
