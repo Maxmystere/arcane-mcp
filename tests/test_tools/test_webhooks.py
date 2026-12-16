@@ -6,11 +6,14 @@ import json
 from typing import Any
 
 import pytest
+from fastmcp import Client
 
 from arcane_mcp import budget
 from arcane_mcp.safety import get_token_store
-from tests.conftest import call_tool, call_tool_error, register_operations
+from arcane_mcp.tools import webhooks
+from tests.conftest import audit_entries, build_full_server, call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
+from tests.test_confirmation import User
 
 BASE = "http://localhost:3552"
 WEBHOOKS = f"{BASE}/api/agents/0/webhooks"
@@ -48,6 +51,21 @@ def full_webhook(index: int, **overrides: Any) -> dict[str, Any]:
 
 
 SIXTY = [full_webhook(i) for i in range(60)]
+
+RAW_TOKEN = "arc_wh_0123456789abcdef0123456789abcdef"
+#: ``POST .../webhooks`` as v3.1.1 answers it (``ApiResponseWebhookCreated``).
+CREATED = {
+    "success": True,
+    "data": {
+        "id": "w3",
+        "name": "deploy",
+        "token": RAW_TOKEN,
+        "targetType": "container",
+        "actionType": "restart",
+        "targetId": "abc123",
+        "createdAt": "2026-12-16T10:00:00Z",
+    },
+}
 
 
 def test_list_webhooks_endpoint_has_no_query_parameters_in_the_v311_spec() -> None:
@@ -145,23 +163,37 @@ async def test_list_webhooks_bad_paging_is_an_error_without_a_request(mcp: Any, 
 
 
 @pytest.mark.asyncio
-async def test_list_webhooks_detail_returns_the_full_records(mcp: Any, httpx_mock: Any) -> None:
+async def test_list_webhooks_detail_returns_the_full_records_without_the_token_prefix(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(url=WEBHOOKS, method="GET", json={"success": True, "data": SIXTY[:2]})
     result = await call_tool(mcp, "list_webhooks", detail=True)
-    assert result["items"] == SIXTY[:2]
+    assert result["items"] == [{key: value for key, value in row.items() if key != "tokenPrefix"} for row in SIXTY[:2]]
+    assert set(result["items"][0]) == set(SIXTY[0]) - {"tokenPrefix"}
+
+
+def test_token_prefix_is_the_only_secret_looking_field_of_a_listed_webhook_in_the_v311_spec() -> None:
+    """What ``detail=True`` drops is decided by name (``audit.is_secret_key``): in v3.1.1 exactly ``tokenPrefix``."""
+    from arcane_mcp.audit import is_secret_key
+
+    fields = load_spec().document["components"]["schemas"]["Webhook"]["properties"]
+    assert sorted(name for name in fields if is_secret_key(name)) == ["tokenPrefix"]
+    created = load_spec().document["components"]["schemas"]["WebhookCreated"]["properties"]
+    assert sorted(name for name in created if is_secret_key(name)) == ["token"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("detail", [False, True])
 async def test_list_webhooks_never_returns_token_material(mcp: Any, httpx_mock: Any, detail: bool) -> None:
-    """v3.1.1 lists only a masked ``tokenPrefix``; if a server ever sent more, it must not be passed on."""
-    leaky = full_webhook(0, token="arc_wh_RAWTOKEN", tokenHash="HASHHASH", secret="SIGNINGSECRET")
+    """Regression: ``detail=True`` passed ``tokenPrefix`` (the first characters of the token) on.
+
+    v3.1.1 lists only that prefix; if a server ever sent more, it must not be passed on either.
+    """
+    leaky = full_webhook(0, tokenPrefix="arc_wh_PREFIX12", token="arc_wh_RAWTOKEN", tokenHash="HASHHASH", secret="SIGNINGSECRET")
     httpx_mock.add_response(url=WEBHOOKS, method="GET", json={"success": True, "data": [leaky, "not-a-record"]})
     result = await call_tool(mcp, "list_webhooks", detail=detail)
     text = json.dumps(result)
-    for secret in ("RAWTOKEN", "HASHHASH", "SIGNINGSECRET"):
+    for secret in ("RAWTOKEN", "HASHHASH", "SIGNINGSECRET", "PREFIX12", "arc_wh_"):
         assert secret not in text
-    assert ("tokenPrefix" in result["items"][0]) is detail
+    assert "tokenPrefix" not in result["items"][0]
     assert result["items"][0]["name"] == "hook-0"
     assert result["items"][1] == "not-a-record"
 
@@ -179,11 +211,7 @@ async def test_list_webhooks_detail_is_cut_to_the_budget(mcp: Any, httpx_mock: A
 @pytest.mark.asyncio
 async def test_create_webhook_sends_v3_body(mcp: Any, httpx_mock: Any) -> None:
     """create_webhook posts a Webhook body (targetType/actionType), not a url."""
-    httpx_mock.add_response(
-        url=WEBHOOKS,
-        method="POST",
-        json={"id": "w3", "token": "wh_tok", "name": "deploy"},
-    )
+    httpx_mock.add_response(url=WEBHOOKS, method="POST", json=CREATED)
     result = await call_tool(
         mcp,
         "create_webhook",
@@ -192,7 +220,16 @@ async def test_create_webhook_sends_v3_body(mcp: Any, httpx_mock: Any) -> None:
         action_type="restart",
         target_id="abc123",
     )
-    assert result["token"] == "wh_tok"
+    assert result == {
+        "id": "w3",
+        "name": "deploy",
+        "targetType": "container",
+        "targetId": "abc123",
+        "actionType": "restart",
+        "createdAt": "2026-12-16T10:00:00Z",
+        "token": RAW_TOKEN,  # the one time Arcane returns it
+        "note": webhooks.TOKEN_NOTE,
+    }
 
     body = request_body(httpx_mock.get_request())
     assert body == {
@@ -201,6 +238,25 @@ async def test_create_webhook_sends_v3_body(mcp: Any, httpx_mock: Any) -> None:
         "actionType": "restart",
         "targetId": "abc123",
     }
+
+
+@pytest.mark.asyncio
+async def test_create_webhook_token_is_not_written_to_the_audit_log(mcp: Any, httpx_mock: Any) -> None:
+    """The created token goes to the caller once — and nowhere else."""
+    httpx_mock.add_response(url=WEBHOOKS, method="POST", json=CREATED)
+    await call_tool(mcp, "create_webhook", name="deploy", target_type="container", action_type="restart", target_id="abc123")
+    (entry,) = audit_entries()
+    assert (entry["event"], entry["action"], entry["mode"], entry["success"]) == ("operation_result", "create_webhook", "direct", True)
+    assert entry["result"]["token"] == "[redacted]" and entry["result"]["id"] == "w3"
+    assert RAW_TOKEN not in json.dumps(audit_entries()) and "0123456789abcdef" not in json.dumps(audit_entries())
+
+
+@pytest.mark.asyncio
+async def test_create_webhook_passes_an_answer_without_a_token_on_unchanged(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=WEBHOOKS, method="POST", json={"success": True, "data": {"id": "w3"}})
+    result = await call_tool(mcp, "create_webhook", name="deploy", target_type="updater", action_type="run")
+    assert result == {"success": True, "data": {"id": "w3"}}
+    assert request_body(httpx_mock.get_request()) == {"name": "deploy", "targetType": "updater", "actionType": "run"}
 
 
 @pytest.mark.asyncio
@@ -218,12 +274,71 @@ async def test_update_webhook_uses_patch(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_delete_webhook_proposes_without_request(mcp: Any, httpx_mock: Any) -> None:
-    """delete_webhook returns a token and sends nothing."""
+    """delete_webhook returns a proposal that says what the hook triggers; it only reads."""
     ops_mcp = register_operations(mcp)
-    result = await call_tool(ops_mcp, "delete_webhook", webhook_id="w1")
+    hook = full_webhook(7, tokenPrefix="arc_wh_PREFIX12")
+    httpx_mock.add_response(url=WEBHOOKS, method="GET", json={"success": True, "data": [SIXTY[0], hook]})
+    result = await call_tool(ops_mcp, "delete_webhook", webhook_id=hook["id"])
     assert result["action"] == "delete_webhook"
     assert result["confirmation_token"]
-    assert httpx_mock.get_requests() == []
+    assert result["warning"] == (
+        "Deletes webhook 'hook-7' (redeploy project stack7, disabled); "
+        "its token stops working and cannot be restored (a new webhook gets a new token)."
+    )
+    assert result["webhook"] == {
+        "id": hook["id"],
+        "name": "hook-7",
+        "targetType": "project",
+        "targetName": "stack7",
+        "actionType": "redeploy",
+        "enabled": False,
+        "lastTriggeredAt": "2026-02-01T00:00:00Z",
+    }
+    assert "PREFIX12" not in json.dumps(result)
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
+
+
+@pytest.mark.asyncio
+async def test_delete_webhook_says_when_the_id_is_not_listed(mcp: Any, httpx_mock: Any) -> None:
+    """Not a refusal — the DELETE answers 404 for an unknown id — but whoever approves is told."""
+    httpx_mock.add_response(url=WEBHOOKS, method="GET", json={"success": True, "data": SIXTY[:3]})
+    result = await call_tool(mcp, "delete_webhook", webhook_id="w1")
+    assert result["confirmation_token"]
+    assert result["webhook"] == "not in this environment's webhook list; check list_webhooks"
+    assert result["warning"].startswith("Deletes webhook w1; its token stops working")
+
+
+@pytest.mark.asyncio
+async def test_delete_webhook_proposes_even_when_the_list_cannot_be_read(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=WEBHOOKS, method="GET", status_code=500, json={"detail": "failed to list webhooks"})
+    result = await call_tool(mcp, "delete_webhook", webhook_id="w1")
+    assert result["confirmation_token"] and "webhook" not in result
+
+
+@pytest.mark.asyncio
+async def test_delete_webhook_asks_the_user_and_runs_on_yes(httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``elicit`` mode: the user sees what the hook does, never token material; yes deletes in the same call."""
+    monkeypatch.delenv("ARCANE_MCP_CONFIRM")
+    hook = full_webhook(7, tokenPrefix="arc_wh_PREFIX12")
+    httpx_mock.add_response(url=WEBHOOKS, method="GET", json={"success": True, "data": [hook]})
+    httpx_mock.add_response(url=f"{WEBHOOKS}/{hook['id']}", method="DELETE", json={"success": True})
+    user = User("yes")
+    async with Client(build_full_server(), elicitation_handler=user) as session:
+        result = await session.call_tool("delete_webhook", {"webhook_id": hook["id"]})
+    assert result.data == {"success": True}
+    assert "'hook-7' (redeploy project stack7, disabled)" in user.messages[0]
+    assert "PREFIX12" not in user.messages[0] and "PREFIX12" not in json.dumps(audit_entries())
+    assert [entry["event"] for entry in audit_entries()] == ["operation_proposed", "operation_approved", "operation_result"]
+
+
+@pytest.mark.asyncio
+async def test_delete_webhook_without_confirmation_mode_is_one_request(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(url=f"{WEBHOOKS}/w1", method="DELETE", json={"success": True})
+    assert await call_tool(mcp, "delete_webhook", webhook_id="w1") == {"success": True}
+    assert [request.method for request in httpx_mock.get_requests()] == ["DELETE"]
+    done = audit_entries("operation_result")[-1]
+    assert (done["action"], done["target"], done["mode"], done["success"]) == ("delete_webhook", "w1", "none", True)
 
 
 # ── path safety ──
@@ -234,6 +349,7 @@ async def test_delete_webhook_traversal_cannot_leave_webhooks_route(mcp: Any, ht
     """Before the fix: ``delete_webhook("../containers/abc")`` confirmed as ``DELETE /api/agents/0/containers/abc``."""
     ops_mcp = register_operations(mcp)
     httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "webhook not found"})
+    httpx_mock.add_response(url=WEBHOOKS, method="GET", json={"success": True, "data": []})
     proposal = await call_tool(ops_mcp, "delete_webhook", webhook_id="up/containers/abc")
     assert proposal["target"] == "up/containers/abc"
     entry = get_token_store().peek(proposal["confirmation_token"])
@@ -242,7 +358,7 @@ async def test_delete_webhook_traversal_cannot_leave_webhooks_route(mcp: Any, ht
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result
-    request = httpx_mock.get_requests()[0]
+    request = httpx_mock.get_requests()[-1]
     assert request.method == "DELETE"
     assert request.url.raw_path == b"/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
 
