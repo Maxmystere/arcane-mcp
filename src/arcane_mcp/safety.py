@@ -417,6 +417,8 @@ class Operation:
     #: Ties the audit events of one operation together.  Not a credential.
     id: str = field(default_factory=lambda: secrets.token_hex(6))
     expires: float = 0.0
+    #: How the audit log names the mode when the operation is confirmed with its token.
+    token_mode: str = ConfirmMode.TOKEN.value
 
     @property
     def classification(self) -> str:
@@ -771,6 +773,7 @@ async def propose_operation(
                 "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
             }
         note = FALLBACK_NOTE
+        operation.token_mode = "elicit (token fallback)"
 
     token = get_token_store().create(operation)
     response: dict[str, Any] = dict(operation.extra)
@@ -802,7 +805,7 @@ async def confirm_proposed(token: str) -> Any:
             "Invalid, used or expired confirmation token; nothing was executed.",
             hint=f"A token works once, for {int(TOKEN_TTL)} seconds. Call the original tool again to get a new one.",
         )
-    mode = "token" if os.environ.get(CONFIRM_ENV_VAR, "").strip().lower() == "token" else "elicit (token fallback)"
+    mode = operation.token_mode
     _audit("operation_approved", operation, mode, approved_by="agent (confirm_operation)")
     return await execute_operation(operation, mode=mode)
 
