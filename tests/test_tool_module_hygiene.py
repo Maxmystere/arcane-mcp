@@ -11,7 +11,9 @@ source (no import side effects) so the old patterns cannot creep back in:
   is built by ``agent_path`` / ``agent_collection_path`` / ``api_path``, and
   no argument of those builders is an f-string, a concatenation or a
   pre-joined ``"a/b"`` literal;
-* confirmation tokens are only created in ``safety.propose_operation``;
+* a gated operation is only ever handed to ``safety.propose_operation``: no
+  tool module touches the token store, the audit log or
+  ``execute_operation`` (that would run an operation without confirmation);
 * tools are registered with ``@tool(mcp)`` (``arcane_mcp.safety.tool``) and
   nothing else: it looks the function up in the classification table, sets
   the title and MCP annotations and applies ``handle_api_errors``.  A raw
@@ -35,9 +37,9 @@ from tests.test_spec_routes import TOOL_SCHEMAS
 
 TOOLS_DIR = Path(__file__).resolve().parents[1] / "src" / "arcane_mcp" / "tools"
 
-#: ``confirm_operation`` replays a stored, already-built endpoint and must write
-#: an audit record on failure, so it catches exceptions itself (via
-#: ``client.error_result``) and reads the token store directly.
+#: The local helper tools: ``confirm_operation`` / ``get_operation_status`` look
+#: at the token store and ``read_audit_log`` at the audit log — the two things
+#: no resource module may touch.  The registration rule applies to it as well.
 EXEMPT = {"operations.py"}
 
 ALL_MODULES = sorted(p for p in TOOLS_DIR.glob("*.py") if p.name != "__init__.py")
@@ -58,7 +60,11 @@ FORBIDDEN_NAMES = {
     "require_client",
     "get_client",
     "get_token_store",
-    "compute_operation_hash",
+    "TokenStore",
+    "execute_operation",
+    "confirm_proposed",
+    "get_audit_log",
+    "AuditLog",
     "parse_stream_response",
     "raise_for_status",
     "_build_headers",
@@ -186,6 +192,8 @@ def test_all_tool_modules_are_checked() -> None:
         ("async def f(resp):\n    resp.raise_for_status()\n", "raise_for_status"),
         ("async def f():\n    try:\n        pass\n    except Exception:\n        pass\n", "try block"),
         ("async def f():\n    return get_token_store().create(action='a')\n", "get_token_store"),
+        ("async def f(op):\n    return await execute_operation(op, mode='none')\n", "execute_operation"),
+        ("async def f():\n    get_audit_log().write('x')\n", "get_audit_log"),
         ("import httpx\n", "httpx"),
     ],
 )

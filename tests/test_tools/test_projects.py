@@ -14,7 +14,7 @@ import pytest
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import PROJECT_ID as P1
-from tests.conftest import call_tool, call_tool_error, parse_multipart, project_lookup, register_operations
+from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, parse_multipart, project_lookup, register_operations
 
 BASE = "http://localhost:3552/api/agents/0"
 COMPOSE = "services:\n  a:\n    image: hello-world\n"
@@ -143,15 +143,14 @@ async def test_deploy_project_proposes(mcp: Any, httpx_mock: Any) -> None:
     assert result["action"] == "deploy_project"
     assert result["target"] == "myapp"
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert "plan" in result
     assert httpx_mock.get_requests() == []
 
     entry = get_token_store().peek(result["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/0/projects"
-    assert entry["method"] == "POST"
-    assert entry["encoding"] == "multipart"
+    assert entry.endpoint == "/api/agents/0/projects"
+    assert entry.method == "POST"
+    assert entry.encoding == "multipart"
 
 
 @pytest.mark.asyncio
@@ -168,7 +167,6 @@ async def test_deploy_project_sends_multipart(ops_mcp: Any, httpx_mock: Any) -> 
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result["data"]["id"] == "p1"
 
@@ -256,9 +254,9 @@ async def test_action_tools_propose_with_token(mcp: Any, httpx_mock: Any, tool_n
 
     entry = get_token_store().peek(result["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == f"/api/agents/0/projects/{P1}"
-    assert entry["method"] == "POST"
-    assert entry["params"] == {"action": expected_action}
+    assert entry.endpoint == f"/api/agents/0/projects/{P1}"
+    assert entry.method == "POST"
+    assert entry.params == {"action": expected_action}
 
 
 @pytest.mark.asyncio
@@ -277,7 +275,6 @@ async def test_action_tools_confirmed(ops_mcp: Any, httpx_mock: Any, tool_name: 
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"success": True}
 
@@ -359,7 +356,6 @@ async def test_remove_project_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     exists(httpx_mock)
     result = await call_tool(mcp, "remove_project", project=P1)
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert sent(httpx_mock) == []
     assert "'myapp'" in result["warning"] and P1 in result["warning"]
     assert "its files on disk and its volumes are kept" in result["warning"]
@@ -367,10 +363,10 @@ async def test_remove_project_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
 
     entry = get_token_store().peek(result["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == f"/api/agents/0/projects/{P1}"
-    assert entry["method"] == "DELETE"
-    assert entry["params"] is None
-    assert entry["body"] == {"removeFiles": False, "removeVolumes": False}
+    assert entry.endpoint == f"/api/agents/0/projects/{P1}"
+    assert entry.method == "DELETE"
+    assert entry.params is None
+    assert entry.body == {"removeFiles": False, "removeVolumes": False}
 
 
 def test_remove_project_body_fields_are_in_the_spec() -> None:
@@ -429,7 +425,6 @@ async def test_remove_project_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"message": "removed"}
 
@@ -456,14 +451,13 @@ async def test_update_project_sends_compose_content_key(ops_mcp: Any, httpx_mock
 
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == f"/api/agents/0/projects/{P1}"
-    assert entry["method"] == "PATCH"
+    assert entry.endpoint == f"/api/agents/0/projects/{P1}"
+    assert entry.method == "PATCH"
 
     await call_tool(
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
 
     request = sent(httpx_mock)[0]
@@ -488,7 +482,6 @@ async def test_update_project_name_only(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result["data"]["name"] == "renamed"
 
@@ -584,7 +577,7 @@ async def test_gated_tool_replays_the_resolved_id(ops_mcp: Any, httpx_mock: Any)
     assert proposal["project_name"] == "radarr"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == f"/api/agents/0/projects/{P1}"
+    assert entry.endpoint == f"/api/agents/0/projects/{P1}"
 
     result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert result == {"message": "removed"}
@@ -649,12 +642,13 @@ async def test_list_projects_http_error_shape(mcp: Any, httpx_mock: Any) -> None
 
 
 @pytest.mark.asyncio
-async def test_proposal_shapes_are_unchanged(mcp: Any, httpx_mock: Any) -> None:
+async def test_proposal_shapes(mcp: Any, httpx_mock: Any) -> None:
     """The shared propose_operation() keeps each tool's response keys."""
     httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="GET", json={"success": True, "data": {"id": P1}}, is_reusable=True)
     plain = await call_tool(mcp, "project_down", project=P1)
-    assert set(plain) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
-    assert plain["warning"] == "Destructive operation. Call confirm_operation(token=...) to proceed."
+    assert set(plain) == PROPOSAL_KEYS
+    assert plain["warning"] == "Destructive: this removes or replaces something and cannot be undone through this server."
+    assert plain["status"] == "confirmation_required"
     assert plain["classification"] == "destructive"
 
     for result in (

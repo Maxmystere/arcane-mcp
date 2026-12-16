@@ -79,7 +79,6 @@ async def test_delete_registry_hostile_id_stays_on_registries_route_when_confirm
         reg_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     requests = httpx_mock.get_requests()
     assert len(requests) == 1

@@ -100,7 +100,6 @@ async def test_prune_system_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     assert result["target"] == "system:0"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert "warning" in result
     assert httpx_mock.get_requests() == []
 
@@ -120,7 +119,6 @@ async def test_prune_system_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"reclaimed": "100MB"}
 
@@ -150,7 +148,6 @@ async def test_prune_system_with_volumes(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"reclaimed": "200MB"}
 
@@ -191,7 +188,6 @@ async def test_trigger_upgrade_proposes_job(ops_mcp: Any, httpx_mock: Any) -> No
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result["data"]["id"] == "job-1"
 
@@ -231,7 +227,6 @@ async def test_bulk_container_action_uses_query_param(ops_mcp: Any, httpx_mock: 
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"success": True}
 
@@ -308,7 +303,7 @@ async def test_stop_all_containers_replays_the_encoded_path(ops_mcp: Any, httpx_
     proposal = await call_tool(ops_mcp, "stop_all_containers", env_id="up/x")
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/up%2Fx/system/containers"
+    assert entry.endpoint == "/api/agents/up%2Fx/system/containers"
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

@@ -124,7 +124,6 @@ async def test_remove_container_needs_confirm(mcp: Any, httpx_mock: Any) -> None
     assert result["target"] == "c1"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert "warning" in result
     assert httpx_mock.get_requests() == []
 
@@ -140,7 +139,6 @@ async def test_remove_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"message": "removed"}
 
@@ -222,7 +220,6 @@ async def test_kill_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"message": "killed"}
 
@@ -244,7 +241,6 @@ async def test_kill_container_confirmed_with_signal(ops_mcp: Any, httpx_mock: An
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
 
     params = httpx_mock.get_requests()[0].url.params
@@ -380,7 +376,7 @@ async def test_remove_container_replays_the_encoded_path(ops_mcp: Any, httpx_moc
     assert proposal["target"] == "up/volumes/data"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/0/containers/up%2Fvolumes%2Fdata"
+    assert entry.endpoint == "/api/agents/0/containers/up%2Fvolumes%2Fdata"
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

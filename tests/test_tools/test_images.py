@@ -100,7 +100,6 @@ async def test_remove_image_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     assert result["target"] == "img1"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert "warning" in result
     assert httpx_mock.get_requests() == []
 
@@ -120,7 +119,6 @@ async def test_remove_image_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"message": "removed"}
 
@@ -288,7 +286,6 @@ async def test_remove_image_hostile_id_stays_on_images_route_when_confirmed(ops_
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     requests = httpx_mock.get_requests()
     assert len(requests) == 1

@@ -238,7 +238,7 @@ async def test_delete_webhook_traversal_cannot_leave_webhooks_route(mcp: Any, ht
     assert proposal["target"] == "up/containers/abc"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
+    assert entry.endpoint == "/api/agents/0/webhooks/up%2Fcontainers%2Fabc"
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

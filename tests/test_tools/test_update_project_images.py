@@ -9,10 +9,10 @@ import httpx
 import pytest
 
 from arcane_mcp import budget, workflows
-from arcane_mcp.safety import get_audit_log, get_executor, get_token_store, propose_operation, register_executor
+from arcane_mcp.safety import get_executor, get_token_store
 from arcane_mcp.workflows import UPDATE_PROJECT_IMAGES, run_update_project_images, service_images
 from tests import test_spec_routes
-from tests.conftest import PROJECT_ID, call_tool, call_tool_error, project_lookup, register_operations
+from tests.conftest import PROJECT_ID, audit_entries, call_tool, call_tool_error, project_lookup, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0"
@@ -134,13 +134,8 @@ class FakeArcane:
 
 
 @pytest.fixture
-def ops_mcp(mcp: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
-    """Project tools + confirm_operation, with an isolated audit log."""
-    from arcane_mcp import safety
-
-    monkeypatch.setenv("ARCANE_MCP_AUDIT_LOG", str(tmp_path / "audit.log"))
-    monkeypatch.setattr(safety, "_audit_log", None)
-    monkeypatch.setattr(safety, "_token_store", None)
+def ops_mcp(mcp: Any) -> Any:
+    """Project tools + confirm_operation (audit log and token store are per test, see conftest)."""
     return register_operations(mcp)
 
 
@@ -242,12 +237,14 @@ async def test_confirmed_run_is_audited_like_any_operation(ops_mcp: Any, httpx_m
     httpx_mock.add_callback(FakeArcane(), is_reusable=True)
     proposal, result = await propose_and_confirm(ops_mcp, project=PROJECT_ID)
     assert result["success"] is True
-    events = get_audit_log().read_lines(10)
-    assert [e["event"] for e in events] == ["operation_approved", "operation_result"]
+    events = audit_entries()
+    assert [e["event"] for e in events] == ["operation_proposed", "operation_approved", "operation_result"]
     assert all(e["action"] == "update_project_images" and e["target"] == PROJECT_ID for e in events)
-    assert events[1]["success"] is True
-    assert events[1]["result"]["stage"] == "done"
-    assert events[1]["token"] == proposal["confirmation_token"]
+    assert len({e["op"] for e in events}) == 1
+    assert events[0]["request"] == "steps: update_project_images" and events[0]["arguments"]["project_id"] == PROJECT_ID
+    assert events[2]["success"] is True
+    assert events[2]["result"]["stage"] == "done"
+    assert proposal["confirmation_token"] not in json.dumps(events)  # the token is not what ties them together
 
 
 @pytest.mark.asyncio
@@ -256,9 +253,9 @@ async def test_token_entry_references_the_executor_not_a_request(ops_mcp: Any, h
     proposal = await call_tool(ops_mcp, "update_project_images", project=PROJECT_ID, wait=False)
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["executor"] == UPDATE_PROJECT_IMAGES
-    assert entry["executor_args"] == {"project_id": PROJECT_ID, "project_name": "radarr", "env_id": "0", "wait": False, "agent_token": None}
-    assert entry["endpoint"] == ""
+    assert entry.executor == UPDATE_PROJECT_IMAGES
+    assert entry.executor_args == {"project_id": PROJECT_ID, "project_name": "radarr", "env_id": "0", "wait": False, "agent_token": None}
+    assert entry.endpoint == ""
     assert len(proposal["plan"]["steps"]) == 2
 
 
@@ -313,7 +310,7 @@ async def test_pull_failure_stops_before_redeploy(ops_mcp: Any, httpx_mock: Any,
     assert arcane.redeployed is False
     assert fake_time == []
 
-    audit = get_audit_log().read_lines(5)[-1]
+    audit = audit_entries()[-5:][-1]
     assert audit["event"] == "operation_result" and audit["success"] is False
 
 
@@ -351,7 +348,7 @@ async def test_redeploy_stream_error_is_a_failure(ops_mcp: Any, httpx_mock: Any,
     assert "Redeploy failed" in result["error"]
     assert result["timed_out"] is False
     assert fake_time == []  # no polling after a failed redeploy
-    assert get_audit_log().read_lines(5)[-1]["success"] is False
+    assert audit_entries()[-5:][-1]["success"] is False
 
 
 @pytest.mark.asyncio
@@ -393,7 +390,7 @@ async def test_poll_timeout_is_reported_as_timeout_not_success(
     ]
     assert fake_time == [10.0, 10.0, 10.0]  # bounded: stops at the timeout
     assert result["waited_seconds"] == 30.0
-    assert get_audit_log().read_lines(5)[-1]["success"] is False
+    assert audit_entries()[-5:][-1]["success"] is False
 
 
 @pytest.mark.asyncio
@@ -523,7 +520,7 @@ async def test_cut_off_pull_stream_is_not_a_success_and_nothing_is_redeployed(
     assert "outcome is unknown" in result["pull"]["error"]
     assert "NOT redeployed" in result["error"]
     assert "POST /deploy?action=redeploy" not in arcane.calls
-    assert get_audit_log().read_lines(5)[-1]["success"] is False
+    assert audit_entries()[-5:][-1]["success"] is False
 
 
 @pytest.mark.asyncio
@@ -564,7 +561,7 @@ def test_confirm_operation_schema_does_not_expose_the_context(ops_mcp: Any) -> N
     import asyncio
 
     tool = asyncio.run(ops_mcp.get_tool("confirm_operation"))
-    assert set(tool.parameters["properties"]) == {"token", "operation_hash"}
+    assert set(tool.parameters["properties"]) == {"token"}
 
 
 @pytest.mark.asyncio
@@ -627,47 +624,7 @@ def test_update_executor_is_registered_on_import() -> None:
     assert get_executor(UPDATE_PROJECT_IMAGES) is run_update_project_images
 
 
-@pytest.mark.asyncio
-async def test_custom_executor_runs_on_confirm_and_failure_is_audited(ops_mcp: Any, httpx_mock: Any) -> None:
-    seen: list[dict[str, Any]] = []
-
-    async def executor(args: dict[str, Any]) -> Any:
-        seen.append(args)
-        return {"success": False, "error": "step 2 failed"}
-
-    register_executor("test_executor", executor)
-    proposal = await propose_operation(action="test_action", target="t1", executor="test_executor", executor_args={"n": 1})
-    assert set(proposal) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
-    result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result == {"success": False, "error": "step 2 failed"}
-    assert seen == [{"n": 1}]
-    assert httpx_mock.get_requests() == []
-    last = get_audit_log().read_lines(5)[-1]
-    assert last["success"] is False and last["error"] == "step 2 failed" and last["action"] == "test_action"
-
-
-@pytest.mark.asyncio
-async def test_executor_exception_becomes_an_mcp_error(ops_mcp: Any) -> None:
-    async def executor(args: dict[str, Any]) -> Any:
-        raise RuntimeError("exploded")
-
-    register_executor("test_exploding", executor)
-    proposal = await propose_operation(action="test_action", target="t1", executor="test_exploding")
-    result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result == "test_action failed: RuntimeError: exploded"
-    assert get_audit_log().read_lines(5)[-1]["success"] is False
-
-
-@pytest.mark.asyncio
-async def test_propose_refuses_unknown_executor_and_endpoint_plus_executor() -> None:
-    before = len(get_token_store())
-    with pytest.raises(ValueError, match="No executor named"):
-        await propose_operation(action="a", target="t", executor="no_such_executor")
-    with pytest.raises(ValueError, match="exactly one"):
-        await propose_operation(action="a", target="t", executor=UPDATE_PROJECT_IMAGES, endpoint="/api/agents/0/projects/x")
-    with pytest.raises(ValueError, match="exactly one"):
-        await propose_operation(action="a", target="t")
-    assert len(get_token_store()) == before
+# Executors in general (a failing one, a raising one, validation): tests/test_safety.py.
 
 
 # ── the route guard really follows the workflow ───────────────────────

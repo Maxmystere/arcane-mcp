@@ -179,7 +179,6 @@ async def test_clear_activity_history_needs_confirm(mcp: Any, httpx_mock: Any) -
         ops,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"success": True}
     assert httpx_mock.get_requests()[0].method == "DELETE"
@@ -236,7 +235,6 @@ async def test_delete_event_needs_confirm(ops_mcp: Any, httpx_mock: Any) -> None
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"success": True}
     assert httpx_mock.get_requests()[0].url.path == "/api/events/ev1"
@@ -320,7 +318,7 @@ async def test_delete_event_replays_the_encoded_path(mcp: FastMCP, httpx_mock: A
     assert proposal["target"] == "up/users/u1"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/events/up%2Fusers%2Fu1"
+    assert entry.endpoint == "/api/events/up%2Fusers%2Fu1"
 
     result = await call_tool_error(mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

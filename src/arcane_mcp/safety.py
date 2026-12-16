@@ -1,30 +1,65 @@
-"""Safety primitives: confirmation tokens, operation hashing, resource change detection,
-three-event audit logging, tool classification, and structured dry-run output."""
+"""Safety layer: the tool classification table, confirmation, and the audit trail of changes.
+
+Three things live here, and nowhere else:
+
+* :data:`TOOLS` — one row per tool (class, title, idempotent, gated).  MCP
+  annotations and titles are derived from it by :func:`tool`, the only way a
+  tool module registers a tool.
+* :func:`propose_operation` — what every gated tool ends with.  What happens
+  next depends on ``ARCANE_MCP_CONFIRM`` (:func:`confirm_mode`):
+
+  ``elicit`` (default)
+      the server asks the *user* through MCP elicitation and, on an explicit
+      yes, runs the operation in the same call.  A client without elicitation
+      support gets the token flow instead.
+  ``token``
+      the tool returns a ``confirmation_token``; ``confirm_operation(token)``
+      runs the stored operation.  Both steps are taken by the same agent, so
+      this is a second look for the model — **not** human approval.
+  ``none``
+      the operation runs immediately.  For deployments where the MCP client
+      asks its user before every tool call (and so already has the approval).
+
+  An unknown value is a configuration error: the server does not start, and a
+  gated tool reached anyway fails without doing anything.
+* the audit trail — every gated operation writes ``operation_proposed``,
+  ``operation_approved`` / ``operation_declined`` and ``operation_result`` to
+  :mod:`arcane_mcp.audit` in every mode; a change made by an ungated tool is
+  recorded as one ``operation_result`` with ``mode: "direct"``.
+"""
 
 from __future__ import annotations
 
-import hashlib
+import functools
 import json
 import logging
 import os
+import secrets
 import time
-import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, ParamSpec
+from typing import Any, Literal, ParamSpec
 
-from fastmcp import FastMCP
+import mcp.types as mt
+from fastmcp import Context, FastMCP
+from fastmcp.server.dependencies import get_context
+from fastmcp.server.elicitation import AcceptedElicitation
+from mcp.shared.exceptions import McpError
 from mcp.types import ToolAnnotations
 
-from .client import handle_api_errors
+from .audit import get_audit_log, summarize
+from .budget import fit_to_budget
+from .client import ToolFailure, api_request, describe_failure, handle_api_errors, multipart_fields, request_line, sent_changes
+from .resolve import clear_cache
 
 logger = logging.getLogger(__name__)
 
-_TOKEN_TTL = 120  # seconds before a token expires
-_POLICY_VERSION = "1.0.0"  # bumped when safety semantics change
+#: Seconds a confirmation token stays valid.
+TOKEN_TTL = 120.0
+#: Replaced in tests: token expiry and operation durations.
+clock: Callable[[], float] = time.monotonic
 
 # ── Tool classification: the one table ──
 
@@ -247,91 +282,53 @@ def annotations_for(spec: ToolSpec) -> ToolAnnotations:
     )
 
 
-_P = ParamSpec("_P")
+# ── Confirmation mode ──
+
+CONFIRM_ENV_VAR = "ARCANE_MCP_CONFIRM"
 
 
-def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, Awaitable[Any]]]:
-    """Register a tool function on ``mcp`` — the only way a tool module registers one.
+class ConfirmMode(StrEnum):
+    ELICIT = "elicit"
+    TOKEN = "token"
+    NONE = "none"
 
-    ``@tool(mcp)`` replaces ``@mcp.tool()`` + ``@handle_api_errors``::
 
-        @tool(mcp)
-        async def get_project(project: str, env_id: str = "0") -> Any:
-            ...
+class ConfigurationError(ValueError):
+    """An environment variable of this server has a value it does not understand."""
 
-    The function's name is looked up in :data:`TOOLS` (no row, no tool), which
-    supplies the title and the MCP annotations; errors and the response budget
-    are handled by :func:`arcane_mcp.client.handle_api_errors`.
+
+def confirm_mode() -> ConfirmMode:
+    """The confirmation mode from ``ARCANE_MCP_CONFIRM`` (unset or empty: ``elicit``).
+
+    Fails closed: any other value raises :class:`ConfigurationError` instead of
+    being read as some mode.  ``arcane_mcp.server`` calls this at import, so a
+    typo (``ARCANE_MCP_CONFIRM=off``) stops the server from starting; a gated
+    tool reached on a server built another way fails before anything is sent.
     """
-
-    def decorate(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
-        spec = tool_spec(fn.__name__)
-        wrapped = handle_api_errors(fn)
-        mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
-        return wrapped
-
-    return decorate
-
-
-SENSITIVE_WARNING = "This response may contain sensitive data (env vars, secrets, config). Handle with care."
+    raw = os.environ.get(CONFIRM_ENV_VAR, "").strip().lower()
+    if not raw:
+        return ConfirmMode.ELICIT
+    try:
+        return ConfirmMode(raw)
+    except ValueError:
+        allowed = ", ".join(mode.value for mode in ConfirmMode)
+        raise ConfigurationError(f"{CONFIRM_ENV_VAR}={raw!r} is not a confirmation mode; use one of: {allowed}.") from None
 
 
-def sensitive_result(data: Any) -> dict[str, Any]:
-    """Wrap a result that can contain secrets (inspect output, compose files) with a warning for the model."""
-    return {"classification": "credential_sensitive", "warning": SENSITIVE_WARNING, "data": data}
+def token_tools_enabled() -> bool:
+    """Can a confirmation token ever be issued?  (``confirm_operation`` is registered only then.)
 
-
-# ── Operation Hash ──
-
-
-def compute_operation_hash(
-    action: str,
-    target: str,
-    body: dict[str, Any] | None = None,
-    params: dict[str, Any] | None = None,
-) -> str:
-    """Deterministic hash of the full operation parameters.
-
-    This binds the confirmation token to the exact operation, resource,
-    and normalized arguments.  ``confirm_operation()`` requires the agent
-    to re-submit this hash so that a token for
-    ``remove_container("my-app")`` cannot be used to remove
-    ``my-other-app``.
+    True in ``token`` mode and in ``elicit`` mode (the fallback for clients
+    without elicitation); false in ``none``, where gated tools run directly.
     """
-    raw = json.dumps(
-        {
-            "action": action,
-            "target": target,
-            "body": body if body else {},
-            "params": params if params else {},
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(raw.encode()).hexdigest()[:16]
-
-
-def compute_resource_hash(
-    resource_state: dict[str, Any] | None,
-) -> str | None:
-    """Hash of the current resource state at proposal time.
-
-    ``confirm_operation()`` re-queries the resource and compares this hash.
-    If they differ the resource changed and the confirmation is denied.
-    Returns ``None`` when the resource has no observable state
-    (e.g. a ``prune`` operation).
-    """
-    if resource_state is None:
-        return None
-    raw = json.dumps(resource_state, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+    return confirm_mode() is not ConfirmMode.NONE
 
 
 # ── Named multi-step executors ──
 
 #: An executor runs a confirmed operation that is more than one HTTP request
 #: (pull, redeploy, poll ...).  It receives the ``executor_args`` stored with
-#: the proposal and returns the tool result; a dict with ``"success": False``
+#: the operation and returns the tool result; a dict with ``"success": False``
 #: is recorded as a failed operation in the audit log.
 Executor = Callable[[dict[str, Any]], Awaitable[Any]]
 
@@ -341,10 +338,10 @@ _executors: dict[str, Executor] = {}
 def register_executor(name: str, fn: Executor) -> None:
     """Make ``fn`` available to gated operations under ``name``.
 
-    A stored operation references its executor *by name*
-    (``{"executor": "update_project_images", "executor_args": {...}}``), never
-    by callable: the entry stays plain data that can be shown, logged and
-    compared.  Registering the same name again replaces the function (module
+    An operation references its executor *by name*
+    (``executor="update_project_images", executor_args={...}``), never by
+    callable: the stored operation stays plain data that can be shown and
+    logged.  Registering the same name again replaces the function (module
     reloads, tests).
     """
     _executors[name] = fn
@@ -364,8 +361,10 @@ async def report_progress(message: str) -> None:
     """Tell the caller of the running executor what it is doing (no-op without a listener).
 
     An executor can run for minutes (pull, redeploy, poll); MCP clients time a
-    silent request out.  ``confirm_operation`` passes a callback that sends an
-    MCP progress notification.  A failing callback never fails the operation.
+    silent request out.  Whoever runs the operation — the gated tool itself in
+    ``elicit`` / ``none`` mode, ``confirm_operation`` in ``token`` mode —
+    forwards each line as an MCP progress notification.  A failing callback
+    never fails the operation.
     """
     callback = _progress.get()
     if callback is None:
@@ -391,153 +390,267 @@ async def run_executor(name: str, args: dict[str, Any] | None, progress: Progres
         _progress.reset(token)
 
 
-# ── Confirmation Token Store ──
+# ── Operations ──
+
+
+@dataclass
+class Operation:
+    """A gated operation: everything needed to show it, run it and log it.
+
+    Either one HTTP request (``method`` / ``endpoint`` / ``params`` / ``body``
+    / ``encoding``) or a named executor with its arguments.
+    """
+
+    action: str
+    target: str
+    env_id: str | None = "0"
+    endpoint: str = ""
+    method: str = "POST"
+    body: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+    encoding: str = "json"
+    agent_token: str | None = None
+    executor: str | None = None
+    executor_args: dict[str, Any] | None = None
+    warning: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+    #: Ties the audit events of one operation together.  Not a credential.
+    id: str = field(default_factory=lambda: secrets.token_hex(6))
+    expires: float = 0.0
+
+    @property
+    def classification(self) -> str:
+        return TOOLS[self.action].cls.value if self.action in TOOLS else ToolClass.DESTRUCTIVE.value
+
+    @property
+    def title(self) -> str:
+        return TOOLS[self.action].title if self.action in TOOLS else self.action
+
+    def request_line(self) -> str:
+        """``DELETE /api/agents/0/volumes/data`` or ``steps: update_project_images`` — never the body."""
+        if self.executor:
+            return f"steps: {self.executor}"
+        return request_line(self.method, self.endpoint, self.params)
 
 
 class TokenStore:
-    """Store of one-time confirmation tokens with TTL and operation binding.
+    """One-time confirmation tokens, each holding the :class:`Operation` it confirms.
 
-    Each token stores the full operation details, a hash of the operation
-    parameters, (optionally) a hash of the resource state at proposal time,
-    a classification label, the caller/session identity, and the policy
-    version.  ``confirm_operation()`` validates all of these before
-    executing.
+    A token is a random handle: it identifies the stored operation and nothing
+    else — the operation cannot be changed after the proposal, so there is
+    nothing for the caller to re-submit or hash.  Tokens expire after
+    :data:`TOKEN_TTL` seconds and work once.
     """
 
     def __init__(self) -> None:
-        self._tokens: dict[str, dict[str, Any]] = {}
+        self._tokens: dict[str, Operation] = {}
 
-    def create(
-        self,
-        *,
-        action: str,
-        target: str,
-        endpoint: str = "",
-        method: str = "POST",
-        body: dict[str, Any] | None = None,
-        params: dict[str, Any] | None = None,
-        env_id: str | None = "0",
-        agent_token: str | None = None,
-        classification: str = ToolClass.DESTRUCTIVE,
-        resource_hash: str | None = None,
-        encoding: str = "json",
-        executor: str | None = None,
-        executor_args: dict[str, Any] | None = None,
-    ) -> str:
-        """Create a confirmation token bound to the exact operation.
-
-        Parameters
-        ----------
-        executor, executor_args:
-            Instead of one HTTP request (``endpoint`` / ``method`` / ``body``
-            / ``params``), run the multi-step executor registered under this
-            name with these arguments (see :func:`register_executor`).
-        classification:
-            One of ``ToolClass`` values.
-        resource_hash:
-            Hash of the resource state at proposal time (see
-            ``compute_resource_hash``).  When set, ``confirm_operation()``
-            will re-fetch the resource and compare; a mismatch denies the
-            confirmation.
-        encoding:
-            How ``confirm_operation()`` must send ``body`` and read the
-            response: ``"json"`` (default) sends it as an
-            ``application/json`` request body and parses the reply as JSON;
-            ``"multipart"`` sends it as ``multipart/form-data`` form fields;
-            ``"stream"`` behaves like ``"json"`` on the request side (no body
-            for the upgrade call) but parses the reply as a newline-delimited
-            ``application/x-json-stream`` action log via
-            ``parse_stream_response()``, because ``resp.json()`` raises
-            ``Extra data`` on those bodies.  For ``"multipart"``, ``body``
-            must be a flat ``dict[str, str]`` whose values are already
-            serialized (e.g. JSON strings).
-
-        Returns the hex token string.
-        """
-        if encoding not in ("json", "multipart", "stream"):
-            raise ValueError(f"encoding must be 'json', 'multipart' or 'stream', got {encoding!r}")
-        if bool(executor) == bool(endpoint):
-            raise ValueError("a gated operation needs exactly one of endpoint= (one request) or executor= (named multi-step executor)")
-        operation_hash = compute_operation_hash(action, target, executor_args if executor else body, params)
-        session_id = agent_token or "local"
-        token = uuid.uuid4().hex[:12]
-
-        self._tokens[token] = {
-            "action": action,
-            "target": target,
-            "endpoint": endpoint,
-            "method": method.upper(),
-            "body": body,
-            "params": params,
-            "env_id": env_id,
-            "agent_token": agent_token,
-            "classification": classification,
-            "operation_hash": operation_hash,
-            "resource_hash": resource_hash,
-            "encoding": encoding,
-            "executor": executor,
-            "executor_args": executor_args,
-            "session_id": session_id,
-            "policy_version": _POLICY_VERSION,
-            "expires": time.time() + _TOKEN_TTL,
-        }
-        logger.info(
-            "Token %s: %s %s (op_hash=%s class=%s)",
-            token,
-            action,
-            target,
-            operation_hash,
-            classification,
-        )
+    def create(self, operation: Operation) -> str:
+        self._purge()
+        token = secrets.token_hex(8)
+        operation.expires = clock() + TOKEN_TTL
+        self._tokens[token] = operation
         return token
 
-    def consume(self, token: str, operation_hash: str | None = None) -> dict[str, Any] | None:
-        """Retrieve and remove a token, optionally validating the operation hash.
+    def consume(self, token: str) -> Operation | None:
+        """Remove and return the operation for ``token``; ``None`` if unknown, used or expired."""
+        operation = self._tokens.pop(token, None)
+        if operation is None or clock() > operation.expires:
+            return None
+        return operation
 
-        Parameters
-        ----------
-        operation_hash:
-            Must match the stored hash when provided.  This is the key
-            defence against token replay on a different operation.
-        """
-        entry = self._tokens.pop(token, None)
-        if entry is None:
-            logger.warning("Token %s not found (already consumed or never existed)", token)
+    def peek(self, token: str) -> Operation | None:
+        """Look a token up without consuming it."""
+        operation = self._tokens.get(token)
+        if operation is not None and clock() > operation.expires:
+            del self._tokens[token]
             return None
-        if time.time() > entry["expires"]:
-            logger.warning("Token %s expired", token)
-            return None
-        if operation_hash is not None and entry["operation_hash"] != operation_hash:
-            logger.warning(
-                "Token %s operation_hash mismatch: got %s, expected %s",
-                token,
-                operation_hash,
-                entry["operation_hash"],
-            )
-            return None
-        return entry
+        return operation
 
-    def peek(self, token: str) -> dict[str, Any] | None:
-        """Look up a token without consuming it (for audit logging and dry-run display)."""
-        entry = self._tokens.get(token)
-        if entry is None:
-            return None
-        if time.time() > entry["expires"]:
-            self._tokens.pop(token, None)
-            return None
-        return {k: v for k, v in entry.items() if k != "agent_token"}
+    def _purge(self) -> None:
+        now = clock()
+        for token in [token for token, operation in self._tokens.items() if now > operation.expires]:
+            del self._tokens[token]
 
     def __len__(self) -> int:
-        now = time.time()
-        expired = [t for t, e in self._tokens.items() if now > e["expires"]]
-        for t in expired:
-            del self._tokens[t]
+        self._purge()
         return len(self._tokens)
 
 
-# ── Proposal (step one of the two-step confirmation) ──
+_token_store: TokenStore | None = None
 
-DEFAULT_CONFIRM_WARNING = "Destructive operation. Call confirm_operation(token=...) to proceed."
+
+def get_token_store() -> TokenStore:
+    global _token_store
+    if _token_store is None:
+        _token_store = TokenStore()
+    return _token_store
+
+
+# ── Audit helpers ──
+
+#: Set while the confirmation path handles the running tool call: its audit
+#: entries are written there, not by the wrapper in :func:`tool`.
+_accounted: ContextVar[bool] = ContextVar("arcane_mcp_accounted", default=False)
+
+
+def _audit(event: str, operation: Operation, mode: str, **fields: Any) -> None:
+    get_audit_log().write(
+        event,
+        op=operation.id,
+        action=operation.action,
+        target=operation.target,
+        env_id=operation.env_id,
+        classification=operation.classification,
+        mode=mode,
+        **fields,
+    )
+
+
+def _reports_failure(result: Any) -> bool:
+    """Did a *completed* multi-step operation say that it failed (``{"success": false, ...}``)?"""
+    return isinstance(result, Mapping) and result.get("success") is False
+
+
+def _current_context() -> Context | None:
+    try:
+        return get_context()
+    except RuntimeError:
+        return None
+
+
+async def execute_operation(operation: Operation, *, mode: str) -> Any:
+    """Run an approved operation, audit how it ended, return the (budgeted) result.
+
+    The one place a gated operation is executed, whatever the mode: the stored
+    request is sent once (never retried), or the named executor runs with
+    progress notifications.  A failure is recorded and raised as a
+    :class:`~arcane_mcp.client.ToolFailure`; a multi-step executor that ran to
+    the end and reports ``success: false`` is recorded as failed and its
+    summary returned (it says which steps happened).  The project-name cache
+    is cleared either way: whatever ran may have renamed or removed a project.
+    """
+    _accounted.set(True)
+    ctx = _current_context()
+    steps = 0
+
+    async def progress(message: str) -> None:
+        nonlocal steps
+        steps += 1
+        if ctx is not None and ctx.request_context is not None:
+            await ctx.report_progress(steps, None, message)
+
+    started = clock()
+    try:
+        if operation.executor:
+            result = await run_executor(operation.executor, operation.executor_args, progress)
+        else:
+            json_body: dict[str, Any] | None = operation.body
+            files: dict[str, tuple[None, str]] | None = None
+            if operation.body is not None and operation.encoding == "multipart":
+                json_body, files = None, multipart_fields(operation.body)  # httpx generates the boundary
+            result = await api_request(
+                operation.method,
+                operation.endpoint,
+                params=operation.params,
+                json=json_body,
+                files=files,
+                stream=operation.encoding == "stream",
+                agent_token=operation.agent_token,
+            )
+    except Exception as exc:
+        clear_cache()  # the request may have been applied before it failed
+        failure = describe_failure(exc)
+        _audit("operation_result", operation, mode, success=False, duration_ms=_elapsed_ms(started), error=summarize(failure.message))
+        raise failure.with_prefix(f"{operation.action} failed: ") from exc
+    clear_cache()
+    failed = _reports_failure(result)
+    _audit(
+        "operation_result",
+        operation,
+        mode,
+        success=not failed,
+        duration_ms=_elapsed_ms(started),
+        result=summarize(result),
+        error=summarize(str(result.get("error") or "the operation reported failure")) if failed else None,
+    )
+    return fit_to_budget(result)
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, round((clock() - started) * 1000))
+
+
+# ── Asking the user (elicitation) ──
+
+_MAX_MESSAGE_CHARS = 2000
+_MAX_EXTRA_CHARS = 700
+
+
+def confirmation_message(operation: Operation) -> str:
+    """The text a human reads before approving: what, on what, where, with which request, and the plan."""
+    name = operation.extra.get("project_name")
+    target = f"{name} ({operation.target})" if name and name != operation.target else operation.target
+    lines = [
+        f"Arcane: {operation.title} ({operation.action})",
+        f"Target: {target}" + (f" in environment {operation.env_id}" if operation.env_id is not None else ""),
+        f"Request: {operation.request_line()}",
+    ]
+    if operation.warning:
+        lines.append(operation.warning)
+    for key, value in operation.extra.items():
+        if key == "project_name" or value in (None, "", [], {}):
+            continue
+        text = value if isinstance(value, str) else _compact_json(summarize(value))
+        lines.append(f"{key}: {text if len(text) <= _MAX_EXTRA_CHARS else text[:_MAX_EXTRA_CHARS] + '…'}")
+    message = "\n".join(lines)
+    return message if len(message) <= _MAX_MESSAGE_CHARS else message[: _MAX_MESSAGE_CHARS - 1] + "…"
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
+
+
+async def _ask_user(operation: Operation) -> Literal["accept", "decline", "cancel", "unsupported"]:
+    """Ask through MCP elicitation.  ``"unsupported"`` when the client cannot be asked.
+
+    That is the case without an MCP session (``mcp.call_tool`` on the server
+    object), when the client did not advertise the elicitation capability, and
+    when it advertised it but answers the request with an error.
+    """
+    ctx = _current_context()
+    if ctx is None or ctx.request_context is None:
+        return "unsupported"
+    try:
+        capable = ctx.session.check_client_capability(mt.ClientCapabilities(elicitation=mt.ElicitationCapability()))
+    except Exception:
+        capable = False
+    if not capable:
+        return "unsupported"
+    try:
+        # A list of strings is FastMCP's "pick one" form.  mypy only sees the first
+        # overload of Context.elicit (docstrings sit between the overloads in
+        # fastmcp 3.3.1, which ends the overload chain), hence the ignore.
+        answer = await ctx.elicit(
+            confirmation_message(operation) + "\n\nRun it?",
+            response_type=["yes", "no"],  # type: ignore[arg-type]
+        )
+    except McpError as exc:
+        logger.info("Elicitation failed (%s); falling back to the token flow", exc)
+        return "unsupported"
+    if isinstance(answer, AcceptedElicitation):
+        choice: Any = answer.data
+        return "accept" if choice == "yes" else "decline"
+    return "cancel" if answer.action == "cancel" else "decline"
+
+
+# ── propose_operation: what every gated tool ends with ──
+
+_DEFAULT_WARNINGS = {
+    ToolClass.DESTRUCTIVE.value: "Destructive: this removes or replaces something and cannot be undone through this server.",
+    ToolClass.WRITE.value: "This changes running state for everything it targets.",
+}
+FALLBACK_NOTE = "The MCP client does not support elicitation, so the user could not be asked; the token flow is used instead."
 
 
 async def propose_operation(
@@ -551,220 +664,231 @@ async def propose_operation(
     env_id: str | None = "0",
     agent_token: str | None = None,
     encoding: str = "json",
-    warning: str = DEFAULT_CONFIRM_WARNING,
+    warning: str | None = None,
     extra: dict[str, Any] | None = None,
     executor: str | None = None,
     executor_args: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Register a gated operation and return the proposal a tool hands back.
+) -> Any:
+    """Hand a gated operation to the confirmation path; the mode decides what happens.
 
-    The single place where a confirmation token is created.  Every gated tool
-    ends with ``return await propose_operation(...)``; ``confirm_operation()``
-    later replays ``method`` / ``endpoint`` / ``params`` / ``body`` verbatim.
+    Every gated tool ends with ``return await propose_operation(...)`` and does
+    nothing mutating before it.  Depending on :func:`confirm_mode` the return
+    value is
+
+    * the operation's **result** — ``none`` mode, or ``elicit`` mode after the
+      user said yes (the operation ran inside this call);
+    * ``{"status": "declined" | "cancelled", "executed": false, ...}`` — the
+      user said no;
+    * a **proposal** ``{"status": "confirmation_required",
+      "confirmation_token", "expires_in_seconds", "action", "target",
+      "classification", "warning", "next_step", **extra}`` — ``token`` mode,
+      or ``elicit`` mode with a client that cannot be asked (then with a
+      ``note`` saying so).  Nothing has been sent.
 
     Parameters
     ----------
     action:
-        The tool name (``"remove_project"``).
+        The tool's own name; it selects the row of :data:`TOOLS`.
     target:
-        What the operation acts on, as shown to the agent and written to the
-        audit log (``project_id``, ``f"volume:{name}"``, ``"all"`` ...).
+        What the operation acts on, as shown to the user and written to the
+        audit log (a project ID, ``f"volume:{name}"``, ``"all"`` ...).
     endpoint:
-        The fully built request path — use ``client.agent_path()`` /
-        ``client.api_path()`` so every segment is encoded.  A rejected segment
-        raises before a token exists.
+        The fully built request path — ``client.agent_path()`` /
+        ``client.api_path()``, so every segment is encoded and a bad one
+        raises before anything is stored or asked.
     method, params, body:
-        The request to replay.  ``body=None`` sends no body.
+        The request to send on approval.  ``body=None`` sends no body.
     env_id:
         Environment the operation belongs to (``None`` for global routes).
     encoding:
-        ``"json"`` (default), ``"multipart"`` (``body`` is a flat dict of form
-        fields) or ``"stream"`` (the reply is an NDJSON action log); see
-        :meth:`TokenStore.create`.
+        ``"json"`` (default), ``"multipart"`` (``body`` is a flat dict of
+        already serialised form fields) or ``"stream"`` (the reply is an
+        NDJSON action log).
     warning:
-        Replaces the default one-line warning.
+        One or two sentences on what is lost or changed.  Shown to the user
+        and returned in a proposal.  Do not put instructions for confirming in
+        it — they depend on the mode and are added here.
     extra:
-        Additional keys merged into the response (``plan``, ``risk_level`` ...).
-        They cannot override the standard keys.
+        A preview for whoever approves — ``{"plan": ...}``, ``{"preview":
+        ...}``, ``project_name`` — shown in the elicitation text (bounded) and
+        merged into a proposal.  It cannot override the standard keys.
     executor, executor_args:
-        For an operation that is several requests (``update_project_images``:
-        pull, redeploy, poll): the name of a function registered with
-        :func:`register_executor` and its JSON-serialisable arguments,
-        *instead of* ``endpoint``.  One proposal, one confirmation, however
-        many steps; ``confirm_operation()`` calls
-        ``run_executor(executor, executor_args)`` and audits the result like
-        any other operation.  An unknown name is refused here, before a token
-        exists.
-
-    Returns ``{"warning", "confirmation_token", "classification",
-    "operation_hash", "target", "action", **extra}``.
-
-    It is a coroutine although it does not await anything yet: asking the user
-    (elicitation) is asynchronous, and making every call site ``await`` now
-    means the confirmation mode can change here without touching the tools.
+        For an operation that is several requests (``update_project_images``):
+        the name of a function registered with :func:`register_executor` and
+        its JSON-serialisable arguments, *instead of* ``endpoint``.  One
+        confirmation, however many steps.
     """
-    classification = TOOLS[action].cls.value if action in TOOLS else ToolClass.DESTRUCTIVE.value
+    _accounted.set(True)  # from here on this call's audit entries are written by the confirmation path
+    if action not in TOOLS:
+        raise ValueError(f"propose_operation(action={action!r}): the action must be the tool's name as listed in safety.TOOLS.")
+    if encoding not in ("json", "multipart", "stream"):
+        raise ValueError(f"encoding must be 'json', 'multipart' or 'stream', got {encoding!r}")
+    if bool(executor) == bool(endpoint):
+        raise ValueError("a gated operation needs exactly one of endpoint= (one request) or executor= (named multi-step executor)")
     if executor is not None and get_executor(executor) is None:
         raise ValueError(f"No executor named {executor!r} is registered.")
-    token = get_token_store().create(
+    mode = confirm_mode()  # raises on an unknown value: nothing is stored, asked or sent
+    operation = Operation(
         action=action,
         target=target,
+        env_id=env_id,
         endpoint=endpoint or "",
-        method=method,
+        method=method.upper(),
         body=body,
         params=params,
-        classification=classification,
-        env_id=env_id,
-        agent_token=agent_token,
         encoding=encoding,
+        agent_token=agent_token,
         executor=executor,
         executor_args=executor_args,
+        extra=dict(extra or {}),
     )
-    response: dict[str, Any] = dict(extra or {})
+    operation.warning = warning or _DEFAULT_WARNINGS[operation.classification]
+    _audit(
+        "operation_proposed",
+        operation,
+        mode.value,
+        request=operation.request_line(),
+        arguments=summarize(executor_args if executor else body),
+    )
+
+    if mode is ConfirmMode.NONE:
+        return await execute_operation(operation, mode=mode.value)
+
+    note: str | None = None
+    if mode is ConfirmMode.ELICIT:
+        answer = await _ask_user(operation)
+        if answer == "accept":
+            _audit("operation_approved", operation, mode.value, approved_by="user (elicitation)")
+            return await execute_operation(operation, mode=mode.value)
+        if answer != "unsupported":
+            status = "cancelled" if answer == "cancel" else "declined"
+            _audit("operation_declined", operation, mode.value, reason=f"user {status} the elicitation")
+            return {
+                "status": status,
+                "executed": False,
+                "action": action,
+                "target": target,
+                "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
+            }
+        note = FALLBACK_NOTE
+
+    token = get_token_store().create(operation)
+    response: dict[str, Any] = dict(operation.extra)
     response.update(
         {
-            "warning": warning,
+            "status": "confirmation_required",
             "confirmation_token": token,
-            "classification": classification,
-            "operation_hash": compute_operation_hash(action, target, executor_args if executor else body, params),
-            "target": target,
+            "expires_in_seconds": int(TOKEN_TTL),
             "action": action,
+            "target": target,
+            "classification": operation.classification,
+            "warning": operation.warning,
+            "next_step": "Nothing was executed. To run it, call confirm_operation(token=<confirmation_token>). "
+            "This second call is a check for you, the agent, not an approval by the user: "
+            "make sure the user asked for exactly this.",
         }
     )
+    if note:
+        response["note"] = note
     return response
 
 
-# ── Audit Log (three-event model) ──
+async def confirm_proposed(token: str) -> Any:
+    """Run the operation a confirmation token stands for (the body of ``confirm_operation``)."""
+    _accounted.set(True)  # this call's audit entries are written here
+    operation = get_token_store().consume(token)
+    if operation is None:
+        raise ToolFailure(
+            "Invalid, used or expired confirmation token; nothing was executed.",
+            hint=f"A token works once, for {int(TOKEN_TTL)} seconds. Call the original tool again to get a new one.",
+        )
+    mode = "token" if os.environ.get(CONFIRM_ENV_VAR, "").strip().lower() == "token" else "elicit (token fallback)"
+    _audit("operation_approved", operation, mode, approved_by="agent (confirm_operation)")
+    return await execute_operation(operation, mode=mode)
 
 
-class AuditLog:
-    """Structured JSON-lines audit log for destructive operations.
+# ── Registration ──
 
-    Every destructive operation emits three events:
+_P = ParamSpec("_P")
 
-    1. ``operation_proposed`` — when the token is created (before execution)
-    2. ``operation_approved`` — when ``confirm_operation()`` is called
-    3. ``operation_result`` — when the API call completes (success **or** failure)
+
+def _audited_directly(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Callable[_P, Awaitable[Any]]:
+    """Audit the changing requests a write tool sends itself, i.e. outside the confirmation path.
+
+    One ``operation_result`` entry with ``mode: "direct"`` per call that handed
+    at least one POST / PUT / PATCH / DELETE to the HTTP client.  A call that
+    sent none (a dry run, a refused argument, a failed name lookup) changed
+    nothing and is not logged; a call that went through
+    :func:`propose_operation` is logged there.
     """
 
-    def __init__(self, path: str | None = None) -> None:
-        self.path = path or os.environ.get("ARCANE_MCP_AUDIT_LOG") or os.path.expanduser("~/.arcane-mcp-audit.log")
-
-    def log_proposed(
-        self,
-        token: str,
-        action: str,
-        target: str,
-        env_id: str = "0",
-        agent_token: str | None = None,
-        classification: str = ToolClass.DESTRUCTIVE,
-        operation_hash: str = "",
-        resource_hash: str | None = None,
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        """Event 1: operation was proposed (token created)."""
-        entry: dict[str, Any] = {
-            "event": "operation_proposed",
-            "timestamp": datetime.now(UTC).isoformat(),
-            "token": token,
-            "action": action,
-            "target": target,
-            "env_id": env_id,
-            "classification": classification,
-            "operation_hash": operation_hash,
-            "policy_version": _POLICY_VERSION,
-        }
-        if resource_hash:
-            entry["resource_hash"] = resource_hash
-        if details:
-            entry["details"] = details
-        self._write(entry)
-
-    def log_approved(
-        self,
-        token: str,
-        action: str,
-        target: str,
-        env_id: str = "0",
-    ) -> None:
-        """Event 2: operation was approved (confirm_operation called)."""
-        self._write(
-            {
-                "event": "operation_approved",
-                "timestamp": datetime.now(UTC).isoformat(),
-                "token": token,
-                "action": action,
-                "target": target,
-                "env_id": env_id,
-            }
-        )
-
-    def log_result(
-        self,
-        token: str,
-        action: str,
-        target: str,
-        env_id: str = "0",
-        success: bool = True,
-        result: Any = None,
-        error: str | None = None,
-    ) -> None:
-        """Event 3: operation completed (success or failure)."""
-        entry: dict[str, Any] = {
-            "event": "operation_result",
-            "timestamp": datetime.now(UTC).isoformat(),
-            "token": token,
-            "action": action,
-            "target": target,
-            "env_id": env_id,
-            "success": success,
-        }
-        if result is not None:
-            entry["result"] = result
-        if error:
-            entry["error"] = error
-        self._write(entry)
-
-    def _write(self, entry: dict[str, Any]) -> None:
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+        accounted = _accounted.set(False)
+        changes: list[str] = []
+        collecting = sent_changes.set(changes)
+        started = clock()
+        error: str | None = None
+        result: Any = None
         try:
-            with open(self.path, "a") as f:
-                f.write(json.dumps(entry) + "\n")
-        except OSError as e:
-            logger.warning("Failed to write audit log to %s: %s", self.path, e)
+            result = await fn(*args, **kwargs)
+            return result
+        except Exception as exc:
+            error = describe_failure(exc).message
+            raise
+        finally:
+            handled = _accounted.get()
+            _accounted.reset(accounted)
+            sent_changes.reset(collecting)
+            if changes and not handled:
+                failed = error is not None or _reports_failure(result)
+                get_audit_log().write(
+                    "operation_result",
+                    action=fn.__name__,
+                    env_id=kwargs.get("env_id"),
+                    classification=spec.cls.value,
+                    mode="direct",
+                    request=changes[0] if len(changes) == 1 else changes,
+                    arguments=summarize({key: value for key, value in kwargs.items() if key != "env_id" and value is not None}),
+                    success=not failed,
+                    duration_ms=_elapsed_ms(started),
+                    result=summarize(result) if error is None else None,
+                    error=summarize(error) if error is not None else None,
+                )
 
-    def read_lines(self, n: int = 50) -> list[dict[str, Any]]:
-        """Return the last *n* audit log entries."""
-        try:
-            with open(self.path) as f:
-                lines = f.readlines()
-        except (OSError, FileNotFoundError):
-            return []
-        entries: list[dict[str, Any]] = []
-        for line in lines[-n:]:
-            line = line.strip()
-            if line:
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    entries.append({"raw": line})
-        return entries
-
-
-# ── Module-level singletons ──
-
-_token_store: TokenStore | None = None
-_audit_log: AuditLog | None = None
-
-
-def get_token_store() -> TokenStore:
-    global _token_store
-    if _token_store is None:
-        _token_store = TokenStore()
-    return _token_store
+    return wrapper
 
 
-def get_audit_log() -> AuditLog:
-    global _audit_log
-    if _audit_log is None:
-        _audit_log = AuditLog()
-    return _audit_log
+def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, Awaitable[Any]]]:
+    """Register a tool function on ``mcp`` — the only way a tool module registers one.
+
+    ``@tool(mcp)`` is the single decorator of a tool::
+
+        @tool(mcp)
+        async def get_project(project: str, env_id: str = "0") -> Any:
+            ...
+
+    The function's name is looked up in :data:`TOOLS` (no row, no tool), which
+    supplies the title and the MCP annotations.  Failures become MCP errors
+    and results are bounded (:func:`arcane_mcp.client.handle_api_errors`).  A
+    ``write`` / ``destructive`` tool that sends a changing request without
+    going through :func:`propose_operation` is audited here: one
+    ``operation_result`` entry with ``mode: "direct"`` per call.
+    """
+
+    def decorate(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
+        spec = tool_spec(fn.__name__)
+        inner = fn if spec.cls is ToolClass.READ else _audited_directly(fn, spec)
+        wrapped = handle_api_errors(inner)
+        mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
+        return wrapped
+
+    return decorate
+
+
+SENSITIVE_WARNING = "This response may contain sensitive data (env vars, secrets, config). Handle with care."
+
+
+def sensitive_result(data: Any) -> dict[str, Any]:
+    """Wrap a result that can contain secrets (inspect output, compose files) with a warning for the model."""
+    return {"classification": "credential_sensitive", "warning": SENSITIVE_WARNING, "data": data}

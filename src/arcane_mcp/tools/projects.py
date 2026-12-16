@@ -237,8 +237,7 @@ def register(mcp: FastMCP) -> None:
             executor_args={"project_id": ref.id, "project_name": name, "env_id": env_id, "wait": wait, "agent_token": agent_token},
             env_id=env_id,
             agent_token=agent_token,
-            warning=f"This pulls new images for project '{name or ref.id}' and recreates its containers. "
-            "Review the plan, then call confirm_operation(token=...) once to run all steps.",
+            warning=f"This pulls new images for project '{name or ref.id}' and recreates its containers (all steps in one run).",
             extra={"project": {"id": ref.id, "name": name}, "plan": plan},
         )
 
@@ -269,8 +268,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
             encoding="multipart",
             warning="Compose deployment is a high-risk operation. "
-            f"This will deploy project '{project_name}' with the resources listed below. "
-            "Verify the plan, then call confirm_operation() with the token.",
+            f"This will deploy project '{project_name}' with the resources listed in the plan.",
             extra={"risk_level": "high", "plan": plan},
         )
 
@@ -316,7 +314,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
             warning=f"Destructive operation: stops and removes the containers of project {label} and deletes the project from Arcane"
             + (f", AND DELETES {' and '.join(also)}" if also else "; its files on disk and its volumes are kept")
-            + ". Call confirm_operation(token=...) to proceed.",
+            + ".",
             extra={**_named(ref.name), "remove_files": remove_files, "remove_volumes": remove_volumes},
         )
 
@@ -350,7 +348,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
             warning="Compose update is a high-risk operation. "
             f"This will update project '{ref.name or ref.id}' and may mutate networks, volumes, "
-            "env, images, and restart policies. Verify the plan, then call confirm_operation() with the token.",
+            "env, images, and restart policies; see the plan.",
             extra={"risk_level": "high", "plan": plan, **_named(ref.name)},
         )
 

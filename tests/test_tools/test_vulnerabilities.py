@@ -83,7 +83,6 @@ async def test_unignore_vulnerability_hostile_id_stays_on_ignored_route_when_con
         vuln_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     requests = httpx_mock.get_requests()
     assert len(requests) == 1

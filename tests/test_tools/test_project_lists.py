@@ -452,8 +452,8 @@ async def test_gated_project_tool_resolves_a_name_before_proposing(mcp: Any, htt
     assert proposal["project_name"] == "radarr"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["method"] == method
-    assert entry["endpoint"] == f"/api/agents/0/projects/{PROJECT_ID}"
+    assert entry.method == method
+    assert entry.endpoint == f"/api/agents/0/projects/{PROJECT_ID}"
     assert len(httpx_mock.get_requests()) == 1  # only the lookup
 
 

@@ -272,7 +272,7 @@ def test_largest_container_is_cut_first_and_the_rest_left_alone() -> None:
     assert len(out["data"]["config"]["env"]) == 120 and len(out["data"]["mounts"]) == 30
 
 
-PROPOSAL_KEYS = ("confirmation_token", "operation_hash", "action", "target")
+PROPOSAL_KEYS = ("status", "confirmation_token", "action", "target")
 
 
 def proposal(services: int) -> dict[str, Any]:
@@ -286,12 +286,14 @@ def proposal(services: int) -> dict[str, Any]:
                 for i in range(services)
             },
         },
-        "warning": "This pulls new images for project 'media' and recreates its containers. Review the plan, then call confirm_operation.",
-        "confirmation_token": "abcdef123456",
-        "classification": "destructive_write",
-        "operation_hash": "0123456789abcdef",
-        "target": "6b1f0c1e-7a3d-4c55-9e0f-2a6f3b1c9d10",
+        "status": "confirmation_required",
+        "confirmation_token": "abcdef1234567890",
+        "expires_in_seconds": 120,
         "action": "update_project_images",
+        "target": "6b1f0c1e-7a3d-4c55-9e0f-2a6f3b1c9d10",
+        "classification": "destructive",
+        "warning": "This pulls new images for project 'media' and recreates its containers (all steps in one run).",
+        "next_step": "Nothing was executed. To run it, call confirm_operation(token=<confirmation_token>).",
     }
 
 
@@ -496,17 +498,17 @@ async def test_middleware_covers_tools_without_the_decorator(monkeypatch: pytest
 
 @pytest.mark.asyncio
 async def test_real_server_limits_undecorated_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    """read_audit_log has no @handle_api_errors; the real server still keeps it within budget."""
+    """The real server keeps read_audit_log within the budget and drops the oldest entries, not the newest."""
     import importlib
 
     import arcane_mcp.server as server_module
-    from arcane_mcp import safety
+    from arcane_mcp import audit
 
     log = tmp_path / "audit.log"
-    log.write_text("".join(json.dumps({"event": "operation_result", "token": f"t{i}", "result": "r" * 300}) + "\n" for i in range(200)))
+    log.write_text("".join(json.dumps({"event": "operation_result", "op": f"t{i}", "result": "r" * 300}) + "\n" for i in range(200)))
     monkeypatch.setenv("ARCANE_MCP_AUDIT_LOG", str(log))
-    monkeypatch.setattr(safety, "_audit_log", None)
-    real_server = importlib.reload(server_module).mcp  # binds the audit log configured above
+    audit.reset_audit_log()
+    real_server = importlib.reload(server_module).mcp
 
     assert any(isinstance(m, budget.ResponseBudgetMiddleware) for m in real_server.middleware)
     monkeypatch.setenv(budget.ENV_VAR, "2000")
@@ -516,6 +518,6 @@ async def test_real_server_limits_undecorated_tools(monkeypatch: pytest.MonkeyPa
     parsed = json.loads(text)
     assert parsed["truncated"] is True
     # the audit log is read for "what just happened": the newest entries survive, the oldest go
-    assert parsed["items"][-1]["token"] == "t199"
-    assert "t0" not in [item["token"] for item in parsed["items"]]
+    assert parsed["items"][-1]["op"] == "t199"
+    assert "t0" not in [item["op"] for item in parsed["items"]]
     assert "lines" in parsed["hint"]

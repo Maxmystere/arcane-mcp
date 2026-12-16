@@ -202,7 +202,6 @@ async def test_remove_environment_needs_confirm(mcp: Any, httpx_mock: Any) -> No
     assert result["target"] == "0"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert "warning" in result
     assert httpx_mock.get_requests() == []
 
@@ -222,7 +221,6 @@ async def test_remove_environment_confirmed(ops_mcp: Any, httpx_mock: Any) -> No
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"message": "removed"}
 
@@ -284,7 +282,7 @@ async def test_remove_environment_replays_the_encoded_path(ops_mcp: Any, httpx_m
     assert proposal["target"] == "up/users/u1"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/up%2Fusers%2Fu1"
+    assert entry.endpoint == "/api/agents/up%2Fusers%2Fu1"
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

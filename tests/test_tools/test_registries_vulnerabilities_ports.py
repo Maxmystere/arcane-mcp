@@ -119,7 +119,6 @@ async def test_delete_registry_proposes_without_request(v3_mcp: FastMCP, httpx_m
     ops_mcp = register_operations(v3_mcp)
     result = await call_tool(ops_mcp, "delete_registry", registry_id="r1")
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert httpx_mock.get_requests() == []
 
 
@@ -206,8 +205,8 @@ async def test_unignore_vulnerability_proposal_path(v3_mcp: FastMCP, httpx_mock:
 
     record = get_token_store().peek(result["confirmation_token"])
     assert record is not None
-    assert record["endpoint"] == "/api/agents/0/vulnerabilities/ignored/ign1"
-    assert record["method"] == "DELETE"
+    assert record.endpoint == "/api/agents/0/vulnerabilities/ignored/ign1"
+    assert record.method == "DELETE"
 
 
 @pytest.mark.asyncio

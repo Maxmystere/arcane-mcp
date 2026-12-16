@@ -200,15 +200,16 @@ async def test_the_oversized_answers_really_are_oversized(
 @pytest.mark.asyncio
 @pytest.mark.httpx_mock(assert_all_responses_were_requested=False, can_send_already_matched_responses=True)
 async def test_audit_log_of_oversized_results_is_read_within_the_budget(full_mcp: FastMCP, httpx_mock: Any) -> None:
-    """The audit log keeps whole results (review finding 3, Phase 4); reading it back must still fit."""
+    """Oversized answers leave only summaries in the audit log; reading 50 entries back fits the budget untruncated."""
     arcane = OversizedArcane("json", "update_project")
     httpx_mock.add_callback(arcane, is_reusable=True)
     for _ in range(2):
         assert len(await _drive(full_mcp, "update_project")) == 2  # proposed, then confirmed: PATCH answers with the project
     assert arcane.sent > 200_000
     text = await _text(full_mcp, "read_audit_log", {"lines": 50})
-    assert 0 < len(text) <= budget.DEFAULT_MAX_RESPONSE_CHARS
-    assert json.loads(text)["truncated"] is True
+    log = json.loads(text)
+    assert log["returned"] == 6 and "truncated" not in log  # 2 x (proposed, approved, result)
+    assert 0 < len(text) <= 12_000, len(text)  # Arcane sent 100 KB per answer; an entry is at most 4,000 characters
 
 
 def test_budget_can_be_switched_off_but_defaults_to_20000(monkeypatch: pytest.MonkeyPatch) -> None:

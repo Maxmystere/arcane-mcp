@@ -21,6 +21,7 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from typing import Any, ParamSpec
 from urllib.parse import quote, unquote
 
@@ -262,6 +263,20 @@ def multipart_fields(fields: Mapping[str, Any]) -> dict[str, tuple[None, str]]:
     return {name: (None, str(value)) for name, value in fields.items()}
 
 
+SAFE_METHODS = frozenset({"GET", "HEAD"})
+
+#: The changing requests (anything but GET / HEAD) the current tool call has
+#: handed to the HTTP client, as request lines.  ``safety.tool`` installs a list
+#: per call of a write tool and audits what an ungated tool sent.
+sent_changes: ContextVar[list[str] | None] = ContextVar("arcane_mcp_sent_changes", default=None)
+
+
+def request_line(method: str, path: str, params: Mapping[str, Any] | None = None) -> str:
+    """``POST /api/agents/0/containers/web?action=restart`` — for humans and the audit log; never the body."""
+    query = "&".join(f"{key}={value}" for key, value in (params or {}).items() if value is not None)
+    return f"{method.upper()} {path}" + (f"?{query}" if query else "")
+
+
 async def api_request(
     method: str,
     path: str,
@@ -321,6 +336,9 @@ async def api_request(
     """
     _check_request_path(path)
     client = require_client()
+    changes = sent_changes.get()
+    if changes is not None and method.upper() not in SAFE_METHODS:
+        changes.append(request_line(method, path, params))
     kwargs: dict[str, Any] = {"headers": _build_headers(agent_token)}
     if params is not None:
         kwargs["params"] = params

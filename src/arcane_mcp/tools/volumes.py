@@ -173,7 +173,7 @@ def register(mcp: FastMCP) -> None:
         if dry_run:
             return {
                 "dry_run": True,
-                "warning": "Dry-run. Set dry_run=False and confirm to execute.",
+                "warning": "Dry-run. Set dry_run=False to do it (it will ask for confirmation).",
                 "action": "prune_volumes",
                 "target": "all",
             }

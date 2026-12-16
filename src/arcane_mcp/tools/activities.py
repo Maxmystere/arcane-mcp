@@ -163,7 +163,7 @@ def register(mcp: FastMCP) -> None:
         """Clear activity history for an environment. Requires confirmation via confirmation_token."""
         if dry_run:
             return {
-                "warning": "Dry-run: would clear activity history. Set dry_run=False and call confirm_operation(token=...) to proceed.",
+                "warning": "Dry-run: would clear activity history. Set dry_run=False to do it (it will ask for confirmation).",
                 "target": env_id,
                 "action": "clear_activity_history",
             }

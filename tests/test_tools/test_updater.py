@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import updater
-from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0/updater"
@@ -221,13 +221,13 @@ async def test_run_updater_requires_confirmation(mcp: FastMCP, httpx_mock: Any) 
     register_operations(mcp)
     httpx_mock.add_response(url=f"{BASE}/run", method="POST", json={"updated": 2})
     proposal = await call_tool(mcp, "run_updater")
-    assert set(proposal) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
+    assert set(proposal) == PROPOSAL_KEYS
     assert proposal["target"] == "0"
     assert proposal["action"] == "run_updater"
     assert proposal["classification"] == "destructive"
     assert httpx_mock.get_requests() == []
 
-    result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"], operation_hash=proposal["operation_hash"])
+    result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert result == {"updated": 2}
     request = httpx_mock.get_requests()[0]
     assert request.method == "POST"
@@ -273,7 +273,7 @@ async def test_run_updater_replays_the_encoded_path(mcp: FastMCP, httpx_mock: An
     proposal = await call_tool(mcp, "run_updater", env_id="up/x")
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/up%2Fx/updater/run"
+    assert entry.endpoint == "/api/agents/up%2Fx/updater/run"
 
     result = await call_tool_error(mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

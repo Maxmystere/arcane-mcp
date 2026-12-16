@@ -64,7 +64,6 @@ async def test_remove_network_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     assert result["target"] == "network:net1"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert result["operation_hash"]
     assert "warning" in result
     assert httpx_mock.get_requests() == []
 
@@ -80,7 +79,6 @@ async def test_remove_network_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
         ops_mcp,
         "confirm_operation",
         token=proposal["confirmation_token"],
-        operation_hash=proposal["operation_hash"],
     )
     assert result == {"message": "removed"}
 
@@ -235,7 +233,7 @@ async def test_remove_network_replays_the_encoded_path(ops_mcp: Any, httpx_mock:
     assert proposal["target"] == "network:up/containers/abc"
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry["endpoint"] == "/api/agents/0/networks/up%2Fcontainers%2Fabc"
+    assert entry.endpoint == "/api/agents/0/networks/up%2Fcontainers%2Fabc"
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result

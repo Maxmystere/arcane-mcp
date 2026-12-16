@@ -17,7 +17,7 @@ characters; ``0`` disables the budget) and says so in the result:
   and list fields shortened, largest first; if that is not enough, dicts and
   lists lose trailing entries (``"...": "N more keys omitted"``).  The fields
   are named in ``"truncated_fields"``;
-* ``confirmation_token`` and ``operation_hash`` are never touched: a proposal
+* ``confirmation_token`` is never touched: a proposal
   that lost its token could not be confirmed.
 
 The size that is measured is the size of the JSON text FastMCP puts into the
@@ -176,15 +176,17 @@ def _candidates(
 #: Top-level keys the generic shrinker never shortens: the notice itself, and
 #: what a caller needs to act on the result (a proposal without its
 #: ``confirmation_token`` cannot be confirmed).
-_PROTECTED = frozenset({"hint", "truncated", "truncated_fields", "status_code", "confirmation_token", "operation_hash"})
+_PROTECTED = frozenset({"hint", "truncated", "truncated_fields", "status_code", "confirmation_token"})
 #: Keys that are never dropped from a dict at any depth: what identifies the thing.
 _KEEP_KEYS = frozenset({"id", "name", "status", "state", "error", "success"})
 #: Top-level keys that are never *dropped* (they may still be shortened).
 _ROOT_KEEP = (
-    _PROTECTED | _KEEP_KEYS | {"total", "returned", "start", "limit", "has_more", "next_start", "action", "target", "classification"}
+    _PROTECTED
+    | _KEEP_KEYS
+    | {"total", "returned", "start", "limit", "has_more", "next_start", "action", "target", "classification", "executed", "next_step"}
 )
 #: Keys :func:`_last_resort` carries over when they are present, most important first.
-_IDENTITY_KEYS = ("confirmation_token", "operation_hash", "action", "target", "id", "name", "classification")
+_IDENTITY_KEYS = ("status", "confirmation_token", "action", "target", "id", "name", "classification")
 #: Marker key left in a dict whose trailing entries were dropped.
 OMITTED_KEY = "..."
 _ROOT_PATH = "(top level)"

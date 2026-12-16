@@ -26,8 +26,8 @@ from arcane_mcp.tools import (
 )
 
 #: Every resource tool module.  ``operations`` (confirm_operation, audit log) is
-#: left out on purpose: it binds the token store and audit log at registration,
-#: so tests that need it call :func:`register_operations` after isolating both.
+#: left out on purpose: which of its tools exist depends on the confirmation
+#: mode at registration; tests that need them call :func:`register_operations`.
 RESOURCE_MODULES = (
     activities,
     containers,
@@ -50,6 +50,36 @@ def setup_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Set default env vars for all tests."""
     monkeypatch.setenv("ARCANE_BASE_URL", "http://localhost:3552")
     monkeypatch.setenv("ARCANE_API_KEY", "test-key-abc123")
+
+
+@pytest.fixture(autouse=True)
+def isolated_safety_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    """Every test gets its own audit log file and token store, and the ``token`` confirmation mode.
+
+    * Without this the audit log of every write tool a test calls would land in
+      the developer's ``~/.arcane-mcp-audit.log``.  ``audit_entries()`` reads
+      the test's file.
+    * ``ARCANE_MCP_CONFIRM=token``: ``mcp.call_tool`` has no MCP session, so the
+      default mode (``elicit``) would fall back to the token flow anyway and
+      add a note to every proposal.  Tests of the other modes set the variable
+      themselves (``tests/test_confirmation.py``).
+    """
+    from arcane_mcp import audit, safety
+
+    monkeypatch.setenv(audit.ENV_VAR, str(tmp_path / "audit.log"))
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, "token")
+    audit.reset_audit_log()
+    monkeypatch.setattr(safety, "_token_store", None)
+    yield
+    audit.reset_audit_log()
+
+
+def audit_entries(event: str | None = None) -> list[dict[str, Any]]:
+    """The audit entries the current test has written so far (optionally one event type), oldest first."""
+    from arcane_mcp import audit
+
+    entries = audit.get_audit_log().tail(audit.MAX_TAIL)
+    return [entry for entry in entries if event is None or entry.get("event") == event]
 
 
 @pytest.fixture(autouse=True)
@@ -122,13 +152,8 @@ def build_full_server() -> FastMCP:
 
 
 @pytest.fixture
-def full_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> FastMCP:
-    """Every tool registered (``operations`` included), with a throw-away audit log and token store."""
-    from arcane_mcp import safety
-
-    monkeypatch.setenv("ARCANE_MCP_AUDIT_LOG", str(tmp_path / "audit.log"))
-    monkeypatch.setattr(safety, "_audit_log", None)
-    monkeypatch.setattr(safety, "_token_store", None)
+def full_mcp() -> FastMCP:
+    """Every tool registered (``operations`` included); audit log and token store are per test (``isolated_safety_state``)."""
     return build_full_server()
 
 
@@ -139,6 +164,10 @@ def mcp() -> FastMCP:
     for module in RESOURCE_MODULES:
         module.register(mcp)
     return mcp
+
+
+#: The keys of a token-mode proposal that carries no ``extra`` (see ``safety.propose_operation``).
+PROPOSAL_KEYS = {"status", "confirmation_token", "expires_in_seconds", "action", "target", "classification", "warning", "next_step"}
 
 
 async def call_tool(mcp: FastMCP, tool_name: str, **kwargs: Any) -> Any:
