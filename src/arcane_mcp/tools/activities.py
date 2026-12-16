@@ -1,4 +1,16 @@
-"""Activity and event tools."""
+"""Activity and event tools.
+
+``DELETE .../activities/history`` deletes the *finished* activities of the
+environment — status success, failed or cancelled — with their log messages;
+queued and running ones stay (``DeleteHistory`` in
+``backend/internal/activity/service.go:902-923``; for a remote environment the
+manager's own records and the agent's are both cleared,
+``handler.go:181-195``).  It answers ``{"deleted": <count>}``.  The dry run
+counts the same statuses through the list endpoint.
+
+``DELETE /api/events/{eventId}`` removes one event-log record; the API has no
+route to read a single event, so there is nothing to preview.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +22,7 @@ from pydantic import Field
 from ..client import agent_path, api_path, api_request
 from ..events import fetch_events
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
-from ..safety import propose_operation, tool
+from ..safety import preview_wanted, propose_operation, tool
 
 _ACTIVITY_FILTERS_HINT = "Filters: status, activity_type, resource_type, search."
 
@@ -36,6 +48,24 @@ def _activity_summary(item: dict[str, Any]) -> dict[str, Any]:
 #: ``backend/internal/activity/service.go``; a larger ``limit`` is lowered to it).
 MAX_ACTIVITY_MESSAGES = 500
 _MESSAGE_LENGTH = 200
+
+#: The statuses ``DELETE .../activities/history`` deletes (``terminalActivityStatuses``).
+FINISHED_STATUSES = ("success", "failed", "cancelled")
+
+
+async def _finished_count(env_id: str, agent_token: str | None) -> int | None:
+    """How many activities a history clear would delete right now (one GET); ``None`` when Arcane reports no total."""
+    found = await fetch_list(
+        agent_path(env_id, "activities"),
+        params={"status": ",".join(FINISHED_STATUSES)},
+        limit=1,
+        detail=True,
+        include_total=True,
+        apply_budget=False,
+        agent_token=agent_token,
+    )
+    total = found["total"]
+    return total if isinstance(total, int) else None
 
 
 def _activity_overview(item: dict[str, Any]) -> dict[str, Any]:
@@ -159,21 +189,45 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def clear_activity_history(env_id: str = "0", agent_token: str | None = None, dry_run: bool = True) -> Any:
-        """Clear activity history for an environment. Requires confirmation via confirmation_token."""
+    async def clear_activity_history(
+        env_id: str = "0",
+        agent_token: str | None = None,
+        dry_run: Annotated[
+            bool, Field(description="true: only count what would be deleted. false: delete (asks for confirmation).")
+        ] = True,
+    ) -> Any:
+        """Delete the finished activities of an environment with their logs; by default a dry run that counts them.
+
+        Queued and running activities stay.
+        """
+        endpoint = agent_path(env_id, "activities", "history")  # a bad env_id is refused before anything is fetched
+        kept = "Queued and running activities stay."
         if dry_run:
+            count = await _finished_count(env_id, agent_token)
             return {
-                "warning": "Dry-run: would clear activity history. Set dry_run=False to do it (it will ask for confirmation).",
-                "target": env_id,
+                "dry_run": True,
                 "action": "clear_activity_history",
+                "target": env_id,
+                "would_delete": "unknown" if count is None else count,
+                "note": f"Finished activities ({', '.join(FINISHED_STATUSES)}) and their log messages would be deleted. {kept}",
+                "next_step": "Nothing was deleted. Call again with dry_run=false to clear the history.",
             }
+        warning = f"Deletes every finished activity of environment {env_id} with its log messages; this cannot be undone. {kept}"
+        extra: dict[str, Any] = {}
+        if preview_wanted():  # nobody reads a preview when the call executes at once
+            count = await _finished_count(env_id, agent_token)
+            if count is not None:
+                warning += f" Right now that is {count} activities."
+                extra = {"would_delete": count}
         return await propose_operation(
             action="clear_activity_history",
             target=env_id,
-            endpoint=agent_path(env_id, "activities", "history"),
+            endpoint=endpoint,
             method="DELETE",
             env_id=env_id,
             agent_token=agent_token,
+            warning=warning,
+            extra=extra,
         )
 
     @tool(mcp)
@@ -242,8 +296,11 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def delete_event(event_id: str, agent_token: str | None = None) -> Any:
-        """Delete a system event. Requires confirmation via confirmation_token."""
+    async def delete_event(
+        event_id: Annotated[str, Field(description="Event id from list_events.")],
+        agent_token: str | None = None,
+    ) -> Any:
+        """Delete one record from Arcane's event log for good. Asks for confirmation."""
         return await propose_operation(
             action="delete_event",
             target=event_id,
@@ -251,4 +308,5 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             env_id=None,
             agent_token=agent_token,
+            warning=f"Deletes event {clip(event_id, 80)} from Arcane's event log; the record cannot be restored.",
         )

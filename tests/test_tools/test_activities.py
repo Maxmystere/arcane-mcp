@@ -10,7 +10,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import activities
-from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.conftest import audit_entries, call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 
@@ -164,10 +164,16 @@ async def test_cancel_activity_uses_query_param(mcp: Any, httpx_mock: Any) -> No
 
 @pytest.mark.asyncio
 async def test_clear_activity_history_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
-    """clear_activity_history is destructive: propose first, execute on confirm."""
+    """clear_activity_history is destructive: propose first (with the count), execute on confirm."""
+    httpx_mock.add_response(url=ACTIVITIES, method="GET", match_params=FINISHED, json=counted(37))
     proposal = await call_tool(mcp, "clear_activity_history", dry_run=False)
     assert proposal["confirmation_token"]
-    assert httpx_mock.get_requests() == []
+    assert proposal["would_delete"] == 37
+    assert proposal["warning"] == (
+        "Deletes every finished activity of environment 0 with its log messages; this cannot be undone. "
+        "Queued and running activities stay. Right now that is 37 activities."
+    )
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
 
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/activities/history",
@@ -181,7 +187,71 @@ async def test_clear_activity_history_needs_confirm(mcp: Any, httpx_mock: Any) -
         token=proposal["confirmation_token"],
     )
     assert result == {"success": True}
-    assert httpx_mock.get_requests()[0].method == "DELETE"
+    assert httpx_mock.get_requests()[-1].method == "DELETE"
+
+
+ACTIVITIES = "http://localhost:3552/api/agents/0/activities"
+FINISHED = {"status": "success,failed,cancelled", "start": "0", "limit": "1", "includeTotal": "true"}
+
+
+def counted(total: int) -> dict[str, Any]:
+    """One page of the activity list as ``limit=1&includeTotal=true`` returns it."""
+    rows = [{"id": "act-1", "status": "success"}] if total else []
+    return {"success": True, "data": rows, "pagination": {"totalItems": total, "hasNextPage": total > 1}}
+
+
+def test_clear_history_statuses_are_filter_values_of_the_v311_spec() -> None:
+    """The dry run counts with the list's ``status`` filter and ``includeTotal``; both must exist."""
+    spec = load_spec()
+    assert spec.accepts_query_param("GET", "/agents/{id}/activities", "status")
+    assert spec.accepts_query_param("GET", "/agents/{id}/activities", "includeTotal")
+    assert activities.FINISHED_STATUSES == ("success", "failed", "cancelled")
+
+
+@pytest.mark.asyncio
+async def test_clear_activity_history_dry_run_counts_what_would_go(mcp: Any, httpx_mock: Any) -> None:
+    """The default call is a dry run: one GET, the number of finished activities, nothing deleted or proposed."""
+    httpx_mock.add_response(url=ACTIVITIES, method="GET", match_params=FINISHED, json=counted(412))
+    result = await call_tool(mcp, "clear_activity_history")
+    assert result == {
+        "dry_run": True,
+        "action": "clear_activity_history",
+        "target": "0",
+        "would_delete": 412,
+        "note": "Finished activities (success, failed, cancelled) and their log messages would be deleted. "
+        "Queued and running activities stay.",
+        "next_step": "Nothing was deleted. Call again with dry_run=false to clear the history.",
+    }
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
+    assert len(get_token_store()) == 0 and audit_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_clear_activity_history_dry_run_without_a_total_says_unknown(mcp: Any, httpx_mock: Any) -> None:
+    """``totalItems = -1`` (no total computed) is not reported as a count."""
+    httpx_mock.add_response(method="GET", json={"success": True, "data": [], "pagination": {"totalItems": -1}})
+    result = await call_tool(mcp, "clear_activity_history")
+    assert result["would_delete"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_clear_activity_history_dry_run_reports_a_failed_read_as_an_error(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="GET", status_code=403, json={"detail": "forbidden"})
+    error = await call_tool_error(mcp, "clear_activity_history")
+    assert error.startswith("clear_activity_history failed: GET /api/agents/0/activities failed: HTTP 403")
+
+
+@pytest.mark.asyncio
+async def test_clear_activity_history_without_confirmation_mode_is_one_request(
+    mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(url=f"{ACTIVITIES}/history", method="DELETE", json={"success": True, "data": {"deleted": 412}})
+    result = await call_tool(mcp, "clear_activity_history", dry_run=False)
+    assert result == {"success": True, "data": {"deleted": 412}}
+    assert [request.method for request in httpx_mock.get_requests()] == ["DELETE"]
+    done = audit_entries("operation_result")[-1]
+    assert (done["action"], done["target"], done["mode"], done["success"]) == ("clear_activity_history", "0", "none", True)
 
 
 # ── events ─────────────────────────────────────────────────────────────
@@ -224,6 +294,7 @@ async def test_delete_event_needs_confirm(ops_mcp: Any, httpx_mock: Any) -> None
     """delete_event proposes DELETE /api/events/{id} and runs it on confirm."""
     proposal = await call_tool(ops_mcp, "delete_event", event_id="ev1")
     assert proposal["classification"] == "destructive"
+    assert proposal["warning"] == "Deletes event ev1 from Arcane's event log; the record cannot be restored."
     assert httpx_mock.get_requests() == []
 
     httpx_mock.add_response(
