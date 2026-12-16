@@ -2,21 +2,76 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
-from ..client import agent_path, api_request, handle_api_errors, paginate_all
+from ..client import agent_path, api_request, handle_api_errors
+from ..listing import DEFAULT_LIMIT, fetch_list, pick, short_id
 from ..safety import propose_operation
+
+_FILTERS_HINT = "Filters: search, in_use, label."
+
+
+def _network_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact ``NetworkSummary``: short id, name, driver, scope, inUse (isDefault only when true)."""
+    out: dict[str, Any] = {}
+    if item.get("id"):
+        out["id"] = short_id(item["id"])
+    out.update(pick(item, "name", "driver", "scope", "inUse"))
+    if item.get("isDefault") is True:
+        out["isDefault"] = True
+    return out
 
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
-    async def list_networks(env_id: str = "0", agent_token: str | None = None) -> Any:
-        """List all networks in the given environment."""
-        # TODO(phase 5/6): agent_token not forwarded
-        return await paginate_all(agent_path(env_id, "networks"))
+    async def list_networks(
+        env_id: str = "0",
+        search: str | None = None,
+        in_use: bool | None = None,
+        label: str | None = None,
+        sort: str | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        start: int = 0,
+        detail: bool = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """List Docker networks (compact: short id, name, driver, scope, inUse; isDefault only when true).
+
+        The `id` of an item can be passed as `network_id` to the other network
+        tools. `counts` gives in-use/unused totals for the environment (not
+        affected by the filters).
+
+        Filters (all optional, combined with AND, applied by Arcane):
+        - search: substring of the network name, driver or scope. Use it when
+          you know part of a name.
+        - in_use: true = networks with a container attached plus Docker's
+          default networks (bridge, host, none); false = unused, non-default
+          networks, i.e. what prune_networks would remove.
+        - label: "key" or "key=value". For the networks of one Compose project
+          use label="com.docker.compose.project=<project name>".
+        - sort / order: name, driver, scope, created, inUse, subnet or gateway,
+          and asc/desc.
+
+        Returns at most `limit` items (default 50) starting at offset `start`,
+        with `total`, `has_more` (and `next_start` when there is more).
+        detail=True returns Arcane's full records (IPAM config, labels,
+        options); prefer inspect_network for one network.
+        """
+        return await fetch_list(
+            agent_path(env_id, "networks"),
+            params={"search": search, "inUse": in_use, "label": label, "sort": sort, "order": order},
+            limit=limit,
+            start=start,
+            compact=_network_summary,
+            detail=detail,
+            extra_keys=("counts",),
+            filters_hint=_FILTERS_HINT,
+            agent_token=agent_token,
+        )
 
     @mcp.tool()
     @handle_api_errors
@@ -46,9 +101,12 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @handle_api_errors
-    async def connect_container_to_network(network_id: str, container_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Connect a container to a network."""
-        payload = {"containerId": container_id}
+    async def connect_container_to_network(network_id: str, container: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+        """Connect a container to a network.
+
+        `container` is the container name or ID (full or 12-character short ID from list_containers).
+        """
+        payload = {"containerId": container}
         return await api_request(
             "POST", agent_path(env_id, "networks", network_id), params={"action": "connect"}, json=payload, agent_token=agent_token
         )
@@ -57,12 +115,15 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def disconnect_container_from_network(
         network_id: str,
-        container_id: str,
+        container: str,
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Disconnect a container from a network."""
-        payload = {"containerId": container_id, "force": False}
+        """Disconnect a container from a network.
+
+        `container` is the container name or ID (full or 12-character short ID from list_containers).
+        """
+        payload = {"containerId": container, "force": False}
         return await api_request(
             "POST", agent_path(env_id, "networks", network_id), params={"action": "disconnect"}, json=payload, agent_token=agent_token
         )

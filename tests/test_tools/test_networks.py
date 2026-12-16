@@ -2,8 +2,8 @@
 
 Routes target Arcane v3 only: ``/api/agents/{env_id}/...`` with connect /
 disconnect carried on the ``action`` query parameter and a
-``NetworkContainerRequest`` JSON body, and list endpoints going through
-``paginate_all``.
+``NetworkContainerRequest`` JSON body.  ``list_networks`` (filters, compact
+items, paging) is covered in ``test_network_lists.py``.
 """
 
 from __future__ import annotations
@@ -21,33 +21,6 @@ from tests.conftest import call_tool, register_operations
 def ops_mcp(mcp: Any) -> Any:
     """MCP instance with the safety tools registered (for confirm_operation)."""
     return register_operations(mcp)
-
-
-@pytest.mark.asyncio
-async def test_list_networks(mcp: Any, httpx_mock: Any) -> None:
-    """list_networks returns the merged paginated envelope."""
-    httpx_mock.add_response(
-        method="GET",
-        json={"data": [{"id": "net1", "name": "bridge"}], "pagination": {"hasNextPage": False}},
-    )
-    result = await call_tool(mcp, "list_networks")
-    assert result["data"] == [{"id": "net1", "name": "bridge"}]
-
-    request = httpx_mock.get_requests()[0]
-    assert request.url.path == "/api/agents/0/networks"
-    assert request.url.params["start"] == "0"
-    assert request.url.params["limit"] == "100"
-
-
-@pytest.mark.asyncio
-async def test_list_networks_walks_pages(mcp: Any, httpx_mock: Any) -> None:
-    """list_networks follows pagination.hasNextPage instead of stopping at 20."""
-    httpx_mock.add_response(method="GET", json={"data": [{"id": "net1"}], "pagination": {"hasNextPage": True}})
-    httpx_mock.add_response(method="GET", json={"data": [{"id": "net2"}], "pagination": {"hasNextPage": False}})
-
-    result = await call_tool(mcp, "list_networks")
-    assert [n["id"] for n in result["data"]] == ["net1", "net2"]
-    assert [r.url.params["start"] for r in httpx_mock.get_requests()] == ["0", "1"]
 
 
 @pytest.mark.asyncio
@@ -121,7 +94,7 @@ async def test_remove_network_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
 async def test_connect_container(mcp: Any, httpx_mock: Any) -> None:
     """connect_container_to_network posts action=connect with a containerId body."""
     httpx_mock.add_response(method="POST", json={"message": "connected"})
-    result = await call_tool(mcp, "connect_container_to_network", network_id="net1", container_id="c1")
+    result = await call_tool(mcp, "connect_container_to_network", network_id="net1", container="c1")
     assert result == {"message": "connected"}
 
     request = httpx_mock.get_requests()[0]
@@ -135,7 +108,7 @@ async def test_connect_container(mcp: Any, httpx_mock: Any) -> None:
 async def test_disconnect_container(mcp: Any, httpx_mock: Any) -> None:
     """disconnect_container_from_network posts action=disconnect with force=false."""
     httpx_mock.add_response(method="POST", json={"message": "disconnected"})
-    result = await call_tool(mcp, "disconnect_container_from_network", network_id="net1", container_id="c1")
+    result = await call_tool(mcp, "disconnect_container_from_network", network_id="net1", container="c1")
     assert result == {"message": "disconnected"}
 
     request = httpx_mock.get_requests()[0]
@@ -182,8 +155,8 @@ async def test_get_network_topology(mcp: Any, httpx_mock: Any) -> None:
 NETWORK_ID_TOOLS: dict[str, dict[str, Any]] = {
     "inspect_network": {},
     "remove_network": {},
-    "connect_container_to_network": {"container_id": "c1"},
-    "disconnect_container_from_network": {"container_id": "c1"},
+    "connect_container_to_network": {"container": "c1"},
+    "disconnect_container_from_network": {"container": "c1"},
 }
 
 
@@ -243,7 +216,7 @@ async def test_inspect_network_cannot_leave_the_networks_route(mcp: Any, httpx_m
 async def test_connect_keeps_action_param_separate_from_hostile_id(mcp: Any, httpx_mock: Any) -> None:
     """A ``?`` in the network ID cannot turn a connect into a disconnect."""
     httpx_mock.add_response(method="POST", json={"success": True})
-    await call_tool(mcp, "connect_container_to_network", network_id="n1?action=disconnect&x=", container_id="c1")
+    await call_tool(mcp, "connect_container_to_network", network_id="n1?action=disconnect&x=", container="c1")
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == b"/api/agents/0/networks/n1%3Faction%3Ddisconnect%26x%3D?action=connect"
     assert dict(request.url.params) == {"action": "connect"}

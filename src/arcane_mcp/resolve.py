@@ -22,6 +22,11 @@ name like ``ar-sync-in`` is typically a compose project or network name.
 
 Successful resolutions are cached per ``(env_id, ref)`` for
 :data:`CACHE_TTL` seconds.
+
+Two small Docker-reference lookups live here as well, for the few endpoints
+that do not take what the list tools show: :func:`resolve_image_id` (scan
+reports and ignore records are keyed by the complete image ID) and
+:func:`resolve_container_id` (the update endpoint matches IDs only).
 """
 
 from __future__ import annotations
@@ -281,3 +286,43 @@ async def resolve_project(ref: str, env_id: str = "0", agent_token: str | None =
             "hint": hint,
         }
     )
+
+
+# ── Docker references that an endpoint does not resolve itself ─────────
+
+#: A complete Docker image ID.  Arcane stores vulnerability scans and ignore
+#: records under exactly this value (scans: ``WHERE id = ?``,
+#: ``vulnerability/children/query/service.go``; ignores: the key
+#: ``imageId:vulnerabilityId:pkgName:installedVersion``,
+#: ``vulnerability/children/ignores/service.go``), so those tools cannot use
+#: the 12-character IDs ``list_images`` shows without looking the full ID up.
+_FULL_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+async def resolve_image_id(image: str, env_id: str = "0", agent_token: str | None = None) -> str:
+    """Return the complete ``sha256:...`` ID for an image reference.
+
+    A full ID is returned as is (no request).  Anything else — the short ID
+    from ``list_images``, or ``repo:tag`` — is looked up with one
+    ``GET /images/{ref}`` (Docker resolves prefixes and names there); an
+    unknown image surfaces as that request's 404.  If the answer carries no
+    ID the reference is returned unchanged.
+    """
+    if _FULL_IMAGE_ID.fullmatch(image):
+        return image
+    body = await api_request("GET", agent_path(env_id, "images", image), agent_token=agent_token)
+    resolved = nested(body, "data", "id")
+    return resolved if isinstance(resolved, str) and resolved else image
+
+
+async def resolve_container_id(container: str, env_id: str = "0", agent_token: str | None = None) -> str:
+    """Turn a container name (or short ID) into its Docker ID with one inspect call.
+
+    Only for endpoints that do not take a name
+    (``POST .../containers/{containerId}/update`` matches with Docker's ``id``
+    list filter).  An unknown container surfaces as the inspect request's 404;
+    if the answer carries no ID the reference is returned unchanged.
+    """
+    details = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
+    found = nested(details, "data", "id")
+    return found if isinstance(found, str) and found else container
