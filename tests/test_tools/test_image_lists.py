@@ -1,4 +1,4 @@
-"""list_images / list_image_vulnerabilities: filters, compact output, paging, short image IDs.
+"""list_images / get_image_vulnerabilities: filters, compact output, paging, short image IDs.
 
 Arcane keeps vulnerability scans under the complete image ID, so the image
 vulnerability tools turn the short ID that ``list_images`` shows into the full
@@ -233,10 +233,20 @@ async def test_list_images_detail_is_cut_to_the_budget_with_a_filter_hint(
     assert len(json.dumps(result)) <= 6000
 
 
-# ── list_image_vulnerabilities ────────────────────────────────────────
+# ── get_image_vulnerabilities (one image's findings, paged) ───────────
 
 VULN_LIST = "/agents/{id}/images/{imageId}/vulnerabilities/list"
-VULN_FILTERS = {"search": "openssl", "severity": "CRITICAL,HIGH", "sort": "severity", "order": "desc"}
+VULN_FILTERS = {"search": "openssl", "severity": "CRITICAL,HIGH", "sort": "pkgName", "order": "asc"}
+#: Sent when the caller names no sort: worst findings first.
+WORST_FIRST = {"sort": "severity", "order": "desc"}
+LIST_PATH = f"/api/agents/0/images/{FULL_ID}/vulnerabilities/list"
+SUMMARY_PATH = f"/api/agents/0/images/{FULL_ID}/vulnerabilities/summary"
+SCAN = {
+    "imageId": FULL_ID,
+    "status": "completed",
+    "scanTime": "2026-12-01T10:00:00Z",
+    "summary": {"critical": 1, "high": 4, "medium": 20, "low": 12, "unknown": 0, "total": 37},
+}
 FINDING = {
     "vulnerabilityId": "CVE-2024-0001",
     "severity": "HIGH",
@@ -250,32 +260,54 @@ FINDING = {
 }
 
 
+def scanned(httpx_mock: Any, rows: list[Any], summary_status: int = 200, **kwargs: Any) -> None:
+    """Mock the scan summary and the paginated findings of ``FULL_ID`` (matched on the decoded path)."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == SUMMARY_PATH:
+            return httpx.Response(summary_status, json={"success": True, "data": SCAN} if summary_status == 200 else {"detail": "boom"})
+        assert request.url.path == LIST_PATH, request.url.path
+        return httpx.Response(200, json=page(rows, **kwargs))
+
+    httpx_mock.add_callback(answer, is_reusable=True)
+
+
+def list_requests(httpx_mock: Any) -> list[httpx.Request]:
+    return [request for request in httpx_mock.get_requests() if request.url.path == LIST_PATH]
+
+
 @pytest.mark.parametrize("param", [*VULN_FILTERS, "start", "limit"])
-def test_every_list_image_vulnerabilities_filter_exists_in_the_v311_spec(param: str) -> None:
+def test_every_image_vulnerability_filter_exists_in_the_v311_spec(param: str) -> None:
     assert load_spec().accepts_query_param("GET", VULN_LIST, param)
 
 
-def test_list_image_vulnerabilities_exposes_every_filter_the_spec_has() -> None:
+def test_get_image_vulnerabilities_exposes_every_filter_the_spec_has() -> None:
     assert set(load_spec().query_params("GET", VULN_LIST)) == {*VULN_FILTERS, "start", "limit"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("argument", "value"), list(VULN_FILTERS.items()))
-async def test_each_list_image_vulnerabilities_filter_reaches_the_query_string(
-    mcp: Any, httpx_mock: Any, argument: str, value: str
-) -> None:
-    httpx_mock.add_response(json=page([]))
-    await call_tool(mcp, "list_image_vulnerabilities", image_id=FULL_ID, **{argument: value})
-    requests = httpx_mock.get_requests()
-    assert len(requests) == 1  # a full ID needs no lookup
-    assert requests[0].url.raw_path.split(b"?")[0] == f"/api/agents/0/images/sha256%3A{FULL_ID[7:]}/vulnerabilities/list".encode()
-    assert dict(requests[0].url.params) == {argument: value, "start": "0", "limit": "50"}
+async def test_each_image_vulnerability_filter_reaches_the_query_string(mcp: Any, httpx_mock: Any, argument: str, value: str) -> None:
+    scanned(httpx_mock, [])
+    await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID, **{argument: value})
+    (request,) = list_requests(httpx_mock)
+    assert request.url.raw_path.split(b"?")[0] == f"/api/agents/0/images/sha256%3A{FULL_ID[7:]}/vulnerabilities/list".encode()
+    expected = {"start": "0", "limit": "50", **({} if argument == "sort" else WORST_FIRST), argument: value}
+    assert dict(request.url.params) == expected
 
 
 @pytest.mark.asyncio
-async def test_list_image_vulnerabilities_compact_and_detail(mcp: Any, httpx_mock: Any) -> None:
-    httpx_mock.add_response(json=page([FINDING, {}], total=37, has_next=True), is_reusable=True)
-    compact = await call_tool(mcp, "list_image_vulnerabilities", image_id=FULL_ID, limit=2)
+async def test_image_vulnerabilities_are_listed_worst_first_by_default(mcp: Any, httpx_mock: Any) -> None:
+    scanned(httpx_mock, [])
+    await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID)
+    (request,) = list_requests(httpx_mock)
+    assert dict(request.url.params) == {"start": "0", "limit": "50", **WORST_FIRST}
+
+
+@pytest.mark.asyncio
+async def test_get_image_vulnerabilities_compact_and_detail(mcp: Any, httpx_mock: Any) -> None:
+    scanned(httpx_mock, [FINDING, {}], total=37, has_next=True)
+    compact = await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID, limit=2)
     assert compact["items"] == [
         {
             "vulnerabilityId": "CVE-2024-0001",
@@ -288,25 +320,46 @@ async def test_list_image_vulnerabilities_compact_and_detail(mcp: Any, httpx_moc
         {},
     ]
     assert (compact["total"], compact["has_more"], compact["next_start"]) == (37, True, 2)
-    detail = await call_tool(mcp, "list_image_vulnerabilities", image_id=FULL_ID, limit=2, detail=True)
+    # The scan header: status and counts, so one call answers "how bad is it".
+    assert compact["scan"] == {"status": "completed", "scanTime": SCAN["scanTime"], "summary": SCAN["summary"]}
+    detail = await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID, limit=2, detail=True)
     assert detail["items"] == [FINDING, {}]
 
 
 @pytest.mark.asyncio
-async def test_list_image_vulnerabilities_truncation_names_the_filters(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_image_vulnerabilities_works_without_the_scan_summary(mcp: Any, httpx_mock: Any) -> None:
+    """The summary is optional: when it fails the findings are still returned, without `scan`."""
+    scanned(httpx_mock, [FINDING], summary_status=500)
+    result = await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID)
+    assert "scan" not in result
+    assert result["returned"] == 1
+
+
+@pytest.mark.asyncio
+async def test_unscanned_image_is_an_error_result(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(status_code=404, json={"detail": "no scan found"}, is_reusable=True)
+    result = await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID)
+    assert result["status_code"] == 404
+    assert "items" not in result
+
+
+@pytest.mark.asyncio
+async def test_get_image_vulnerabilities_truncation_names_the_filters(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ARCANE_MCP_MAX_RESPONSE_CHARS", "6000")
-    httpx_mock.add_response(json=page([FINDING] * 50))
-    result = await call_tool(mcp, "list_image_vulnerabilities", image_id=FULL_ID, detail=True)
+    scanned(httpx_mock, [FINDING] * 50)
+    result = await call_tool(mcp, "get_image_vulnerabilities", image_id=FULL_ID, detail=True)
     assert result["truncated"] is True
-    assert "Filters: search, severity." in result["hint"]
+    assert len(json.dumps(result)) <= 6000
+    assert "omitted" in result["hint"]
+    assert "Filters: severity, search." in result["hint"]
+    assert result["scan"]["status"] == "completed"
 
 
 # ── short image IDs on the scan-report tools ──────────────────────────
 
 REPORT_TOOLS = [
-    ("get_image_vulnerabilities", "/vulnerabilities"),
+    ("get_image_vulnerabilities", "/vulnerabilities/list"),
     ("get_vulnerability_summary", "/vulnerabilities/summary"),
-    ("list_image_vulnerabilities", "/vulnerabilities/list"),
 ]
 
 
@@ -315,22 +368,22 @@ REPORT_TOOLS = [
 async def test_short_image_id_is_resolved_to_the_full_id_first(mcp: Any, httpx_mock: Any, tool_name: str, suffix: str) -> None:
     """Scans are stored under the complete ID: the short one from list_images costs one inspect."""
     httpx_mock.add_response(url=f"{BASE}/images/{SHORT_ID}", method="GET", json={"success": True, "data": {"id": FULL_ID}})
-    httpx_mock.add_response(method="GET", json=page([]))
+    httpx_mock.add_response(method="GET", json=page([]), is_reusable=True)
     await call_tool(mcp, tool_name, image_id=SHORT_ID)
     requests = httpx_mock.get_requests()
-    assert [request.method for request in requests] == ["GET", "GET"]
     assert requests[0].url.path == f"/api/agents/0/images/{SHORT_ID}"
-    assert requests[1].url.path == f"/api/agents/0/images/{FULL_ID}{suffix}"
+    assert all(request.url.path.startswith(f"/api/agents/0/images/{FULL_ID}/") for request in requests[1:])
+    assert requests[-1].url.path == f"/api/agents/0/images/{FULL_ID}{suffix}"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tool_name", "suffix"), REPORT_TOOLS)
 async def test_full_image_id_needs_no_lookup(mcp: Any, httpx_mock: Any, tool_name: str, suffix: str) -> None:
-    httpx_mock.add_response(method="GET", json=page([]))
+    httpx_mock.add_response(method="GET", json=page([]), is_reusable=True)
     await call_tool(mcp, tool_name, image_id=FULL_ID)
-    requests = httpx_mock.get_requests()
-    assert len(requests) == 1
-    assert requests[0].url.path == f"/api/agents/0/images/{FULL_ID}{suffix}"
+    paths = [request.url.path for request in httpx_mock.get_requests()]
+    assert f"/api/agents/0/images/{FULL_ID}" not in paths
+    assert paths[-1] == f"/api/agents/0/images/{FULL_ID}{suffix}"
 
 
 @pytest.mark.asyncio

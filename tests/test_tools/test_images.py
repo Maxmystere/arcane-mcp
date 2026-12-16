@@ -218,7 +218,6 @@ IMAGE_ID_TOOLS = [
     ("get_image_attestations", "name"),
     ("scan_image_vulnerabilities", "image_id"),
     ("get_image_vulnerabilities", "image_id"),
-    ("list_image_vulnerabilities", "image_id"),
     ("get_vulnerability_summary", "image_id"),
 ]
 

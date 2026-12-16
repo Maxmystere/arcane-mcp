@@ -143,12 +143,12 @@ async def test_list_all_vulnerabilities_paginates(v3_mcp: FastMCP, httpx_mock: A
     """list_all_vulnerabilities walks /vulnerabilities/all pages."""
     url = f"{AGENT}/vulnerabilities/all"
     httpx_mock.add_response(
-        url=f"{url}?start=0&limit=50",
+        url=f"{url}?sort=severity&order=desc&start=0&limit=50",
         method="GET",
         json={"data": [{"vulnerabilityId": "v1"}], "pagination": {"hasNextPage": True}, "success": True},
     )
     httpx_mock.add_response(
-        url=f"{url}?start=1&limit=49",
+        url=f"{url}?sort=severity&order=desc&start=1&limit=49",
         method="GET",
         json={"data": [{"vulnerabilityId": "v2"}], "pagination": {"hasNextPage": False}, "success": True},
     )

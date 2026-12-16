@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from pydantic import Field
 
-from ..client import agent_path, api_request, handle_api_errors
-from ..listing import DEFAULT_LIMIT, clip, fetch_list, pick, short_id
+from ..client import agent_path, api_request, handle_api_errors, try_api_request
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
 from ..resolve import resolve_image_id
 from ..safety import propose_operation
 
@@ -32,6 +33,12 @@ def _image_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+#: An image reference for the scan tools.  Scans are stored under the complete
+#: image ID, so anything shorter costs one lookup (``resolve.resolve_image_id``).
+ImageRef = Annotated[str, Field(description="Image ID (full or short) or repo:tag.")]
+Severity = Annotated[str | None, Field(description='CRITICAL, HIGH, MEDIUM, LOW or UNKNOWN; comma-separated, e.g. "CRITICAL,HIGH".')]
+
+
 def _vulnerability_summary(item: dict[str, Any]) -> dict[str, Any]:
     """Compact ``Vulnerability``: CVE, severity, package, installed and fixed version."""
     out = pick(item, "vulnerabilityId", "severity", "pkgName", "installedVersion", "fixedVersion")
@@ -45,34 +52,26 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def list_images(
         env_id: str = "0",
-        search: str | None = None,
-        in_use: bool | None = None,
-        updates: Literal["has_update", "up_to_date", "error", "unknown"] | None = None,
-        hardened: str | None = None,
-        label: str | None = None,
-        sort: Literal["repo", "tag", "size", "created", "inUse", "vulnerabilities"] | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        search: Annotated[str | None, Field(description='Substring of the repository, tag or image ID, e.g. "nginx".')] = None,
+        in_use: Annotated[bool | None, Field(description="true: used by a container; false: unused (prune candidates).")] = None,
+        updates: Annotated[
+            Literal["has_update", "up_to_date", "error", "unknown"] | None,
+            Field(description="Update state; has_update = a newer image exists in the registry."),
+        ] = None,
+        hardened: Annotated[str | None, Field(description='"true"/"false" for Docker Hardened Images, or a DHI status.')] = None,
+        label: Annotated[str | None, Field(description='Image label, "key" or "key=value".')] = None,
+        sort: Annotated[
+            Literal["repo", "tag", "size", "created", "inUse", "vulnerabilities"] | None, Field(description="Sort column.")
+        ] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List images (compact: short id, repoTags, size in bytes, inUse, hasUpdate).
+        """List images (compact: id, repoTags, size in bytes, inUse, hasUpdate).
 
-        Filters (optional, combined with AND):
-        - search: substring of the repository, tag or image ID - use it to find one image ("nginx").
-        - in_use: false = not used by any container (what prune_images would remove), true = used.
-        - updates: "has_update" = a newer image exists in the registry, "up_to_date", "error" = the
-          update check failed, "unknown" = never checked (run check_all_image_updates first).
-        - hardened: "true"/"false" for Docker Hardened Images, or a DHI support status.
-        - label: image label, "key" or "key=value".
-        - sort / order: e.g. sort="size", order="desc" for the largest images first.
-
-        Returns at most `limit` items (default 50) from offset `start`, with total and has_more
-        (next_start when there is more). repoTags [] means a dangling (untagged) image.
-        hasUpdate is absent when the image was never checked; latestVersion / updateError appear
-        when known. The short id works for inspect_image, remove_image and the image vulnerability
-        tools. detail=True returns the full records (labels, digests, usedBy, updateInfo, scan summary).
+        repoTags [] is a dangling image; hasUpdate is absent until the image was checked.
         """
         return await fetch_list(
             agent_path(env_id, "images"),
@@ -217,45 +216,35 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @handle_api_errors
-    async def get_image_vulnerabilities(image_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get the whole vulnerability scan report for an image (status, summary, insights, every finding).
-
-        Large for images with many findings - prefer get_vulnerability_summary for the
-        counts and list_image_vulnerabilities for a filtered, compact list of findings.
-        image_id: full or short image ID (a short ID or repo:tag costs one extra lookup).
-        """
-        full_id = await resolve_image_id(image_id, env_id, agent_token)
-        return await api_request("GET", agent_path(env_id, "images", full_id, "vulnerabilities"), agent_token=agent_token)
-
-    @mcp.tool()
-    @handle_api_errors
-    async def list_image_vulnerabilities(
-        image_id: str,
+    async def get_image_vulnerabilities(
+        image_id: ImageRef,
         env_id: str = "0",
-        search: str | None = None,
-        severity: str | None = None,
-        sort: Literal["severity", "vulnerabilityId", "pkgName", "installedVersion", "fixedVersion"] | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        severity: Severity = None,
+        search: Annotated[str | None, Field(description="Substring of the CVE ID, package, version or title.")] = None,
+        sort: Annotated[
+            Literal["severity", "vulnerabilityId", "pkgName", "installedVersion", "fixedVersion"] | None,
+            Field(description="Sort column; default severity, worst first."),
+        ] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List one image's vulnerabilities (compact: vulnerabilityId, severity, pkgName, installedVersion, fixedVersion, title).
+        """List the vulnerabilities of one scanned image, worst first; `scan` has the scan status and counts per severity.
 
-        The image must have been scanned (scan_image_vulnerabilities); otherwise Arcane answers 404.
-        image_id: full or short image ID (a short ID or repo:tag costs one extra lookup).
-
-        Filters (optional, combined with AND):
-        - search: substring of the CVE ID, package name, installed/fixed version or title ("openssl", "CVE-2024-").
-        - severity: one or more of CRITICAL, HIGH, MEDIUM, LOW, UNKNOWN, comma-separated ("CRITICAL,HIGH").
-        - sort / order: e.g. sort="severity", order="desc" for the worst findings first.
-
-        Returns at most `limit` items (default 50) from offset `start`, with total and has_more
-        (next_start when there is more). No fixedVersion in an item means no fix is published.
-        detail=True returns the full records (description, CVSS, references).
+        Compact items: vulnerabilityId, severity, pkgName, installedVersion, fixedVersion (absent: no fix yet), title.
         """
         full_id = await resolve_image_id(image_id, env_id, agent_token)
+        if sort is None:
+            sort, order = "severity", order or "desc"
+        # The scan header is optional: the findings are the answer, and the
+        # paginated list endpoint reports a missing scan itself.
+        summary, _ = await try_api_request(
+            "GET", agent_path(env_id, "images", full_id, "vulnerabilities", "summary"), agent_token=agent_token
+        )
+        header = nested(summary, "data")
+        scan = pick(header, "status", "scanTime", "summary", "error") if isinstance(header, dict) else {}
         return await fetch_list(
             agent_path(env_id, "images", full_id, "vulnerabilities", "list"),
             params={"search": search, "severity": severity, "sort": sort, "order": order},
@@ -263,17 +252,15 @@ def register(mcp: FastMCP) -> None:
             start=start,
             compact=_vulnerability_summary,
             detail=detail,
-            filters_hint="Filters: search, severity.",
+            extra={"scan": scan} if scan else None,
+            filters_hint="Filters: severity, search.",
             agent_token=agent_token,
         )
 
     @mcp.tool()
     @handle_api_errors
-    async def get_vulnerability_summary(image_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get the vulnerability counts per severity for one image (small; from its last scan).
-
-        image_id: full or short image ID (a short ID or repo:tag costs one extra lookup).
-        """
+    async def get_vulnerability_summary(image_id: ImageRef, env_id: str = "0", agent_token: str | None = None) -> Any:
+        """Get one image's vulnerability counts per severity, from its last scan."""
         full_id = await resolve_image_id(image_id, env_id, agent_token)
         return await api_request(
             "GET",
@@ -284,7 +271,7 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
     async def check_image_update(reference: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Check if a newer version of an image is available by reference."""
+        """Check the registry for a newer version of one image (reference: repo:tag)."""
         # v3 moved the image-update routes under /images/updates and renamed the
         # reference query parameter to `imageRef`.
         params = {"imageRef": reference}

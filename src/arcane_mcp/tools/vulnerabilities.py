@@ -9,12 +9,13 @@ shape: risk score, trend and drivers).
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from ..client import agent_path, api_request, handle_api_errors
-from ..listing import DEFAULT_LIMIT, clip, fetch_list, pick
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, pick
 from ..resolve import resolve_image_id
 from ..safety import propose_operation
 
@@ -38,7 +39,7 @@ def _ignore_summary(item: dict[str, Any]) -> dict[str, Any]:
     """Compact ``IgnoredVulnerability``: the ignore record's id, what it covers and why."""
     out = pick(item, "id", "vulnerabilityId", "pkgName", "installedVersion", "imageId", "createdBy", "createdAt")
     if item.get("reason"):
-        out["reason"] = clip(item["reason"], 200)
+        out["reason"] = clip(item["reason"], 120)
     return out
 
 
@@ -46,48 +47,36 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
     async def get_vulnerability_summary_all(env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get vulnerability summary across all scanned images."""
+        """Get the vulnerability counts per severity across all scanned images."""
         return await api_request("GET", agent_path(env_id, "vulnerabilities", "summary"), agent_token=agent_token)
 
     @mcp.tool()
     @handle_api_errors
     async def list_all_vulnerabilities(
         env_id: str = "0",
-        search: str | None = None,
-        severity: str | None = None,
-        image_name: str | None = None,
-        fix_available: bool | None = None,
-        ignored: bool | None = None,
-        sort: Literal["severity", "vulnerabilityId", "pkgName", "installedVersion", "fixedVersion", "imageName"] | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        severity: Annotated[
+            str | None, Field(description='CRITICAL, HIGH, MEDIUM, LOW or UNKNOWN; comma-separated, e.g. "CRITICAL,HIGH".')
+        ] = None,
+        image_name: Annotated[str | None, Field(description='Substring of the image name, e.g. "nginx"; comma-separated.')] = None,
+        fix_available: Annotated[bool | None, Field(description="true: only findings that have a fixed version.")] = None,
+        ignored: Annotated[bool | None, Field(description="true: show the ignored findings instead of the active ones.")] = None,
+        search: Annotated[str | None, Field(description="Substring of the CVE ID, package, version, title or image name.")] = None,
+        sort: Annotated[
+            Literal["severity", "vulnerabilityId", "pkgName", "installedVersion", "fixedVersion", "imageName"] | None,
+            Field(description="Sort column; default severity, worst first."),
+        ] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List vulnerabilities found in the environment's scanned images, one item per finding and image.
+        """List vulnerabilities across all scanned images, worst first; there can be thousands, so filter by severity or image_name.
 
-        Compact item: vulnerabilityId, severity, pkgName, installedVersion, fixedVersion, imageName,
-        imageId (full), title. An environment easily has thousands of findings - always filter.
-        For counts only, use get_vulnerability_summary_all.
-
-        Filters (optional, combined with AND):
-        - severity: one or more of CRITICAL, HIGH, MEDIUM, LOW, UNKNOWN, comma-separated
-          ("CRITICAL,HIGH" for what needs attention first).
-        - image_name: substring of the image/repository name ("nginx"); several comma-separated
-          names match any of them.
-        - fix_available: true = only findings that have a fixed version (fixable by updating the
-          image). false is the same as not setting it.
-        - ignored: true = show the ignored findings instead of the active ones (items then carry
-          ignored and ignoreId). false is the same as not setting it.
-        - search: substring of the CVE ID, package, installed/fixed version, title, image name or
-          image ID ("CVE-2024-3094", "openssl").
-        - sort / order: e.g. sort="severity", order="desc" for the worst findings first.
-
-        Returns at most `limit` items (default 50) from offset `start`, with total and has_more
-        (next_start when there is more). No fixedVersion in an item means no fix is published.
-        detail=True returns the full records (description, CVSS, references, dates).
+        Compact items: vulnerabilityId, severity, pkgName, installedVersion, fixedVersion, imageName, imageId, title.
         """
+        if sort is None:
+            sort, order = "severity", order or "desc"
         return await fetch_list(
             agent_path(env_id, "vulnerabilities", "all"),
             params={
@@ -117,17 +106,10 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Ignore a specific vulnerability.
-
-        v3 keys an ignore record on the ``IgnoredVulnerability`` triple
-        (``imageId``, ``vulnerabilityId``, ``pkgName``) — there is no single
-        ``urn`` field any more. ``reason`` is free text stored with the record.
-
-        image_id: the image ID as list_all_vulnerabilities returns it in
-        ``imageId``. Arcane matches ignore records by the complete
-        ``sha256:...`` ID, so a short ID or repo:tag is first looked up with
-        one extra request; an unknown image is an error and nothing is stored.
-        """
+        """Ignore one vulnerability of one image; image_id, vulnerability_id and pkg_name as list_all_vulnerabilities shows them."""
+        # v3 keys an ignore record on (imageId, vulnerabilityId, pkgName) and
+        # matches the complete sha256 ID, so a short ID or repo:tag is looked
+        # up first; an unknown image is an error and nothing is stored.
         payload: dict[str, Any] = {
             "imageId": await resolve_image_id(image_id, env_id, agent_token),
             "vulnerabilityId": vulnerability_id,
@@ -141,25 +123,17 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def list_ignored_vulnerabilities(
         env_id: str = "0",
-        search: str | None = None,
-        sort: Literal["createdAt", "vulnerabilityId"] | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        search: Annotated[str | None, Field(description="Substring of the CVE ID, package, version, image ID or reason.")] = None,
+        sort: Annotated[Literal["createdAt", "vulnerabilityId"] | None, Field(description="Sort column; default newest first.")] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List the ignore records (compact: id, vulnerabilityId, pkgName, installedVersion, imageId, reason, createdBy, createdAt).
+        """List the vulnerability ignore records; an item's id is the `ignore_id` of unignore_vulnerability.
 
-        `id` is the ignore_id that unignore_vulnerability needs. Newest first by default.
-
-        Filters (optional):
-        - search: substring of the CVE ID, package name, installed version, image ID or reason -
-          use it to find the record for one CVE ("CVE-2023-1234").
-        - sort / order: "createdAt" or "vulnerabilityId", asc/desc.
-
-        Returns at most `limit` items (default 50) from offset `start`, with total and has_more
-        (next_start when there is more). detail=True returns the full records.
+        Compact items: id, vulnerabilityId, pkgName, installedVersion, imageId, reason, createdBy, createdAt.
         """
         return await fetch_list(
             agent_path(env_id, "vulnerabilities", "ignored"),

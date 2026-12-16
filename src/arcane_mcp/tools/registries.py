@@ -8,12 +8,13 @@ tool signatures for API compatibility but no longer affects the URL.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from ..client import api_path, api_request, handle_api_errors
-from ..listing import DEFAULT_LIMIT, clip, fetch_list, pick
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, pick
 from ..safety import propose_operation
 
 #: ``ContainerRegistry`` fields that hold a credential.  ``token`` and
@@ -41,27 +42,20 @@ def register(mcp: FastMCP) -> None:
     @handle_api_errors
     async def list_registries(
         env_id: str = "0",
-        search: str | None = None,
-        sort: Literal["url", "username", "description", "registryType", "enabled", "insecure", "createdAt", "updatedAt"] | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        search: Annotated[str | None, Field(description='Substring of the URL, username or description, e.g. "ghcr.io".')] = None,
+        sort: Annotated[
+            Literal["url", "username", "description", "registryType", "enabled", "insecure", "createdAt", "updatedAt"] | None,
+            Field(description="Sort column."),
+        ] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
         """List the configured container registries (compact: id, url, username, registryType, enabled, description).
 
-        Registries are global: env_id is accepted but not used. Credentials (token,
-        AWS secret key) are never part of the result, also with detail=True.
-
-        Filters (optional):
-        - search: substring of the registry URL, username or description - use it to find one
-          registry ("ghcr.io") and get the id that get_registry / test_registry / update_registry need.
-        - sort / order: column and asc/desc.
-
-        Returns at most `limit` items (default 50) from offset `start`, with total and has_more
-        (next_start when there is more). detail=True adds host, namespace, repositoryNames,
-        insecure, AWS region / access key ID and timestamps.
+        Registries are global (env_id is not used); credentials are never returned.
         """
         return await fetch_list(
             api_path("registries"),
