@@ -17,10 +17,17 @@ A file that is not valid YAML, or not a compose file (no ``services`` mapping),
 raises :class:`~arcane_mcp.client.ToolFailure` — the tool stops before a
 confirmation exists and before anything is sent.
 
-The plan is a preview, not a validator: variables (``${TAG}``) are not
-substituted, ``extends`` / ``include`` / ``env_file`` are not followed (each is
-named in ``notes``), and Arcane / Docker Compose remain the judges of whether
-the file deploys.
+The plan is a preview, not a validator: variables are not resolved (their
+values come from the project's ``.env``), ``extends`` / ``include`` /
+``env_file`` are not followed (each is named in ``notes``), and Arcane / Docker
+Compose remain the judges of whether the file deploys.  What cannot be checked
+is never reported as safe: a risky setting that comes from a variable is
+flagged as unchecked, a default (``${X:-true}``) is judged like a literal, and
+the "no risks" line says what was not looked at.
+
+The file is read the way Arcane's compose-go reads it (YAML 1.2 scalars:
+``22:22`` is a string, not the base-60 number 1342; ``yes`` / ``on`` are
+strings that compose-go then accepts as booleans).
 """
 
 from __future__ import annotations
@@ -64,7 +71,28 @@ _ENGINE_SOCKETS = (
     "/var/run/crio/crio.sock",
 )
 #: Host paths whose bind mount (the path itself) is flagged high: the whole host, or its configuration.
-_HIGH_EXACT = ("/", "/etc", "/root", "/var", "/var/lib/docker", "/proc", "/sys", "/dev", "/boot", "/home", "/usr", "/var/run", "/run")
+#: A directory that *contains* one of them (``/var/lib`` holds ``/var/lib/docker``) is flagged the same.
+_HIGH_EXACT = (
+    "/",
+    "/etc",
+    "/root",
+    "/var",
+    "/var/lib/docker",
+    "/var/lib/containerd",
+    "/var/lib/kubelet",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/home",
+    "/usr",
+    "/var/run",
+    "/run",
+)
+#: Whole trees of other people's data: mounting the top directory is flagged medium (a path below it is not).
+_SHARED_ROOTS = ("/mnt", "/srv", "/opt", "/media", "/data", "/var/lib", "/var/log", "/tmp")
+#: Directories of credentials, wherever they sit (``/home/admin/.ssh``, ``~/.aws``).
+_CREDENTIAL_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker", ".azure", ".gcloud", ".netrc", ".git-credentials")
 #: Host directories below which every bind mount is flagged (medium unless listed above).
 _SENSITIVE_TREES = (
     "/etc",
@@ -82,8 +110,9 @@ _SENSITIVE_TREES = (
     "/lib",
     "/lib64",
 )
-#: ... and those where anything below is flagged high: configuration, root's home (keys), Docker's own data, the kernel images.
-_HIGH_TREES = ("/etc/", "/root/", "/var/lib/docker/", "/boot/")
+#: ... and those where anything below is flagged high: configuration, root's home (keys), Docker's own data,
+#: the kernel images, and ``/proc`` (``/proc/1/root`` is the host's whole file system).
+_HIGH_TREES = ("/etc/", "/root/", "/var/lib/docker/", "/boot/", "/proc/")
 #: Files every other image mounts to get the host's time zone; not worth a flag.
 _HARMLESS = ("/etc/localtime", "/etc/timezone")
 #: Capabilities that amount to root on the host.
@@ -95,9 +124,40 @@ _HOST_NAMESPACES = {
     "ipc": "IPC namespace",
     "userns_mode": "user namespace",
     "uts": "UTS namespace",
+    "cgroup": "cgroup namespace",
 }
 
 _VARIABLE = re.compile(r"\$\{[^}]*\}")
+_BARE_VARIABLE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+_UNCHECKED = "set from a variable, not checked"
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """``SafeLoader`` with YAML 1.2 core-schema scalars, as compose-go's loader resolves them.
+
+    PyYAML implements YAML 1.1: an unquoted ``22:22`` is the base-60 integer
+    1342 and ``yes`` / ``on`` are booleans.  Compose reads ``22:22`` as the
+    port mapping it looks like, so the plan must too.  Still a safe loader:
+    plain data only, no Python tags.
+    """
+
+
+_REPLACED_TAGS = ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:int", "tag:yaml.org,2002:float")
+_ComposeLoader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag not in _REPLACED_TAGS]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_ComposeLoader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+_ComposeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:int", re.compile(r"^(?:[-+]?(?:0|[1-9][0-9]*)|0x[0-9a-fA-F]+|0o[0-7]+)$"), list("-+0123456789")
+)
+_ComposeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(
+        r"^(?:[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|[-+]?[0-9]+[eE][-+]?[0-9]+|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"
+    ),
+    list("-+0123456789."),
+)
 
 
 def _fail(message: str) -> ToolFailure:
@@ -109,7 +169,7 @@ def load_compose(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         raise _fail("The compose content is empty.")
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_ComposeLoader)  # noqa: S506 — a SafeLoader subclass (scalars only differ)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f"line {mark.line + 1}, column {mark.column + 1}: " if mark is not None else ""
@@ -117,6 +177,8 @@ def load_compose(text: str) -> dict[str, Any]:
         raise _fail(f"The compose content is not valid YAML: {where}{clip(str(problem), 200)}.") from exc
     except RecursionError as exc:
         raise _fail("The compose content is nested too deeply to be read.") from exc
+    except ValueError as exc:  # a scalar the constructor cannot build
+        raise _fail(f"The compose content is not valid YAML: {clip(one_line(str(exc)), 200)}.") from exc
     if not _within(data, MAX_NODES):
         raise _fail(f"The compose content expands to more than {MAX_NODES} values (YAML aliases?) and was not analysed.")
     if not isinstance(data, dict):
@@ -172,8 +234,76 @@ def clip(text: str, length: int) -> str:
     return text if len(text) <= length else text[:length] + "..."
 
 
+def one_line(value: Any) -> str:
+    """``value`` as text on one line: line breaks, tabs and control characters become single spaces.
+
+    Names in a compose file come from the model; whatever of them is shown to
+    the person who approves must not be able to start a line of its own.
+    """
+    return " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())
+
+
 def _text(value: Any) -> str:
-    return clip(str(value), 120)
+    return clip(one_line(value), 120)
+
+
+def _truthy(value: Any) -> bool:
+    """compose-go's ``toBoolean``: ``true`` / ``y`` / ``yes`` / ``on`` in any case (and YAML's own ``true``)."""
+    return value is True or (isinstance(value, str) and value.strip().lower() in ("true", "y", "yes", "on"))
+
+
+def _expand(value: Any, depth: int = 0) -> tuple[str, bool]:
+    """``(text with every default applied, did the value contain a variable?)``.
+
+    ``${VAR:-default}`` / ``${VAR-default}`` become the default and
+    ``${VAR:+alt}`` / ``${VAR+alt}`` the alternative (nested forms included):
+    without a ``.env`` entry that *is* the value, so it is judged like one.
+    ``${VAR}``, ``$VAR`` and ``${VAR:?error}`` stay as written.  ``$$`` is an
+    escaped dollar sign, not a variable.
+    """
+    text = str(value)
+    if "$" not in text or depth > 8:
+        return text, False
+    out: list[str] = []
+    variable = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char != "$":
+            out.append(char)
+            index += 1
+            continue
+        if text.startswith("$$", index):
+            out.append("$$")
+            index += 2
+            continue
+        if text.startswith("${", index):
+            level, end = 1, index + 2
+            while end < len(text) and level:
+                if text.startswith("${", end):
+                    level += 1
+                    end += 1
+                elif text[end] == "}":
+                    level -= 1
+                end += 1
+            inner = text[index + 2 : end - 1] if not level else text[index + 2 :]
+            variable = True
+            operator = re.match(r"[A-Za-z_][A-Za-z0-9_]*(:?[-+])", inner)
+            if operator is not None:
+                out.append(_expand(inner[operator.end() :], depth + 1)[0])
+            else:
+                out.append(text[index:end])
+            index = end
+            continue
+        bare = _BARE_VARIABLE.match(text, index)
+        if bare is not None:
+            variable = True
+            out.append(bare.group(0))
+            index = bare.end()
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out), variable
 
 
 def _split_colons(text: str) -> list[str]:
@@ -194,7 +324,7 @@ def _port(entry: Any) -> tuple[str, bool] | None:
         host_ip = str(entry.get("host_ip") or "")
         protocol = str(entry.get("protocol") or "")
     elif isinstance(entry, (str, int)) and not isinstance(entry, bool):
-        spec, _, protocol = str(entry).strip().partition("/")
+        spec, _, protocol = _expand(entry)[0].strip().partition("/")
         if spec.startswith("["):  # an IPv6 host address is written in brackets: [::1]:8080:80
             host_ip, _, rest = spec[1:].partition("]")
             parts = ["", *_split_colons(rest.removeprefix(":"))]
@@ -225,17 +355,23 @@ def _port(entry: Any) -> tuple[str, bool] | None:
 def _mount(entry: Any) -> dict[str, Any] | None:
     """``{type, source, target, read_only}`` for one ``volumes`` entry of a service."""
     if isinstance(entry, Mapping):
-        kind = str(entry.get("type") or ("bind" if _looks_like_path(str(entry.get("source") or "")) else "volume"))
+        source = _expand(entry.get("source") or "")[0]
+        kind = _expand(entry.get("type") or ("bind" if _looks_like_path(source) else "volume"))[0]
         return {
             "type": kind,
-            "source": str(entry.get("source") or ""),
+            "source": source,
             "target": str(entry.get("target") or ""),
-            "read_only": bool(entry.get("read_only")),
+            "read_only": _truthy(entry.get("read_only")),
         }
     if not isinstance(entry, str) or not entry.strip():
         return None
-    parts = _split_colons(entry.strip())
+    # Defaults first: ``${M:-/var/run/docker.sock:/var/run/docker.sock}`` is a whole mount hidden in a variable.
+    expanded, variable = _expand(entry.strip())
+    parts = _split_colons(expanded)
     if len(parts) == 1:
+        if variable and _whole_variable(parts[0]):
+            # ``- $MOUNT``: source and target both come from the environment.
+            return {"type": "bind", "source": parts[0], "target": "?", "read_only": False}
         return {"type": "volume", "source": "", "target": parts[0], "read_only": False}
     source, target = parts[0], parts[1]
     options = parts[2].split(",") if len(parts) > 2 else []
@@ -247,6 +383,10 @@ def _mount(entry: Any) -> dict[str, Any] | None:
     }
 
 
+def _whole_variable(text: str) -> bool:
+    return _VARIABLE.fullmatch(text) is not None or _BARE_VARIABLE.fullmatch(text) is not None
+
+
 def _looks_like_path(source: str) -> bool:
     """Compose's rule: a source that starts like a path is a bind mount, anything else names a volume."""
     return source.startswith(("/", ".", "~", "$"))
@@ -254,10 +394,18 @@ def _looks_like_path(source: str) -> bool:
 
 def _host_path_risk(source: str) -> tuple[str, str] | None:
     """``(level, what)`` when binding host path ``source`` deserves a flag."""
-    if _VARIABLE.search(source) or source.startswith("$"):
+    if _VARIABLE.search(source) or _BARE_VARIABLE.search(source):
         return MEDIUM, f"host path {_text(source)} (from a variable, not checked)"
+    parts = posixpath.normpath(source).split("/")
+    if any(part in _CREDENTIAL_DIRS for part in parts):
+        return HIGH, f"host path {_text(source)} (credentials: keys, cloud or registry logins)"
     if source.startswith("~"):
-        return (MEDIUM, f"the whole home directory {_text(source)}") if source.rstrip("/") == "~" else None
+        rest = posixpath.normpath(source[1:].lstrip("/") or ".")
+        if rest == ".":
+            return MEDIUM, f"the whole home directory {_text(source)}"
+        if rest.startswith(".."):
+            return HIGH, f"host path {_text(source)} (climbs out of the home directory)"
+        return None
     if not source.startswith("/"):
         if posixpath.normpath(source).startswith(".."):
             return MEDIUM, f"host path {_text(source)} (outside the project directory)"
@@ -270,9 +418,14 @@ def _host_path_risk(source: str) -> tuple[str, str] | None:
         return None
     if path in _HIGH_EXACT:
         return HIGH, f"host directory {path}"
+    inside = next((high for high in (*_HIGH_EXACT, *_ENGINE_SOCKETS) if path != "/" and high.startswith(path + "/")), None)
+    if inside is not None:
+        return HIGH, f"host directory {_text(path)} (it contains {inside})"
     if any(path == tree or path.startswith(tree + "/") for tree in _SENSITIVE_TREES):
         high = path.startswith(_HIGH_TREES) and not path.startswith("/etc/ssl/certs")
         return (HIGH if high else MEDIUM), f"host path {_text(path)}"
+    if path in _SHARED_ROOTS or posixpath.dirname(path) in ("/home", "/var/lib"):
+        return MEDIUM, f"host directory {_text(path)} (a whole tree of data that is not this project's)"
     return None
 
 
@@ -280,9 +433,17 @@ def _host_path_risk(source: str) -> tuple[str, str] | None:
 
 
 def _service_plan(
-    name: str, service: Mapping[str, Any], named_volume_devices: Mapping[str, str]
+    name: str,
+    service: Mapping[str, Any],
+    named_volume_devices: Mapping[str, str],
+    host_files: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
-    """``(compact service entry, [(level, risk text)])``."""
+    """``(compact service entry, [(level, risk text)])``.
+
+    ``host_files`` maps ``"secrets"`` / ``"configs"`` to the top-level entries
+    that are host files (``file: /path``): a service that uses one gets that
+    file mounted.
+    """
     entry: dict[str, Any] = {}
     risks: list[tuple[str, str]] = []
 
@@ -295,27 +456,69 @@ def _service_plan(
     if build is not None:
         context = build.get("context") if isinstance(build, Mapping) else build
         entry["build"] = _text(context or ".")
+        contexts = {"build context": context}
+        if isinstance(build, Mapping):
+            if _truthy(_expand(build.get("privileged"))[0]):
+                flag(HIGH, "builds with privileged: true (the build runs with full access to the host)")
+            if _expand(build.get("network") or "")[0].strip().lower() == "host":
+                flag(MEDIUM, "builds on the host's network (build.network: host)")
+            extra_contexts = build.get("additional_contexts")
+            for label, path in extra_contexts.items() if isinstance(extra_contexts, Mapping) else []:
+                contexts[f"additional build context {_text(label)}"] = path
+        for label, path in contexts.items():
+            source = _expand(path or ".")[0]
+            if "://" in source or not _looks_like_path(source):
+                continue  # a git URL / image / named context: nothing of the host
+            risk = _host_path_risk(source)
+            if risk is None and source.startswith("/"):
+                risk = (MEDIUM, f"host directory {_text(source)} (outside the project directory)")
+            if risk is not None:
+                flag(risk[0], f"sends {risk[1]} to the builder as {label}")
     if "image" not in entry and "build" not in entry and not service.get("extends"):
         flag(LOW, "has neither image nor build")
 
-    if str(service.get("privileged")).lower() == "true":
-        flag(HIGH, "privileged (full access to the host's devices and kernel)")
+    def setting(key: str) -> tuple[str, bool]:
+        """``(value with variable defaults applied, does it depend on a variable?)`` of a scalar setting."""
+        raw = service.get(key)
+        return ("", False) if raw is None or isinstance(raw, (dict, list)) else _expand(raw)
+
+    for key, what in (
+        ("privileged", "privileged (full access to the host's devices and kernel)"),
+        ("use_api_socket", "use_api_socket (the container engine's socket and login are handed to the container)"),
+    ):
+        raw = service.get(key)
+        value, variable = setting(key)
+        if _truthy(raw) or _truthy(value):
+            flag(HIGH, what + (" — the default of a variable" if variable else ""))
+        elif variable:
+            flag(MEDIUM, f"{key} is {_UNCHECKED} ({_text(raw)})")
     for key, what in _HOST_NAMESPACES.items():
-        if str(service.get(key) or "").strip().lower() == "host":
-            flag(HIGH, f"uses the host's {what} ({key}: host)")
-    caps = [str(cap).upper().removeprefix("CAP_") for cap in _as_list(service.get("cap_add"))]
+        value, variable = setting(key)
+        mode = value.strip().lower()
+        if mode == "host":
+            flag(HIGH, f"uses the host's {what} ({key}: host)" + (" — the default of a variable" if variable else ""))
+        elif variable:
+            flag(MEDIUM, f"{key} is {_UNCHECKED} ({_text(service.get(key))})")
+        elif mode.startswith(("container:", "service:")):
+            flag(MEDIUM, f"shares the {what} of another container ({key}: {_text(value)})")
+    expanded_caps = [_expand(cap) for cap in _as_list(service.get("cap_add"))]
+    caps = [_text(cap).upper().removeprefix("CAP_") for cap, _ in expanded_caps]
     if caps:
+        unchecked = any(variable for _, variable in expanded_caps)
         level = HIGH if any(cap in _HIGH_CAPS for cap in caps) else MEDIUM
-        flag(level, "adds capabilities " + ", ".join(caps[:MAX_LIST]))
+        flag(level, "adds capabilities " + ", ".join(caps[:MAX_LIST]) + (f" ({_UNCHECKED})" if unchecked else ""))
     devices = [_text(device.get("source") if isinstance(device, Mapping) else device) for device in _as_list(service.get("devices"))]
     if devices:
         flag(HIGH, "gets host devices " + ", ".join(devices[:MAX_LIST]))
     if _as_list(service.get("device_cgroup_rules")):
         flag(HIGH, "sets device cgroup rules")
     for option in _as_list(service.get("security_opt")):
-        text = str(option).replace(" ", "").lower()
+        expanded, variable = _expand(option)
+        text = expanded.replace(" ", "").lower()
         if "unconfined" in text or text in ("no-new-privileges:false", "no-new-privileges=false", "label:disable", "label=disable"):
             flag(HIGH, f"weakens confinement (security_opt {_text(option)})")
+        elif variable:
+            flag(MEDIUM, f"security_opt is {_UNCHECKED} ({_text(option)})")
     if service.get("volumes_from"):
         flag(MEDIUM, "takes every mount of " + ", ".join(_text(item) for item in _as_list(service["volumes_from"])[:MAX_LIST]))
 
@@ -327,9 +530,10 @@ def _service_plan(
             ports.append(_text(raw))
             public.append(_text(raw))
             continue
-        ports.append(parsed[0])
+        shown = parsed[0] + (" (from a variable; default shown)" if isinstance(raw, str) and _expand(raw)[1] else "")
+        ports.append(shown)
         if parsed[1]:
-            public.append(parsed[0])
+            public.append(shown)
     if ports:
         entry["ports"] = _bounded(ports)
     if public:
@@ -342,16 +546,29 @@ def _service_plan(
             continue
         mode = " (read-only)" if mount["read_only"] else ""
         if mount["type"] == "bind":
-            mounts.append(clip(f"{mount['source']} -> {mount['target']}{mode}", 120))
+            mounts.append(_text(f"{mount['source']} -> {mount['target']}{mode}"))
             risk = _host_path_risk(mount["source"])
             if risk is not None:
                 flag(risk[0], f"mounts {risk[1]}{mode}")
         elif mount["type"] in ("volume", "") and mount["source"] in named_volume_devices:
             device = named_volume_devices[mount["source"]]
-            mounts.append(clip(f"{mount['source']} (volume bound to {device}) -> {mount['target']}{mode}", 120))
+            mounts.append(_text(f"{mount['source']} (volume bound to {device}) -> {mount['target']}{mode}"))
             risk = _host_path_risk(device)
             if risk is not None:
                 flag(risk[0], f"mounts {risk[1]} through volume {_text(mount['source'])}{mode}")
+    # File-based secrets and configs are bind mounts of host files under another name.
+    for kind, defined in (host_files or {}).items():
+        for raw in _as_list(service.get(kind)):
+            used = str(raw.get("source") or "") if isinstance(raw, Mapping) else str(raw)
+            if used not in defined:
+                continue
+            path = defined[used]
+            mounts.append(_text(f"{path} ({kind[:-1]} {used})"))
+            risk = _host_path_risk(path)
+            if risk is None and path.startswith("/"):
+                risk = (MEDIUM, f"host file {_text(path)} (outside the project directory)")
+            if risk is not None:
+                flag(risk[0], f"mounts {risk[1]} as {kind[:-1]} {_text(used)}")
     if mounts:
         entry["host_mounts"] = _bounded(mounts)
 
@@ -369,6 +586,16 @@ def _names(section: Any) -> list[str]:
     return _bounded(sorted(str(name) for name in section)) if isinstance(section, Mapping) else []
 
 
+def _host_files(section: Any) -> dict[str, str]:
+    """Top-level ``secrets`` / ``configs`` entries that are host files: ``{name: path}``."""
+    out: dict[str, str] = {}
+    for name, definition in section.items() if isinstance(section, Mapping) else []:
+        path = definition.get("file") if isinstance(definition, Mapping) else None
+        if isinstance(path, str) and path.strip():
+            out[str(name)] = _expand(path.strip())[0]
+    return out
+
+
 def _bound_volume_devices(volumes: Any) -> dict[str, str]:
     """Named volumes that are really host directories (``driver_opts: {o: bind, device: /path}``)."""
     out: dict[str, str] = {}
@@ -377,6 +604,7 @@ def _bound_volume_devices(volumes: Any) -> dict[str, str]:
         if not isinstance(options, Mapping):
             continue
         device = options.get("device")
+        device = _expand(device)[0] if isinstance(device, str) else device
         if isinstance(device, str) and device.startswith(("/", "$", "~", ".")) and "bind" in str(options.get("o", "bind")):
             out[str(name)] = device
     return out
@@ -393,24 +621,36 @@ def compose_plan(text: str) -> dict[str, Any]:
     ports, host_mounts, extends}}, "images", "networks", "volumes", "notes"}``.
     Lists are bounded; ``risks`` is sorted worst first.
 
-    Flagged high: ``privileged``, the host's network / PID / IPC / user
+    Flagged high: ``privileged`` (also ``build.privileged``),
+    ``use_api_socket``, the host's network / PID / IPC / user / UTS / cgroup
     namespace, a container engine socket, bind mounts of ``/``, ``/etc`` and
-    the other host system directories, ``devices``, capabilities that amount
-    to root (``SYS_ADMIN``, ``NET_ADMIN``, ``ALL`` ...), ``security_opt``
-    that switches confinement off.  Flagged medium: ports published beyond
-    localhost, other added capabilities, other system paths, host paths that
-    come from a variable or leave the project directory, ``volumes_from``.
+    the other host system directories or of a directory that contains one
+    (``/var/lib``), credential directories (``.ssh``, ``.aws`` ...),
+    ``devices``, capabilities that amount to root (``SYS_ADMIN``,
+    ``NET_ADMIN``, ``ALL`` ...), ``security_opt`` that switches confinement
+    off.  Flagged medium: ports published beyond localhost, other added
+    capabilities, other system paths, whole shared trees (``/mnt``, a home
+    directory), host paths that come from a variable or leave the project
+    directory, another container's namespace, ``volumes_from``, and every
+    one of the settings above whose value comes from a variable.  Host files
+    behind top-level ``secrets`` / ``configs`` and build contexts are judged
+    like bind mounts.
+
+    Booleans are read like compose-go does (``true`` / ``yes`` / ``on`` /
+    ``y``, quoted or not), and a variable's default (``${X:-true}``) like a
+    literal value.
     """
     data = load_compose(text)
     services: Mapping[str, Any] = data.get("services") or {}
     devices = _bound_volume_devices(data.get("volumes"))
+    host_files = {kind: _host_files(data.get(kind)) for kind in ("secrets", "configs")}
     entries: dict[str, Any] = {}
     risks: list[tuple[str, str]] = []
     images: list[str] = []
     notes: list[str] = []
     for raw_name, service in services.items():
         name = _text(raw_name)
-        entry, found = _service_plan(name, service, devices)
+        entry, found = _service_plan(name, service, devices, host_files)
         risks.extend(found)
         if len(entries) < MAX_SERVICES:
             entries[name] = entry
@@ -424,8 +664,11 @@ def compose_plan(text: str) -> dict[str, Any]:
         notes.append(f"Only the first {MAX_SERVICES} of {len(services)} services are listed; all were checked for risks.")
     if "include" in data:
         notes.append("The file includes other compose files, which were not analysed.")
-    if _VARIABLE.search(text):
-        notes.append("Variables (${...}) are shown as written; their values come from the project's .env.")
+    if _VARIABLE.search(text) or _BARE_VARIABLE.search(text):
+        notes.append(
+            "Variables ($VAR, ${VAR}) are not resolved: their values come from the project's .env. "
+            "A default (${VAR:-x}) was judged like a literal value."
+        )
 
     risks.sort(key=lambda risk: -_RANK[risk[0]])
     level = max((risk[0] for risk in risks), key=lambda item: _RANK[item], default=LOW)
@@ -450,7 +693,11 @@ def risks_text(plan: Mapping[str, Any]) -> str:
     """The plan's risk flags as one bounded line for the confirmation a human reads."""
     risks = [str(risk) for risk in plan.get("risks") or []]
     if not risks:
-        return "none found (no privileged settings, host namespaces, sensitive host mounts or published ports)"
+        found = "none found (no privileged settings, host namespaces, sensitive host mounts or published ports)"
+        if plan.get("notes"):
+            # Never "nothing found" without saying what was not looked at.
+            return found + " — but not everything could be checked: " + clip(" ".join(str(note) for note in plan["notes"]), 300)
+        return found
     return _joined(risks)
 
 
@@ -479,17 +726,32 @@ def _try_load(text: str | None) -> dict[str, Any] | None:
         return None
 
 
-def unified_diff(old: str, new: str) -> dict[str, Any]:
-    """A bounded unified diff (one line of context), with the values of secret-looking assignments redacted.
+def _changed(diff: list[str]) -> int:
+    return sum(1 for line in diff if line[:1] in "+-" and not line.startswith(("+++", "---")))
 
-    ``{"diff": "<text>", "lines": <total diff lines>, "omitted": <lines not shown>}``;
-    ``diff`` is ``""`` when the texts are equal.
+
+def unified_diff(old: str, new: str) -> dict[str, Any]:
+    """A bounded unified diff (one line of context) of the two files **with their secrets already redacted**.
+
+    ``{"diff": "<text>", "lines": <total diff lines>, "omitted": <lines not shown>,
+    "secret_values_changed": true}``; ``diff`` is ``""`` when the redacted texts
+    are equal.
+
+    Each file is redacted whole and the diff is computed on the results:
+    redacting the diff line by line showed the body of a changed multi-line
+    secret (a key in a block scalar) and — because lines were cut before they
+    were redacted — the first 130 characters of a long URL password.  A change
+    that is only visible in the unredacted files is reported as
+    ``secret_values_changed``, without the values.
     """
-    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "current", "new", n=1, lineterm=""))
+    raw = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "current", "new", n=1, lineterm=""))
+    lines = list(difflib.unified_diff(redact_text(old).splitlines(), redact_text(new).splitlines(), "current", "new", n=1, lineterm=""))
     shown = [clip(line, MAX_DIFF_LINE_CHARS) for line in lines[:MAX_DIFF_LINES]]
-    out: dict[str, Any] = {"diff": redact_text("\n".join(shown)), "lines": len(lines)}
+    out: dict[str, Any] = {"diff": "\n".join(shown), "lines": len(lines)}
     if len(lines) > MAX_DIFF_LINES:
         out["omitted"] = len(lines) - MAX_DIFF_LINES
+    if _changed(raw) > _changed(lines):
+        out["secret_values_changed"] = True
     return out
 
 
@@ -546,6 +808,8 @@ def compose_diff(old_text: str | None, new_text: str) -> dict[str, Any]:
         out["diff_lines"] = text["lines"]
         if text.get("omitted"):
             out["diff_omitted"] = text["omitted"]
+    if text.get("secret_values_changed"):
+        out["secret_values_changed"] = True
     return out
 
 
@@ -566,6 +830,8 @@ def changes_text(diff: Mapping[str, Any]) -> str:
         parts.append(f"changes {entry['service']} ({detail})")
     if diff.get("other"):
         parts.append("changes top-level " + ", ".join(diff["other"]))
+    if diff.get("secret_values_changed"):
+        parts.append("changes secret values (not shown)")
     if not parts:
         if diff.get("note"):
             return str(diff["note"])
