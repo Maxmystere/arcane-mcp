@@ -172,12 +172,16 @@ async def test_prune_system_dry_run_lists_what_would_be_removed(mcp: Any, httpx_
     assert [item["id"] for item in would["images"]["items"]] == ["1" * 12, "3" * 12]
     assert would["images"]["reclaimable_bytes"] == 150_000_000
     # Docker's predefined networks are never pruned.
+    # A minimum: the networks (images, volumes) of the two stopped containers go in the same run.
     assert would["networks"] == {
         "mode": "unused",
         "count": 1,
+        "count_is_minimum": True,
         "items": [{"id": "c" * 12, "name": "old_default", "driver": "bridge"}],
-        "summary": "1 (old_default)",
+        "summary": "1+ (old_default)",
     }
+    assert would["images"]["count_is_minimum"] is True and "count_is_minimum" not in would["containers"]
+    assert any("removes the stopped containers first" in note for note in result["notes"])
     assert result["reclaimable_bytes"] == 4096 + 150_000_000
     assert any("Estimate" in note for note in result["notes"])
     assert "dry_run=false" in result["next_step"]
@@ -294,10 +298,81 @@ async def test_prune_system_proposal_carries_the_preview_and_sends_no_change(mcp
     assert "containers (stopped), images (dangling), networks (unused)" in result["warning"]
     assert result["would_remove"] == {
         "containers": "2 (old-job, never-started), about 4.0 KB",
-        "images": "2 (111111111111, 333333333333), about 143.1 MB",
-        "networks": "1 (old_default)",
+        "images": "2+ (111111111111, 333333333333), about 143.1 MB",
+        "networks": "1+ (old_default)",
     }
+    assert "removes the stopped containers first" in result["warning"]
     assert {method for method, _ in sent(httpx_mock)} == {"GET"}
+
+
+def cascade_state(httpx_mock: Any) -> None:
+    """One exited database container that still holds its named data volume; nothing is unused yet."""
+    stopped = {
+        "id": "a" * 64,
+        "names": ["/db-stopped"],
+        "image": "postgres:16",
+        "state": "exited",
+        "status": "Exited (0) 2 hours ago",
+        "mounts": [
+            {"type": "volume", "name": "pgdata", "destination": "/var/lib/postgresql/data"},
+            {"type": "volume", "name": "e" * 64, "destination": "/tmp/cache"},
+            {"type": "bind", "source": "/srv/conf", "destination": "/conf"},
+        ],
+    }
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        resource = request.url.path.removeprefix("/api/agents/0/")
+        if resource == "system/df":
+            return httpx.Response(200, json={"success": True, "data": {"stoppedContainersBytes": 10, "unusedVolumesBytes": 0}})
+        return httpx.Response(200, json=page([stopped] if resource == "containers" else []))
+
+    httpx_mock.add_callback(answer, method="GET", is_reusable=True)
+
+
+@pytest.mark.asyncio
+async def test_prune_system_names_the_volumes_that_go_with_the_stopped_containers(httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: the approver was told "volumes: 0, about 0 B" while the run deleted a stopped database's data volume.
+
+    Arcane prunes containers first and plans volumes afterwards
+    (``prune/service.go`` ``runSystemPrune``), so a volume that only a stopped
+    container holds is unused by then.  The preview counted ``inUse=false``
+    volumes only and the confirmation did not mention the cascade.
+    """
+    cascade_state(httpx_mock)
+
+    # token mode: the proposal
+    proposal = await call_tool(build_full_server(), "prune_system", volumes="all", images="all", dry_run=False)
+    assert proposal["would_remove"]["volumes"] == (
+        "0+, about 0 B; plus the volumes of the stopped containers unless another container uses them: pgdata, " + "e" * 64
+    )
+    assert proposal["would_remove"]["images"] == "0+" and proposal["would_remove"]["networks"] == "0+"
+    assert "removes the stopped containers first" in proposal["warning"]
+    assert "includes the named data volumes of stopped containers" in proposal["warning"]
+
+    # elicit mode: the text the user reads
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "elicit")
+    user = User("no")
+    async with Client(build_full_server(), elicitation_handler=user) as session:
+        await session.call_tool("prune_system", {"volumes": "all", "images": "all", "dry_run": False})
+    (message,) = user.messages
+    assert "pgdata" in message and "removes the stopped containers first" in message and '"volumes":"0+' in message
+
+    # the dry run: the names, and only the anonymous one in anonymous mode
+    dry = await call_tool(build_full_server(), "prune_system", volumes="anonymous")
+    volumes = dry["would_remove"]["volumes"]
+    assert volumes["count"] == 0 and volumes["count_is_minimum"] is True
+    assert volumes["also_removed_with_their_containers"] == ["e" * 64]
+    assert {request.method for request in httpx_mock.get_requests()} == {"GET"}
+
+
+@pytest.mark.asyncio
+async def test_prune_system_without_stopped_containers_gives_exact_counts(mcp: Any, httpx_mock: Any) -> None:
+    arcane_state(httpx_mock)
+    result = await call_tool(mcp, "prune_system", containers=False)
+    assert (
+        "count_is_minimum" not in result["would_remove"]["networks"] and result["would_remove"]["networks"]["summary"] == "1 (old_default)"
+    )
+    assert not any("stopped containers first" in note for note in result["notes"])
 
 
 @pytest.mark.asyncio
@@ -331,7 +406,7 @@ async def test_prune_system_with_every_category(ops_mcp: Any, httpx_mock: Any) -
     httpx_mock.add_response(url=f"{BASE}/system/prune", method="POST", json={"success": True, "data": {"success": True}})
     proposal = await call_tool(ops_mcp, "prune_system", dry_run=False, images="all", volumes="all", build_cache="all")
     assert "volumes (all)" in proposal["warning"]
-    assert proposal["would_remove"]["volumes"].startswith("2 (pgdata, ")
+    assert proposal["would_remove"]["volumes"].startswith("2+ (pgdata, ")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
 
     assert json.loads(httpx_mock.get_requests()[-1].content) == {

@@ -28,7 +28,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import ToolFailure, agent_path, api_request, try_api_request
-from ..listing import fetch_list, nested, pick, short_id
+from ..listing import clip, fetch_list, nested, pick, short_id
 from ..previews import (
     ANONYMOUS_VOLUME_LABEL,
     ESTIMATE_NOTE,
@@ -49,7 +49,31 @@ from ..safety import preview_wanted, propose_operation, tool
 #: means "not running", which would include paused and restarting containers.
 PRUNABLE_STATES = "exited,created,dead"
 
-_CASCADE = "Images, volumes and networks used only by the listed containers become unused in the same run and are removed too."
+_CASCADE = (
+    "Arcane removes the stopped containers first: images, volumes and networks used only by them become unused in the "
+    "same run and are removed too, so those counts are minimums."
+)
+
+
+def _volumes_of(containers: list[dict[str, Any]], mode: str) -> list[str]:
+    """Names of the volumes the given (stopped) containers mount and that prune mode ``mode`` may delete.
+
+    ``runSystemPrune`` (prune/service.go) prunes containers first and plans the
+    volumes afterwards, so a volume that only a stopped container holds is
+    gone in the same run.  The container list names each mount; whether
+    another container shares the volume is not known here, hence "may".
+    A 64-digit hex name is how Docker names an anonymous volume.
+    """
+    names: list[str] = []
+    for item in containers:
+        for mount in item.get("mounts") or []:
+            name = mount.get("name") if isinstance(mount, dict) and mount.get("type") == "volume" else None
+            if not isinstance(name, str) or not name or name in names:
+                continue
+            anonymous = len(name) == 64 and all(char in "0123456789abcdef" for char in name)
+            if mode == "all" or anonymous:
+                names.append(name)
+    return names
 
 
 def _container_row(item: dict[str, Any]) -> dict[str, Any]:
@@ -85,6 +109,7 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
     sizes = sizes if isinstance(sizes, dict) else {}
     would: dict[str, Any] = {}
     notes: list[str] = []
+    stopped: list[dict[str, Any]] = []
     if usage_failure is not None:
         notes.append(f"Sizes are incomplete: {usage_failure.message}")
 
@@ -92,10 +117,9 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
         # Docker's prune does not know Arcane's "hidden" / "internal" marks: list those too.
         params = {"status": PRUNABLE_STATES, "includeInternal": True, "includeHidden": True}
         found, more = await scan(agent_path(env_id, "containers"), params, agent_token)
+        stopped = found
         rows = [_container_row(item) for item in found]
         would["containers"] = category(rows, incomplete=more, size=byte_count(sizes.get("stoppedContainersBytes")), mode="stopped")
-        if rows:
-            notes.append(_CASCADE)
 
     if "images" in body:
         mode = body["images"]["mode"]
@@ -106,7 +130,7 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
         else:
             # No server-side total for dangling images only: the sum of their sizes, shared layers counted in full.
             size = sum(byte_count(item.get("size")) or 0 for item in unused)
-        would["images"] = category([_image_row(item) for item in unused], incomplete=more, size=size, mode=mode)
+        would["images"] = category([_image_row(item) for item in unused], incomplete=more or bool(stopped), size=size, mode=mode)
 
     if "volumes" in body:
         mode = body["volumes"]["mode"]
@@ -117,7 +141,16 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
         else:
             known = [value for value in (byte_count(item.get("size")) for item in found) if value is not None]
             size = sum(known) if known else None
-        would["volumes"] = category([pick(item, "name", "driver", "size") for item in found], incomplete=more, size=size, mode=mode)
+        would["volumes"] = category(
+            [pick(item, "name", "driver", "size") for item in found], incomplete=more or bool(stopped), size=size, mode=mode
+        )
+        listed = {item.get("name") for item in found}
+        at_risk = [name for name in _volumes_of(stopped, mode) if name not in listed]
+        if at_risk:
+            # Not counted above (they are in use by a stopped container right now), but deleted in the same run.
+            would["volumes"]["also_removed_with_their_containers"] = [clip(name, 80) for name in at_risk[:PREVIEW_ITEMS]]
+            if len(at_risk) > PREVIEW_ITEMS:
+                would["volumes"]["also_removed_omitted"] = len(at_risk) - PREVIEW_ITEMS
 
     if "networks" in body:
         found, more = await scan(agent_path(env_id, "networks"), {"inUse": "false"}, agent_token)
@@ -126,10 +159,19 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
             for item in found
             if not is_predefined_network(item)
         ]
-        would["networks"] = category(rows, incomplete=more, mode="unused")
+        would["networks"] = category(rows, incomplete=more or bool(stopped), mode="unused")
 
     for name, entry in would.items():
         entry["summary"] = one_line(entry, label="tags" if name == "images" else "name")
+        also = entry.get("also_removed_with_their_containers")
+        if also:
+            more_names = ", ..." if len(also) > 3 or entry.get("also_removed_omitted") else ""
+            entry["summary"] += (
+                f"; plus the volumes of the stopped containers unless another container uses them: {', '.join(also[:3])}{more_names}"
+            )
+    cascade = bool(stopped) and any(kind in would for kind in ("images", "volumes", "networks"))
+    if cascade:
+        notes.append(_CASCADE)
 
     if "buildCache" in body:
         size = byte_count(sizes.get("buildCacheBytes"))
@@ -147,6 +189,7 @@ async def _prune_preview(body: dict[str, dict[str, str]], env_id: str, agent_tok
         preview["reclaimable_bytes"] = sum(known_sizes)
         preview["reclaimable"] = human_size(sum(known_sizes))
     preview["notes"] = [ESTIMATE_NOTE, *notes]
+    preview["cascade"] = cascade
     return preview
 
 
@@ -231,6 +274,7 @@ def register(mcp: FastMCP) -> None:
         target = f"system:{env_id}"
         if dry_run:
             preview = await _prune_preview(body, env_id, agent_token)
+            preview.pop("cascade")
             return {
                 "dry_run": True,
                 "action": "prune_system",
@@ -239,11 +283,16 @@ def register(mcp: FastMCP) -> None:
                 "next_step": "Nothing was removed. Call again with dry_run=false and the same arguments to prune.",
             }
         extra: dict[str, Any] = {}
+        cascade = ""
         if preview_wanted():  # whoever approves sees one line per category
             preview = await _prune_preview(body, env_id, agent_token)
             extra = {"would_remove": {name: entry["summary"] for name, entry in preview["would_remove"].items()}}
             if "reclaimable" in preview:
                 extra["reclaimable"] = preview["reclaimable"]
+            if preview["cascade"]:
+                cascade = f" {_CASCADE}"
+                if body.get("volumes", {}).get("mode") == "all":
+                    cascade += " With volumes=all that includes the named data volumes of stopped containers."
         selected = ", ".join(f"{name} ({options['mode']})" for name, options in body.items())
         return await propose_operation(
             action="prune_system",
@@ -253,7 +302,7 @@ def register(mcp: FastMCP) -> None:
             body=body,
             env_id=env_id,
             agent_token=agent_token,
-            warning=f"Destructive: permanently removes unused Docker resources in environment {env_id}: {selected}. "
+            warning=f"Destructive: permanently removes unused Docker resources in environment {env_id}: {selected}.{cascade} "
             "Runs in the background; the outcome is in the activity the result names.",
             extra=extra,
         )
