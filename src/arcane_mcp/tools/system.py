@@ -6,25 +6,22 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from ..client import agent_path, api_request, handle_api_errors
-from ..safety import propose_operation
+from ..client import agent_path, api_request
+from ..safety import propose_operation, tool
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_docker_info(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get Docker system information for the given environment."""
         return await api_request("GET", agent_path(env_id, "system", "docker", "info"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_docker_version(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get Docker version for the given environment."""
         return await api_request("GET", agent_path(env_id, "version"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def prune_system(
         containers: bool = True,
         images: bool = True,
@@ -64,8 +61,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_system_health(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get system health metrics for the given environment."""
         # v3 serves HEAD only on this route (GET 404s) and HEAD has no body,
@@ -78,14 +74,12 @@ def register(mcp: FastMCP) -> None:
             "headers": dict(resp.headers),
         }
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def check_system_upgrade(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Check if a system upgrade is available for the given environment."""
         return await api_request("GET", agent_path(env_id, "system", "upgrade", "check"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def trigger_upgrade(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Trigger a system upgrade for the given environment."""
         # v3 moved system upgrade onto the job system: POST /system/upgrade/jobs
@@ -101,8 +95,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def start_all_containers(
         env_id: str = "0",
         agent_token: str | None = None,
@@ -118,8 +111,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def start_stopped_containers(
         env_id: str = "0",
         agent_token: str | None = None,
@@ -135,8 +127,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def stop_all_containers(
         env_id: str = "0",
         agent_token: str | None = None,

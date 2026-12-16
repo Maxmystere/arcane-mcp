@@ -50,8 +50,6 @@ from tests.spec_utils import ArcaneSpec, load_spec
 
 #: Dummy values that cannot be derived from the schema alone.
 ARG_OVERRIDES: dict[str, dict[str, Any]] = {
-    # ToolClass(classification) raises on anything but an enum value.
-    "classify_tool": {"classification": "read"},
     # `project` is sent as the compose label filter, so it cannot be combined with `label`.
     "list_containers": {"label": None},
     # `since` must parse as a timestamp and only works with the newest-first order.
@@ -65,7 +63,6 @@ NO_REQUEST_TOOLS: dict[str, str] = {
     "confirm_operation": "executes a stored operation; with an unknown token it sends nothing",
     "get_operation_status": "reads the in-memory token store",
     "read_audit_log": "reads the local audit log file",
-    "classify_tool": "pure lookup in a local table (slated for removal, review finding 12)",
     # Stubs that only return 'not supported' (review finding 13).
     "exec_in_container": "stub: exec is websocket-only in Arcane (/agents/{id}/ws/containers/{containerId}/terminal, not in the spec)",
     "get_container_logs": "stub: v3.1.1 has GET .../containers/{containerId}/logs/download (whole log, no tail param) — Phase 6",

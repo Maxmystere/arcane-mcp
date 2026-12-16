@@ -6,9 +6,9 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from ..client import agent_path, api_request, handle_api_errors, try_api_request
+from ..client import agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, MAX_LIMIT, Detail, Limit, Start, clip, fetch_list, pick, short_id
-from ..safety import propose_operation
+from ..safety import propose_operation, tool
 
 #: ID of the scheduler job that runs the automatic updater
 #: (``backend/internal/scheduler/auto_update_job.go``).
@@ -81,8 +81,7 @@ def _first_entries(value: Any, count: int = MAX_VERSION_ENTRIES) -> Any:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def run_updater(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Run the updater to apply pending container updates. Requires confirmation via confirmation_token."""
         return await propose_operation(
@@ -94,8 +93,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_updater_status(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get what the updater is updating right now, plus the auto-update schedule (cron, next and last run).
 
@@ -132,8 +130,7 @@ def register(mcp: FastMCP) -> None:
         result["schedule_note"] = " ".join(notes)
         return result
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_updater_history(
         env_id: str = "0",
         limit: Limit = DEFAULT_LIMIT,

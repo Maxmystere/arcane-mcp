@@ -25,9 +25,9 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request, handle_api_errors
+from ..client import agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
-from ..safety import ToolClass, propose_operation
+from ..safety import propose_operation, sensitive_result, tool
 
 _WORKSPACE_WRITE_REASON = (
     "Arcane v3 removed the volume file-browser write routes. Creating, uploading and "
@@ -95,8 +95,7 @@ def _unsupported_workspace_write(action: str, target: str, alternative: str) -> 
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_volumes(
         env_id: str = "0",
         search: Annotated[str | None, Field(description="Substring of the name, driver, mountpoint or scope.")] = None,
@@ -135,8 +134,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def create_volume(
         name: str,
         driver: str = "local",
@@ -151,14 +149,12 @@ def register(mcp: FastMCP) -> None:
             body["labels"] = parsed_labels
         return await api_request("POST", agent_path(env_id, "volumes"), json=body, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def inspect_volume(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Inspect a volume by name."""
         return await api_request("GET", agent_path(env_id, "volumes", name), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def remove_volume(
         name: str,
         force: bool = False,
@@ -176,8 +172,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def prune_volumes(env_id: str = "0", agent_token: str | None = None, dry_run: bool = True) -> Any:
         """Prune unused Docker volumes. Destructive; use dry_run=False and confirm to execute."""
         if dry_run:
@@ -198,14 +193,12 @@ def register(mcp: FastMCP) -> None:
 
     # ── Volume counts & sizes ──────────────────────────────────────────────
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_volume_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get volume counts (in use vs total) for the given environment."""
         return await api_request("GET", agent_path(env_id, "volumes", "counts"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_volume_sizes(
         env_id: str = "0",
         limit: Limit = DEFAULT_LIMIT,
@@ -227,16 +220,14 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_volume_usage(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get disk usage for a specific volume."""
         return await api_request("GET", agent_path(env_id, "volumes", name, "usage"), agent_token=agent_token)
 
     # ── Volume backups ─────────────────────────────────────────────────────
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_volume_backups(
         name: Annotated[str, Field(description="Volume name.")],
         env_id: str = "0",
@@ -271,14 +262,12 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def create_volume_backup(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Create a new backup of a volume. Streams progress; returns the collected log."""
         return await api_request("POST", agent_path(env_id, "volumes", name, "backups"), stream=True, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def restore_volume_backup(
         volume_name: str,
         backup_id: str,
@@ -296,8 +285,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def delete_volume_backup(
         backup_id: str,
         env_id: str = "0",
@@ -313,16 +301,14 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def download_volume_backup(backup_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Download a volume backup."""
         return await api_request("GET", agent_path(env_id, "volumes", "backups", backup_id, "download"), agent_token=agent_token)
 
     # ── Volume workspace (read side of the v2 file browser) ────────────────
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def browse_volume(
         name: str,
         path: str = "/",
@@ -337,8 +323,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def read_volume_file(
         name: str,
         path: str,
@@ -352,13 +337,9 @@ def register(mcp: FastMCP) -> None:
             params={"relativePath": path},
             agent_token=agent_token,
         )
-        return {
-            "classification": ToolClass.CREDENTIAL_SENSITIVE,
-            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-            "data": result,
-        }
+        return sensitive_result(result)
 
-    @mcp.tool()
+    @tool(mcp)
     async def create_volume_directory(
         name: str,
         path: str,
@@ -375,7 +356,7 @@ def register(mcp: FastMCP) -> None:
             ),
         )
 
-    @mcp.tool()
+    @tool(mcp)
     async def upload_to_volume(
         name: str,
         path: str,
@@ -393,7 +374,7 @@ def register(mcp: FastMCP) -> None:
             ),
         )
 
-    @mcp.tool()
+    @tool(mcp)
     async def delete_volume_file(
         name: str,
         path: str,

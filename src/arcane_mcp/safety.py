@@ -11,31 +11,275 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
-from typing import Any
+from enum import StrEnum
+from typing import Any, ParamSpec
+
+from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+from .client import handle_api_errors
 
 logger = logging.getLogger(__name__)
 
 _TOKEN_TTL = 120  # seconds before a token expires
 _POLICY_VERSION = "1.0.0"  # bumped when safety semantics change
 
-# ── Tool Classification ──
+# ── Tool classification: the one table ──
 
 
-class ToolClass(str, Enum):  # noqa: UP042 — StrEnum would change str(member)
+class ToolClass(StrEnum):
+    """What a tool does to the Arcane side.
+
+    ``READ`` changes nothing (GET / HEAD requests and local helpers only);
+    ``WRITE`` changes state without deleting anything (start, stop, create,
+    pull, settings); ``DESTRUCTIVE`` removes or replaces something that the
+    API cannot bring back (containers, volumes, images, records, a running
+    deployment).
+    """
+
     READ = "read"
-    REVERSIBLE_WRITE = "reversible_write"
-    DESTRUCTIVE_WRITE = "destructive_write"
-    CREDENTIAL_SENSITIVE = "credential_sensitive"
+    WRITE = "write"
+    DESTRUCTIVE = "destructive"
 
 
-CLASSIFICATION_LABELS = {
-    ToolClass.READ: "Read-only — no side effects",
-    ToolClass.REVERSIBLE_WRITE: "Reversible write — start/stop/restart",
-    ToolClass.DESTRUCTIVE_WRITE: "Destructive — requires two-step confirmation",
-    ToolClass.CREDENTIAL_SENSITIVE: "Credential/secret-bearing — log separate from config",
+@dataclass(frozen=True)
+class ToolSpec:
+    """One row of :data:`TOOLS`."""
+
+    cls: ToolClass
+    title: str
+    #: Repeating the call with the same arguments changes nothing further.
+    idempotent: bool = False
+    #: The tool must go through :func:`propose_operation` (confirmation + audit).
+    gated: bool = False
+
+
+def _read(title: str) -> ToolSpec:
+    return ToolSpec(ToolClass.READ, title, idempotent=True)
+
+
+def _write(title: str, *, idempotent: bool = False, gated: bool = False) -> ToolSpec:
+    return ToolSpec(ToolClass.WRITE, title, idempotent=idempotent, gated=gated)
+
+
+def _destructive(title: str, *, idempotent: bool = False, gated: bool = True) -> ToolSpec:
+    return ToolSpec(ToolClass.DESTRUCTIVE, title, idempotent=idempotent, gated=gated)
+
+
+#: Every tool this server can register, by name.  The single source for MCP
+#: annotations, titles, and "does this tool need confirmation".  A tool that is
+#: not listed here cannot be registered (:func:`tool` raises), and
+#: ``tests/test_classification.py`` checks each row against what the tool
+#: really sends.
+TOOLS: dict[str, ToolSpec] = {
+    # activities / events
+    "list_activities": _read("List activities"),
+    "get_activity": _read("Get activity log"),
+    "cancel_activity": _write("Cancel activity", idempotent=True),
+    "clear_activity_history": _destructive("Clear activity history", idempotent=True),
+    "list_events": _read("List events"),
+    "get_environment_events": _read("List environment events"),
+    "delete_event": _destructive("Delete event", idempotent=True),
+    # containers
+    "list_containers": _read("List containers"),
+    "inspect_container": _read("Inspect container"),
+    "get_container_counts": _read("Count containers"),
+    "get_container_logs": _read("Get container logs"),
+    "get_container_stats": _read("Get container stats"),
+    "create_container": _write("Create container"),
+    "start_container": _write("Start container", idempotent=True),
+    "stop_container": _write("Stop container", idempotent=True),
+    "restart_container": _write("Restart container"),
+    "pause_container": _write("Pause container", idempotent=True),
+    "unpause_container": _write("Unpause container", idempotent=True),
+    "commit_container": _write("Commit container to image"),
+    "set_container_auto_update": _write("Set container auto-update", idempotent=True),
+    "exec_in_container": _write("Exec in container"),
+    "kill_container": _destructive("Kill container"),
+    "remove_container": _destructive("Remove container", idempotent=True),
+    "redeploy_container": _destructive("Redeploy container"),
+    "update_container": _destructive("Update container image"),
+    # environments
+    "list_environments": _read("List environments"),
+    "get_environment": _read("Get environment"),
+    "create_environment": _write("Create environment"),
+    "update_environment": _write("Update environment", idempotent=True),
+    "remove_environment": _destructive("Remove environment", idempotent=True),
+    # images
+    "list_images": _read("List images"),
+    "inspect_image": _read("Inspect image"),
+    "get_image_counts": _read("Count images"),
+    "search_images": _read("Search images"),
+    "get_image_history": _read("Get image history"),
+    "get_image_export": _read("Export image"),
+    "get_image_attestations": _read("Get image attestations"),
+    "get_image_vulnerabilities": _read("List image vulnerabilities"),
+    "get_vulnerability_summary": _read("Get image vulnerability summary"),
+    "check_image_update": _read("Check image update"),
+    "get_image_update_summary": _read("Get image update summary"),
+    "check_all_image_updates": _write("Check all image updates", idempotent=True),
+    "scan_image_vulnerabilities": _write("Scan image for vulnerabilities"),
+    "pull_image": _write("Pull image"),
+    "build_image": _write("Build image"),
+    "tag_image": _write("Tag image", idempotent=True),
+    "upload_image": _write("Upload image"),
+    "remove_image": _destructive("Remove image", idempotent=True),
+    "prune_images": _destructive("Prune images"),
+    # networks
+    "list_networks": _read("List networks"),
+    "inspect_network": _read("Inspect network"),
+    "get_network_counts": _read("Count networks"),
+    "get_network_topology": _read("Get network topology"),
+    "create_network": _write("Create network"),
+    "connect_container_to_network": _write("Connect container to network", idempotent=True),
+    "disconnect_container_from_network": _write("Disconnect container from network", idempotent=True),
+    "remove_network": _destructive("Remove network", idempotent=True),
+    "prune_networks": _destructive("Prune networks"),
+    # ports
+    "list_ports": _read("List published ports"),
+    # projects
+    "list_projects": _read("List projects"),
+    "find_project": _read("Find project"),
+    "projects_with_updates": _read("List projects with updates"),
+    "get_project": _read("Get project"),
+    "get_project_counts": _read("Count projects"),
+    "get_project_compose": _read("Get project compose file"),
+    "get_project_file": _read("Get project file"),
+    "get_project_runtime": _read("Get project runtime state"),
+    "pull_project_images": _write("Pull project images"),
+    "build_project": _write("Build project images"),
+    "archive_project": _write("Archive project", idempotent=True),
+    "unarchive_project": _write("Unarchive project", idempotent=True),
+    "restart_project": _write("Restart project", gated=True),
+    "deploy_project": _destructive("Deploy new project"),
+    "update_project": _destructive("Update project compose", idempotent=True),
+    "update_project_images": _destructive("Update project images"),
+    "update_project_services": _destructive("Update project services to new tags"),
+    "redeploy_project": _destructive("Redeploy project"),
+    "project_down": _destructive("Take project down", idempotent=True),
+    "remove_project": _destructive("Remove project", idempotent=True),
+    # registries
+    "list_registries": _read("List registries"),
+    "get_registry": _read("Get registry"),
+    "create_registry": _write("Create registry"),
+    "update_registry": _write("Update registry", idempotent=True),
+    "test_registry": _write("Test registry credentials", idempotent=True),
+    "delete_registry": _destructive("Delete registry", idempotent=True),
+    # system
+    "get_docker_info": _read("Get Docker info"),
+    "get_docker_version": _read("Get Arcane version"),
+    "get_system_health": _read("Check system health"),
+    "check_system_upgrade": _read("Check for Arcane upgrade"),
+    "start_all_containers": _write("Start all containers", idempotent=True, gated=True),
+    "start_stopped_containers": _write("Start stopped containers", idempotent=True, gated=True),
+    "stop_all_containers": _destructive("Stop all containers", idempotent=True),
+    "prune_system": _destructive("Prune system"),
+    "trigger_upgrade": _destructive("Upgrade Arcane"),
+    # updater
+    "get_updater_status": _read("Get updater status"),
+    "get_updater_history": _read("List updater history"),
+    "run_updater": _destructive("Run updater"),
+    # volumes
+    "list_volumes": _read("List volumes"),
+    "inspect_volume": _read("Inspect volume"),
+    "get_volume_counts": _read("Count volumes"),
+    "get_volume_sizes": _read("List volume sizes"),
+    "get_volume_usage": _read("Get volume usage"),
+    "list_volume_backups": _read("List volume backups"),
+    "download_volume_backup": _read("Download volume backup"),
+    "browse_volume": _read("Browse volume"),
+    "read_volume_file": _read("Read volume file"),
+    "create_volume": _write("Create volume"),
+    "create_volume_backup": _write("Create volume backup"),
+    "create_volume_directory": _write("Create volume directory"),
+    "upload_to_volume": _write("Upload to volume"),
+    "delete_volume_file": _destructive("Delete volume file", idempotent=True),
+    "delete_volume_backup": _destructive("Delete volume backup", idempotent=True),
+    "restore_volume_backup": _destructive("Restore volume backup"),
+    "remove_volume": _destructive("Remove volume", idempotent=True),
+    "prune_volumes": _destructive("Prune volumes"),
+    # vulnerabilities
+    "get_vulnerability_summary_all": _read("Get vulnerability summary"),
+    "list_all_vulnerabilities": _read("List all vulnerabilities"),
+    "list_ignored_vulnerabilities": _read("List ignored vulnerabilities"),
+    "get_scanner_status": _read("Get scanner status"),
+    "ignore_vulnerability": _write("Ignore vulnerability"),
+    "unignore_vulnerability": _destructive("Remove vulnerability ignore", idempotent=True),
+    # webhooks
+    "list_webhooks": _read("List webhooks"),
+    "create_webhook": _write("Create webhook"),
+    "update_webhook": _write("Update webhook", idempotent=True),
+    "trigger_webhook": _write("Trigger webhook"),
+    "delete_webhook": _destructive("Delete webhook", idempotent=True),
+    # local helpers (no Arcane request of their own)
+    "read_audit_log": _read("Read audit log"),
+    "get_operation_status": _read("Check confirmation token"),
+    # Runs whatever was proposed, so it is annotated like the worst of them;
+    # it *is* the confirmation step and therefore not gated itself.
+    "confirm_operation": _destructive("Confirm proposed operation", gated=False),
 }
+
+
+def tool_spec(name: str) -> ToolSpec:
+    """The :data:`TOOLS` row for ``name``; ``KeyError`` with instructions when there is none."""
+    try:
+        return TOOLS[name]
+    except KeyError:
+        raise KeyError(f"Tool {name!r} has no entry in arcane_mcp.safety.TOOLS; classify it there before registering it.") from None
+
+
+def annotations_for(spec: ToolSpec) -> ToolAnnotations:
+    """MCP annotations for one table row: all four hints, always explicit.
+
+    MCP's defaults for an unset hint are ``destructiveHint=true`` and
+    ``openWorldHint=true``, and clients differ in how they read "unset", so
+    nothing is left unset.  ``openWorldHint`` is false for every tool: the
+    server only ever talks to the configured Arcane instance.  The title is
+    set on the tool itself (``Tool.title``), not repeated in the annotations.
+    """
+    return ToolAnnotations(
+        readOnlyHint=spec.cls is ToolClass.READ,
+        destructiveHint=spec.cls is ToolClass.DESTRUCTIVE,
+        idempotentHint=spec.idempotent,
+        openWorldHint=False,
+    )
+
+
+_P = ParamSpec("_P")
+
+
+def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, Awaitable[Any]]]:
+    """Register a tool function on ``mcp`` — the only way a tool module registers one.
+
+    ``@tool(mcp)`` replaces ``@mcp.tool()`` + ``@handle_api_errors``::
+
+        @tool(mcp)
+        async def get_project(project: str, env_id: str = "0") -> Any:
+            ...
+
+    The function's name is looked up in :data:`TOOLS` (no row, no tool), which
+    supplies the title and the MCP annotations; errors and the response budget
+    are handled by :func:`arcane_mcp.client.handle_api_errors`.
+    """
+
+    def decorate(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
+        spec = tool_spec(fn.__name__)
+        wrapped = handle_api_errors(fn)
+        mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
+        return wrapped
+
+    return decorate
+
+
+SENSITIVE_WARNING = "This response may contain sensitive data (env vars, secrets, config). Handle with care."
+
+
+def sensitive_result(data: Any) -> dict[str, Any]:
+    """Wrap a result that can contain secrets (inspect output, compose files) with a warning for the model."""
+    return {"classification": "credential_sensitive", "warning": SENSITIVE_WARNING, "data": data}
+
 
 # ── Operation Hash ──
 
@@ -174,7 +418,7 @@ class TokenStore:
         params: dict[str, Any] | None = None,
         env_id: str | None = "0",
         agent_token: str | None = None,
-        classification: str = ToolClass.DESTRUCTIVE_WRITE,
+        classification: str = ToolClass.DESTRUCTIVE,
         resource_hash: str | None = None,
         encoding: str = "json",
         executor: str | None = None,
@@ -307,7 +551,6 @@ async def propose_operation(
     env_id: str | None = "0",
     agent_token: str | None = None,
     encoding: str = "json",
-    classification: str = ToolClass.DESTRUCTIVE_WRITE,
     warning: str = DEFAULT_CONFIRM_WARNING,
     extra: dict[str, Any] | None = None,
     executor: str | None = None,
@@ -360,6 +603,7 @@ async def propose_operation(
     (elicitation) is asynchronous, and making every call site ``await`` now
     means the confirmation mode can change here without touching the tools.
     """
+    classification = TOOLS[action].cls.value if action in TOOLS else ToolClass.DESTRUCTIVE.value
     if executor is not None and get_executor(executor) is None:
         raise ValueError(f"No executor named {executor!r} is registered.")
     token = get_token_store().create(
@@ -413,7 +657,7 @@ class AuditLog:
         target: str,
         env_id: str = "0",
         agent_token: str | None = None,
-        classification: str = ToolClass.DESTRUCTIVE_WRITE,
+        classification: str = ToolClass.DESTRUCTIVE,
         operation_hash: str = "",
         resource_hash: str | None = None,
         details: dict[str, Any] | None = None,

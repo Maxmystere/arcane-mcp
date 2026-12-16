@@ -657,7 +657,7 @@ async def test_proposal_shapes_are_unchanged(mcp: Any, httpx_mock: Any) -> None:
     plain = await call_tool(mcp, "project_down", project=P1)
     assert set(plain) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
     assert plain["warning"] == "Destructive operation. Call confirm_operation(token=...) to proceed."
-    assert plain["classification"] == "destructive_write"
+    assert plain["classification"] == "destructive"
 
     for result in (
         await call_tool(mcp, "deploy_project", compose_content=COMPOSE, project_name="demo"),

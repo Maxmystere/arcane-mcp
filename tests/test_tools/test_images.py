@@ -98,7 +98,7 @@ async def test_remove_image_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     result = await call_tool(mcp, "remove_image", image_id="img1")
     assert result["action"] == "remove_image"
     assert result["target"] == "img1"
-    assert result["classification"] == "destructive_write"
+    assert result["classification"] == "destructive"
     assert result["confirmation_token"]
     assert result["operation_hash"]
     assert "warning" in result

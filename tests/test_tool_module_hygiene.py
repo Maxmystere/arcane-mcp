@@ -6,16 +6,19 @@ source (no import side effects) so the old patterns cannot creep back in:
 
 * no ``httpx`` / ``require_client`` / ``get_client`` in a tool module — only
   ``client.api_request`` talks to the HTTP client;
-* no ``raise_for_status`` and no ``try`` block (``@handle_api_errors`` does it);
+* no ``raise_for_status`` and no ``try`` block (``@tool(mcp)`` does it);
 * every path handed to ``api_request`` / ``fetch_list`` / ``propose_operation``
   is built by ``agent_path`` / ``agent_collection_path`` / ``api_path``, and
   no argument of those builders is an f-string, a concatenation or a
   pre-joined ``"a/b"`` literal;
 * confirmation tokens are only created in ``safety.propose_operation``;
-* every tool that uses a helper carries ``@handle_api_errors`` directly under
-  ``@mcp.tool()``.
+* tools are registered with ``@tool(mcp)`` (``arcane_mcp.safety.tool``) and
+  nothing else: it looks the function up in the classification table, sets
+  the title and MCP annotations and applies ``handle_api_errors``.  A raw
+  ``@mcp.tool()`` would register a tool without annotations — in every module,
+  ``operations.py`` included.
 
-``operations.py`` is the one documented exception (see :data:`EXEMPT`).
+``operations.py`` is the one documented exception to the other rules (see :data:`EXEMPT`).
 """
 
 from __future__ import annotations
@@ -37,7 +40,8 @@ TOOLS_DIR = Path(__file__).resolve().parents[1] / "src" / "arcane_mcp" / "tools"
 #: ``client.error_result``) and reads the token store directly.
 EXEMPT = {"operations.py"}
 
-MODULES = sorted(p for p in TOOLS_DIR.glob("*.py") if p.name != "__init__.py" and p.name not in EXEMPT)
+ALL_MODULES = sorted(p for p in TOOLS_DIR.glob("*.py") if p.name != "__init__.py")
+MODULES = [p for p in ALL_MODULES if p.name not in EXEMPT]
 PATH_BUILDERS = {"agent_path", "agent_collection_path", "api_path"}
 #: Helpers whose second positional argument is the request path ...
 PATH_SECOND = {"api_request", "try_api_request"}
@@ -78,6 +82,21 @@ def _is_builder_call(node: ast.AST) -> bool:
     return _called_name(node) in PATH_BUILDERS
 
 
+def _registration_problems(tree: ast.AST) -> list[str]:
+    """Tools must be registered with ``@tool(mcp)`` as their only decorator."""
+    problems: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "tool" and isinstance(node.value, ast.Name) and node.value.id == "mcp":
+            problems.append(f"line {node.lineno}: mcp.tool registers a tool without annotations (use @tool(mcp))")
+        elif isinstance(node, (ast.Name, ast.alias)) and (node.id if isinstance(node, ast.Name) else node.name) == "handle_api_errors":
+            problems.append(f"line {getattr(node, 'lineno', 0)}: handle_api_errors is applied by @tool(mcp); do not use it directly")
+        elif isinstance(node, ast.AsyncFunctionDef):
+            decorators = [ast.unparse(d) for d in node.decorator_list]
+            if "tool(mcp)" in decorators and decorators != ["tool(mcp)"]:
+                problems.append(f"tool {node.name}: @tool(mcp) must be the only decorator, got {decorators}")
+    return problems
+
+
 def _problems(source: str) -> list[str]:
     tree = ast.parse(source)
     problems: list[str] = []
@@ -96,7 +115,7 @@ def _problems(source: str) -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Try):
-            problems.append(f"line {node.lineno}: try block (use @handle_api_errors)")
+            problems.append(f"line {node.lineno}: try block (@tool(mcp) handles errors)")
         elif isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
             problems.append(f"line {node.lineno}: uses {node.id}")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_NAMES:
@@ -126,19 +145,22 @@ def _problems(source: str) -> list[str]:
                         problems.append(f"line {node.lineno}: propose_operation() takes endpoint= or executor=, not both")
                 elif endpoint is None or not is_built_path(endpoint):
                     problems.append(f"line {node.lineno}: propose_operation(endpoint=) does not come from a path builder")
-        elif isinstance(node, ast.AsyncFunctionDef):
-            decorators = [ast.unparse(d) for d in node.decorator_list]
-            if not any(d.startswith("mcp.tool") for d in decorators):
-                continue
-            uses_helper = any(_called_name(inner) in HELPERS for inner in ast.walk(node))
-            if uses_helper and decorators[:2] != [decorators[0], "handle_api_errors"]:
-                problems.append(f"tool {node.name}: @handle_api_errors must sit directly under @mcp.tool()")
+    problems.extend(_registration_problems(tree))
     return problems
 
 
 @pytest.mark.parametrize("module_path", MODULES, ids=lambda p: p.name)
 def test_tool_module_uses_only_the_shared_helpers(module_path: Path) -> None:
     assert _problems(module_path.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("module_path", ALL_MODULES, ids=lambda p: p.name)
+def test_every_tool_is_registered_through_the_classification_table(module_path: Path) -> None:
+    """No module — ``operations.py`` included — may register a tool that bypasses ``safety.TOOLS``."""
+    tree = ast.parse(module_path.read_text(encoding="utf-8"))
+    assert _registration_problems(tree) == []
+    registered = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.decorator_list]
+    assert registered, f"{module_path.name} registers no tool"
 
 
 def test_all_tool_modules_are_checked() -> None:
@@ -157,13 +179,14 @@ def test_all_tool_modules_are_checked() -> None:
         ('async def f(c):\n    return await fetch_list(f"/api/agents/0/projects/{c}")\n', "path builder"),
         ('async def f(c):\n    return await try_api_request("GET", "/api/agents/0/jobs")\n', "path builder"),
         ('async def f(c):\n    return await propose_operation(target=c, executor="x", endpoint=agent_path("0", c))\n', "not both"),
-        ('@mcp.tool()\nasync def f(c):\n    return await fetch_list(agent_path("0", "projects"))\n', "handle_api_errors"),
-        ("@mcp.tool()\nasync def f(c):\n    return await resolve_project(c)\n", "handle_api_errors"),
+        ('@mcp.tool()\nasync def f(c):\n    return await fetch_list(agent_path("0", "projects"))\n', "without annotations"),
+        ("@mcp.tool(title='x')\nasync def f(c):\n    return await resolve_project(c)\n", "without annotations"),
+        ("@tool(mcp)\n@handle_api_errors\nasync def f(c):\n    return await resolve_project(c)\n", "only decorator"),
+        ("from ..client import handle_api_errors\n", "applied by @tool(mcp)"),
         ("async def f(resp):\n    resp.raise_for_status()\n", "raise_for_status"),
         ("async def f():\n    try:\n        pass\n    except Exception:\n        pass\n", "try block"),
         ("async def f():\n    return get_token_store().create(action='a')\n", "get_token_store"),
         ("import httpx\n", "httpx"),
-        ('@mcp.tool()\nasync def f(c):\n    return await api_request("GET", agent_path("0", c))\n', "handle_api_errors"),
     ],
 )
 def test_checker_flags_the_old_patterns(snippet: str, expected: str) -> None:
@@ -174,8 +197,7 @@ def test_checker_flags_the_old_patterns(snippet: str, expected: str) -> None:
 
 def test_checker_accepts_the_new_pattern() -> None:
     good = (
-        "@mcp.tool()\n"
-        "@handle_api_errors\n"
+        "@tool(mcp)\n"
         "async def f(c, env_id='0'):\n"
         "    path = agent_path(env_id, 'containers', c)\n"
         "    await api_request('GET', path)\n"
@@ -183,8 +205,7 @@ def test_checker_accepts_the_new_pattern() -> None:
     )
     assert _problems(good) == []
     listing = (
-        "@mcp.tool()\n"
-        "@handle_api_errors\n"
+        "@tool(mcp)\n"
         "async def f(c, env_id='0'):\n"
         "    ref = await resolve_project(c, env_id)\n"
         "    await try_api_request('GET', agent_path(env_id, 'jobs'))\n"
@@ -200,6 +221,6 @@ def test_conftest_fixture_registers_every_resource_tool() -> None:
     for module in RESOURCE_MODULES:
         module.register(server)
     registered = {tool.name for tool in asyncio.run(server.list_tools())}
-    operations_tools = {"confirm_operation", "read_audit_log", "get_operation_status", "classify_tool"}
+    operations_tools = {"confirm_operation", "read_audit_log", "get_operation_status"}
     assert registered == set(TOOL_SCHEMAS) - operations_tools
     assert operations_tools <= set(TOOL_SCHEMAS)

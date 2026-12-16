@@ -200,7 +200,7 @@ async def test_remove_environment_needs_confirm(mcp: Any, httpx_mock: Any) -> No
     result = await call_tool(mcp, "remove_environment", env_id="0")
     assert result["action"] == "remove_environment"
     assert result["target"] == "0"
-    assert result["classification"] == "destructive_write"
+    assert result["classification"] == "destructive"
     assert result["confirmation_token"]
     assert result["operation_hash"]
     assert "warning" in result

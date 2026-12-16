@@ -17,9 +17,9 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from ..client import agent_path, api_request, handle_api_errors
+from ..client import agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Start, fetch_list, pick
-from ..safety import propose_operation
+from ..safety import propose_operation, tool
 
 #: Fields dropped from listed webhooks even with ``detail=True``.  v3.1.1's list
 #: returns none of them (only ``tokenPrefix``, a masked prefix shown for
@@ -46,7 +46,7 @@ def _without_secrets(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @tool(mcp)
     async def trigger_webhook(token: str, action: str) -> Any:
         """Trigger an Arcane inbound webhook by token (removed in Arcane v3)."""
         return {
@@ -60,8 +60,7 @@ def register(mcp: FastMCP) -> None:
             ],
         }
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_webhooks(
         env_id: str = "0",
         limit: Limit = DEFAULT_LIMIT,
@@ -83,8 +82,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def create_webhook(
         name: str,
         target_type: str,
@@ -110,8 +108,7 @@ def register(mcp: FastMCP) -> None:
             body["targetId"] = target_id
         return await api_request("POST", agent_path(env_id, "webhooks"), json=body, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_webhook(
         webhook_id: str,
         enabled: bool,
@@ -126,8 +123,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def delete_webhook(
         webhook_id: str,
         env_id: str = "0",

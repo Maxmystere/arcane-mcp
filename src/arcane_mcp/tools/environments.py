@@ -14,9 +14,9 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_collection_path, agent_path, api_request, handle_api_errors
+from ..client import agent_collection_path, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick
-from ..safety import ToolClass, propose_operation
+from ..safety import propose_operation, sensitive_result, tool
 
 
 def _environment_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -25,8 +25,7 @@ def _environment_summary(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_environments(
         search: Annotated[str | None, Field(description="Substring of the name or API URL.")] = None,
         environment_type: Annotated[
@@ -52,19 +51,13 @@ def register(mcp: FastMCP) -> None:
             filters_hint="Filters: search, environment_type.",
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_environment(env_id: str) -> Any:
         """Get details of one environment (agent) by ID."""
         result = await api_request("GET", agent_path(env_id))
-        return {
-            "classification": ToolClass.CREDENTIAL_SENSITIVE,
-            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-            "data": result,
-        }
+        return sensitive_result(result)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def create_environment(name: str, api_url: str, agent_token: str) -> Any:
         """Register a new remote agent environment."""
         # ``agent_token`` is the new agent's access token (a body field), not the
@@ -72,8 +65,7 @@ def register(mcp: FastMCP) -> None:
         payload = {"name": name, "apiUrl": api_url, "accessToken": agent_token}
         return await api_request("POST", agent_collection_path(), json=payload)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_environment(env_id: str, name: str | None = None, api_url: str | None = None, agent_token: str | None = None) -> Any:
         """Update agent settings (name, API URL, or access token). v3 uses PATCH."""
         payload: dict[str, Any] = {}
@@ -86,8 +78,7 @@ def register(mcp: FastMCP) -> None:
             payload["accessToken"] = agent_token
         return await api_request("PATCH", agent_path(env_id), json=payload)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def remove_environment(env_id: str) -> Any:
         """Remove an environment (agent). Requires confirmation via confirmation_token."""
         return await propose_operation(

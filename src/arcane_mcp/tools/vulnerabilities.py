@@ -14,10 +14,10 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request, handle_api_errors
+from ..client import agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, pick
 from ..resolve import resolve_image_id
-from ..safety import propose_operation
+from ..safety import propose_operation, tool
 
 
 def _finding_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -44,14 +44,12 @@ def _ignore_summary(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_vulnerability_summary_all(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get the vulnerability counts per severity across all scanned images."""
         return await api_request("GET", agent_path(env_id, "vulnerabilities", "summary"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_all_vulnerabilities(
         env_id: str = "0",
         severity: Annotated[
@@ -96,8 +94,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def ignore_vulnerability(
         image_id: str,
         vulnerability_id: str,
@@ -119,8 +116,7 @@ def register(mcp: FastMCP) -> None:
             payload["reason"] = reason
         return await api_request("POST", agent_path(env_id, "vulnerabilities", "ignored"), json=payload, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_ignored_vulnerabilities(
         env_id: str = "0",
         search: Annotated[str | None, Field(description="Substring of the CVE ID, package, version, image ID or reason.")] = None,
@@ -146,8 +142,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def unignore_vulnerability(ignore_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Un-ignore a previously ignored vulnerability. Requires confirmation via confirmation_token."""
         return await propose_operation(
@@ -159,8 +154,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_scanner_status(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get vulnerability scanner (Trivy) status."""
         return await api_request("GET", agent_path(env_id, "vulnerabilities", "scanner"), agent_token=agent_token)

@@ -122,7 +122,7 @@ async def test_remove_container_needs_confirm(mcp: Any, httpx_mock: Any) -> None
     result = await call_tool(mcp, "remove_container", container="c1")
     assert result["action"] == "remove_container"
     assert result["target"] == "c1"
-    assert result["classification"] == "destructive_write"
+    assert result["classification"] == "destructive"
     assert result["confirmation_token"]
     assert result["operation_hash"]
     assert "warning" in result

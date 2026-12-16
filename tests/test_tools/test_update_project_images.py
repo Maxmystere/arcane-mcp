@@ -177,7 +177,7 @@ async def test_happy_path_one_confirmation_then_pull_redeploy_poll(ops_mcp: Any,
     assert proposal["action"] == "update_project_images"
     assert proposal["target"] == PROJECT_ID
     assert proposal["project"] == {"id": PROJECT_ID, "name": "radarr"}
-    assert proposal["classification"] == "destructive_write"
+    assert proposal["classification"] == "destructive"
     assert proposal["plan"]["status"] == "running"
     assert proposal["plan"]["updateStatus"] == "has_update"
     assert proposal["plan"]["services"] == {

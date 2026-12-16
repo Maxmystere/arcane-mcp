@@ -19,10 +19,10 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request, handle_api_errors
+from ..client import agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, nested, pick, short_id
 from ..resolve import resolve_container_id
-from ..safety import ToolClass, propose_operation
+from ..safety import propose_operation, sensitive_result, tool
 
 _FILTERS_HINT = "Filters: search, status, project, updates, label, standalone."
 COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
@@ -57,8 +57,7 @@ def _container_summary(item: dict[str, Any]) -> dict[str, Any]:
 def register(mcp: FastMCP) -> None:
     """Register all container tools."""
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_containers(
         env_id: str = "0",
         search: Annotated[str | None, Field(description="Substring of the name, image, state or status text.")] = None,
@@ -113,37 +112,28 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def inspect_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get detailed information about one container."""
         result = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
-        return {
-            "classification": ToolClass.CREDENTIAL_SENSITIVE,
-            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-            "data": result,
-        }
+        return sensitive_result(result)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def start_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Start a stopped container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "start"}, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def stop_container(container: Container, timeout: int = 10, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Stop a running container gracefully."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "stop"}, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def restart_container(container: Container, timeout: int = 10, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Restart a running container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "restart"}, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def remove_container(
         container: Container,
         force: bool = False,
@@ -161,8 +151,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def create_container(
         image: str,
         name: str,
@@ -186,7 +175,7 @@ def register(mcp: FastMCP) -> None:
             payload["labels"] = labels
         return await api_request("POST", agent_path(env_id, "containers"), json=payload, agent_token=agent_token)
 
-    @mcp.tool()
+    @tool(mcp)
     async def exec_in_container(container: Container, command: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Execute a command inside a running container.
 
@@ -198,7 +187,7 @@ def register(mcp: FastMCP) -> None:
             "container": container,
         }
 
-    @mcp.tool()
+    @tool(mcp)
     async def get_container_logs(container: Container, tail: int = 100, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Fetch logs from a container.
 
@@ -210,7 +199,7 @@ def register(mcp: FastMCP) -> None:
             "container": container,
         }
 
-    @mcp.tool()
+    @tool(mcp)
     async def get_container_stats(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get live resource usage stats for a container.
 
@@ -222,8 +211,7 @@ def register(mcp: FastMCP) -> None:
             "container": container,
         }
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def kill_container(
         container: Container,
         signal: str | None = None,
@@ -244,26 +232,22 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def pause_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Pause a running container (freeze its processes)."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "pause"}, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def unpause_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Unpause a paused container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "unpause"}, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def redeploy_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Redeploy a container using its original image and configuration."""
         return await api_request("POST", agent_path(env_id, "containers", container, "redeploy"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def commit_container(
         container: Container, repo: str = "", tag: str = "latest", env_id: str = "0", agent_token: str | None = None
     ) -> Any:
@@ -271,23 +255,20 @@ def register(mcp: FastMCP) -> None:
         payload = {"repo": repo, "tag": tag}
         return await api_request("POST", agent_path(env_id, "containers", container, "commit"), json=payload, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Pull the latest image for one container and recreate it with that image."""
         # The update endpoint only matches IDs (module docstring), so a name is looked up first.
         container_id = await resolve_container_id(container, env_id, agent_token)
         return await api_request("POST", agent_path(env_id, "containers", container_id, "update"), json={}, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def set_container_auto_update(container: Container, enabled: bool, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Enable or disable automatic updates for a container."""
         payload = {"enabled": enabled}
         return await api_request("PUT", agent_path(env_id, "containers", container, "autoupdate"), json=payload, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_container_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get container counts by status (running, stopped, paused, etc.)."""
         return await api_request("GET", agent_path(env_id, "containers", "counts"), agent_token=agent_token)

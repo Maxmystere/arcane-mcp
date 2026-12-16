@@ -225,7 +225,7 @@ async def test_run_updater_requires_confirmation(mcp: FastMCP, httpx_mock: Any) 
     assert set(proposal) == {"warning", "confirmation_token", "classification", "operation_hash", "target", "action"}
     assert proposal["target"] == "0"
     assert proposal["action"] == "run_updater"
-    assert proposal["classification"] == "destructive_write"
+    assert proposal["classification"] == "destructive"
     assert httpx_mock.get_requests() == []
 
     result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"], operation_hash=proposal["operation_hash"])

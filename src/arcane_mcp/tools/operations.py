@@ -12,11 +12,11 @@ from ..budget import fit_to_budget
 from ..client import api_request, error_result, multipart_fields
 from ..resolve import clear_cache
 from ..safety import (
-    ToolClass,
     compute_resource_hash,
     get_audit_log,
     get_token_store,
     run_executor,
+    tool,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ def register(mcp: FastMCP) -> None:
     token_store = get_token_store()
     audit_log = get_audit_log()
 
-    @mcp.tool()
+    @tool(mcp)
     async def confirm_operation(token: str, ctx: Context, operation_hash: str | None = None) -> Any:
         """Confirm and execute a destructive operation.
 
@@ -172,7 +172,7 @@ def register(mcp: FastMCP) -> None:
         # the response budget (a confirmed redeploy can stream megabytes of logs).
         return fit_to_budget(result)
 
-    @mcp.tool()
+    @tool(mcp)
     async def read_audit_log(lines: int = 50, event_type: str | None = None) -> Any:
         """Read the last N lines of the audit log for destructive operations.
 
@@ -190,7 +190,7 @@ def register(mcp: FastMCP) -> None:
         # Oldest first; when the entries exceed the response budget the oldest go, not the newest.
         return fit_to_budget(entries, keep="tail", hint="Use a smaller `lines` value or an `event_type` filter.")
 
-    @mcp.tool()
+    @tool(mcp)
     async def get_operation_status(token: str) -> Any:
         """Check whether a confirmation token is still valid without consuming it.
 
@@ -210,19 +210,6 @@ def register(mcp: FastMCP) -> None:
             "expires_in_seconds": max(0, int(entry["expires"] - __import__("time").time())),
             "action": entry["action"],
             "target": entry["target"],
-            "classification": entry.get("classification", ToolClass.DESTRUCTIVE_WRITE),
+            "classification": entry.get("classification"),
             "operation_hash": entry.get("operation_hash"),
-        }
-
-    @mcp.tool()
-    async def classify_tool(
-        action: str,
-        classification: str = ToolClass.DESTRUCTIVE_WRITE,
-    ) -> Any:
-        """Return the classification label for a given tool classification value."""
-        from ..safety import CLASSIFICATION_LABELS
-
-        return {
-            "classification": classification,
-            "label": CLASSIFICATION_LABELS.get(ToolClass(classification), "Unknown"),
         }

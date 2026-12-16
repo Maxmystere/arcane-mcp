@@ -7,10 +7,10 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_path, api_request, handle_api_errors
+from ..client import agent_path, api_path, api_request
 from ..events import fetch_events
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
-from ..safety import propose_operation
+from ..safety import propose_operation, tool
 
 _ACTIVITY_FILTERS_HINT = "Filters: status, activity_type, resource_type, search."
 
@@ -74,8 +74,7 @@ EventSort = Annotated[
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_activities(
         env_id: str = "0",
         status: Annotated[
@@ -119,8 +118,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_activity(
         activity_id: str,
         env_id: str = "0",
@@ -150,8 +148,7 @@ def register(mcp: FastMCP) -> None:
         result["messages"] = [_message_line(message) for message in messages]
         return result
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def cancel_activity(activity_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Cancel a running background activity."""
         return await api_request(
@@ -161,8 +158,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def clear_activity_history(env_id: str = "0", agent_token: str | None = None, dry_run: bool = True) -> Any:
         """Clear activity history for an environment. Requires confirmation via confirmation_token."""
         if dry_run:
@@ -180,8 +176,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_events(
         severity: EventSeverity = None,
         event_type: EventType = None,
@@ -212,8 +207,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_environment_events(
         environment_id: Annotated[str, Field(description='Environment id; "0" is the local host.')],
         severity: EventSeverity = None,
@@ -247,8 +241,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def delete_event(event_id: str, agent_token: str | None = None) -> Any:
         """Delete a system event. Requires confirmation via confirmation_token."""
         return await propose_operation(

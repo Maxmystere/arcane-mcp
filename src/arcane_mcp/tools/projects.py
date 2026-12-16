@@ -16,10 +16,10 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request, handle_api_errors, try_api_request
+from ..client import agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, nested
 from ..resolve import MAX_CANDIDATES, check_reference, is_uuid, lookup_project, project_summary, rank_suggestions, resolve_project
-from ..safety import ToolClass, propose_operation
+from ..safety import propose_operation, sensitive_result, tool
 from ..workflows import UPDATE_PROJECT_IMAGES, poll_interval, service_images, tag_updates, update_timeout
 
 UpdateStatus = Literal["has_update", "up_to_date", "error", "not_pulled", "unknown"]
@@ -77,8 +77,7 @@ def _named(name: str | None) -> dict[str, Any]:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_projects(
         env_id: str = "0",
         search: Annotated[
@@ -125,8 +124,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def find_project(
         name: Annotated[str, Field(description="Project name, part of it, or a UUID.")],
         env_id: str = "0",
@@ -162,8 +160,7 @@ def register(mcp: FastMCP) -> None:
             )
         return result
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def projects_with_updates(env_id: str = "0", agent_token: str | None = None) -> Any:
         """List the projects that have an image update available (compact, with ids and updatedImages).
 
@@ -196,8 +193,7 @@ def register(mcp: FastMCP) -> None:
             out["hint"] = "More projects have updates than fit in one page; use list_projects(updates='has_update', start=...)."
         return out
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_project_images(
         project: Project,
         env_id: str = "0",
@@ -246,15 +242,13 @@ def register(mcp: FastMCP) -> None:
             extra={"project": {"id": ref.id, "name": name}, "plan": plan},
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get details of a specific Compose project."""
         ref = await resolve_project(project, env_id, agent_token)
         return await api_request("GET", agent_path(env_id, "projects", ref.id), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def deploy_project(compose_content: str, project_name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Deploy a new Compose project from compose content."""
         plan = _parse_compose_plan(compose_content)
@@ -280,8 +274,7 @@ def register(mcp: FastMCP) -> None:
             extra={"risk_level": "high", "plan": plan},
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def redeploy_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Redeploy a Compose project: pull images, rebuild, recreate its containers; returns the action log."""
         ref = await resolve_project(project, env_id, agent_token, fresh=True)
@@ -296,8 +289,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def remove_project(
         project: Project,
         env_id: str = "0",
@@ -328,8 +320,7 @@ def register(mcp: FastMCP) -> None:
             extra={**_named(ref.name), "remove_files": remove_files, "remove_volumes": remove_volumes},
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_project(
         project: Project,
         env_id: str = "0",
@@ -363,14 +354,12 @@ def register(mcp: FastMCP) -> None:
             extra={"risk_level": "high", "plan": plan, **_named(ref.name)},
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_project_counts(env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get counts of Compose projects in the given environment."""
         return await api_request("GET", agent_path(env_id, "projects", "counts"), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def project_down(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Take a Compose project down (stop and remove containers)."""
         ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
@@ -384,8 +373,7 @@ def register(mcp: FastMCP) -> None:
             extra=_named(ref.name),
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def restart_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Restart a Compose project."""
         ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
@@ -401,8 +389,7 @@ def register(mcp: FastMCP) -> None:
             extra=_named(ref.name),
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def build_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Build a Compose project's images."""
         ref = await resolve_project(project, env_id, agent_token, fresh=True)
@@ -413,8 +400,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def archive_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Archive a Compose project."""
         ref = await resolve_project(project, env_id, agent_token, fresh=True)
@@ -425,8 +411,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def unarchive_project(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Unarchive a Compose project."""
         ref = await resolve_project(project, env_id, agent_token, fresh=True)
@@ -437,8 +422,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def pull_project_images(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Pull images for a Compose project without redeploying it.
 
@@ -457,20 +441,14 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_project_compose(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get the Compose file content for a project."""
         ref = await resolve_project(project, env_id, agent_token)
         result = await api_request("GET", agent_path(env_id, "projects", ref.id, "compose"), agent_token=agent_token)
-        return {
-            "classification": ToolClass.CREDENTIAL_SENSITIVE,
-            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-            "data": result,
-        }
+        return sensitive_result(result)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_project_file(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get the project file content for a Compose project."""
         ref = await resolve_project(project, env_id, agent_token)
@@ -479,14 +457,9 @@ def register(mcp: FastMCP) -> None:
             agent_path(env_id, "projects", ref.id, "workspace", "file"),
             agent_token=agent_token,
         )
-        return {
-            "classification": ToolClass.CREDENTIAL_SENSITIVE,
-            "warning": "This response may contain sensitive data (env vars, secrets, config). Handle with care.",
-            "data": result,
-        }
+        return sensitive_result(result)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_project_services(
         project: Project,
         env_id: str = "0",
@@ -506,8 +479,7 @@ def register(mcp: FastMCP) -> None:
             params["services"] = services
         return await api_request("POST", agent_path(env_id, "projects", ref.id), params=params, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_project_runtime(project: Project, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get the runtime info (services, containers, status) for a Compose project."""
         ref = await resolve_project(project, env_id, agent_token)

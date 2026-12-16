@@ -224,7 +224,7 @@ async def test_get_environment_events_uses_agent_route(mcp: Any, httpx_mock: Any
 async def test_delete_event_needs_confirm(ops_mcp: Any, httpx_mock: Any) -> None:
     """delete_event proposes DELETE /api/events/{id} and runs it on confirm."""
     proposal = await call_tool(ops_mcp, "delete_event", event_id="ev1")
-    assert proposal["classification"] == "destructive_write"
+    assert proposal["classification"] == "destructive"
     assert httpx_mock.get_requests() == []
 
     httpx_mock.add_response(

@@ -62,7 +62,7 @@ async def test_remove_network_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     result = await call_tool(mcp, "remove_network", network_id="net1")
     assert result["action"] == "remove_network"
     assert result["target"] == "network:net1"
-    assert result["classification"] == "destructive_write"
+    assert result["classification"] == "destructive"
     assert result["confirmation_token"]
     assert result["operation_hash"]
     assert "warning" in result

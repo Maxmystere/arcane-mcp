@@ -98,7 +98,7 @@ async def test_prune_system_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
     result = await call_tool(mcp, "prune_system", dry_run=False)
     assert result["action"] == "prune_system"
     assert result["target"] == "system:0"
-    assert result["classification"] == "destructive_write"
+    assert result["classification"] == "destructive"
     assert result["confirmation_token"]
     assert result["operation_hash"]
     assert "warning" in result
@@ -178,7 +178,7 @@ async def test_trigger_upgrade_proposes_job(ops_mcp: Any, httpx_mock: Any) -> No
     """trigger_upgrade proposes POST /system/upgrade/jobs with the target env."""
     proposal = await call_tool(ops_mcp, "trigger_upgrade")
     assert proposal["action"] == "trigger_upgrade"
-    assert proposal["classification"] == "destructive_write"
+    assert proposal["classification"] == "destructive"
     assert httpx_mock.get_requests() == []
 
     httpx_mock.add_response(

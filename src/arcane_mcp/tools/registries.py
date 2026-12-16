@@ -13,9 +13,9 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import api_path, api_request, handle_api_errors
+from ..client import api_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, pick
-from ..safety import propose_operation
+from ..safety import propose_operation, tool
 
 #: ``ContainerRegistry`` fields that hold a credential.  ``token`` and
 #: ``awsSecretAccessKey`` are write-only in the v3.1.1 schema and ``ecrToken``
@@ -38,8 +38,7 @@ def _registry_detail(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def list_registries(
         env_id: str = "0",
         search: Annotated[str | None, Field(description='Substring of the URL, username or description, e.g. "ghcr.io".')] = None,
@@ -68,8 +67,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def create_registry(
         name: str, url: str, username: str = "", password: str = "", env_id: str = "0", agent_token: str | None = None
     ) -> Any:
@@ -88,14 +86,12 @@ def register(mcp: FastMCP) -> None:
             payload["token"] = password
         return await api_request("POST", api_path("registries"), json=payload, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def get_registry(registry_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Get a container registry by ID."""
         return await api_request("GET", api_path("registries", registry_id), agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def update_registry(
         registry_id: str,
         name: str | None = None,
@@ -122,8 +118,7 @@ def register(mcp: FastMCP) -> None:
             return {"warning": "No update payload provided."}
         return await api_request("PATCH", api_path("registries", registry_id), json=payload, agent_token=agent_token)
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def delete_registry(registry_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Delete a container registry. Requires confirmation via confirmation_token."""
         return await propose_operation(
@@ -135,8 +130,7 @@ def register(mcp: FastMCP) -> None:
             agent_token=agent_token,
         )
 
-    @mcp.tool()
-    @handle_api_errors
+    @tool(mcp)
     async def test_registry(registry_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
         """Test connectivity to a container registry."""
         return await api_request(

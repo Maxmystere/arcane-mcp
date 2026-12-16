@@ -48,7 +48,7 @@ class TestTokenRejection:
             target="my-app",
             endpoint="/containers/my-app",
             method="DELETE",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            classification=ToolClass.DESTRUCTIVE,
         )
         # First consume succeeds
         assert store.consume(token) is not None
@@ -62,7 +62,7 @@ class TestTokenRejection:
             target="container-a",
             endpoint="/containers/container-a",
             method="DELETE",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            classification=ToolClass.DESTRUCTIVE,
         )
         # Correct hash for container B should not consume
         wrong_hash = compute_operation_hash(
@@ -81,7 +81,7 @@ class TestTokenRejection:
             endpoint="/containers/my-app",
             method="DELETE",
             params={"force": "false"},
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            classification=ToolClass.DESTRUCTIVE,
         )
         # Agent tries to confirm with different args
         wrong_hash = compute_operation_hash(
@@ -99,7 +99,7 @@ class TestTokenRejection:
             target="my-app",
             endpoint="/containers/my-app",
             method="DELETE",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            classification=ToolClass.DESTRUCTIVE,
         )
         # Manually expire the token
         store._tokens[token]["expires"] = time.time() - 1
@@ -180,18 +180,6 @@ class TestAuditLog:
         assert entries[2]["success"] is True
 
 
-class TestClassification:
-    """Verify tool classification labels."""
-
-    def test_classification_labels_exist(self) -> None:
-        """Every ToolClass has a human-readable label."""
-        from arcane_mcp.safety import CLASSIFICATION_LABELS
-
-        for cls in ToolClass:
-            assert cls in CLASSIFICATION_LABELS
-            assert CLASSIFICATION_LABELS[cls]
-
-
 class TestTokenPeek:
     """Verify peek does not consume."""
 
@@ -202,7 +190,7 @@ class TestTokenPeek:
             target="my-app",
             endpoint="/containers/my-app",
             method="DELETE",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            classification=ToolClass.DESTRUCTIVE,
         )
         info = store.peek(token)
         assert info is not None
@@ -217,7 +205,7 @@ class TestTokenPeek:
             target="x",
             endpoint="/x",
             method="GET",
-            classification=ToolClass.DESTRUCTIVE_WRITE,
+            classification=ToolClass.DESTRUCTIVE,
         )
         store._tokens[token]["expires"] = time.time() - 1
         assert store.peek(token) is None
@@ -249,7 +237,7 @@ class TestProposeOperation:
         assert proposal == {
             "warning": DEFAULT_CONFIRM_WARNING,
             "confirmation_token": proposal["confirmation_token"],
-            "classification": ToolClass.DESTRUCTIVE_WRITE,
+            "classification": ToolClass.DESTRUCTIVE,
             "operation_hash": compute_operation_hash("remove_container", "abc", None, {"force": "true"}),
             "target": "abc",
             "action": "remove_container",
@@ -264,7 +252,7 @@ class TestProposeOperation:
         assert entry["env_id"] == "0"
         assert entry["agent_token"] == "tok_abc"
         assert entry["encoding"] == "json"
-        assert entry["classification"] == ToolClass.DESTRUCTIVE_WRITE
+        assert entry["classification"] == ToolClass.DESTRUCTIVE
 
     @pytest.mark.asyncio
     async def test_defaults(self, store: TokenStore) -> None:
