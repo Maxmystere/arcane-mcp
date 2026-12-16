@@ -45,10 +45,11 @@ project in ``updates=has_update`` listings
 not a project ID — ``GET /projects/compose:x`` is a 404 — and such a reference
 is refused up front.
 
-Two small Docker-reference lookups live here as well, for the few endpoints
-that do not take what the list tools show: :func:`resolve_image_id` (scan
-reports and ignore records are keyed by the complete image ID) and
-:func:`resolve_container_id` (the update endpoint matches IDs only).
+One small Docker-reference lookup lives here as well, for the endpoints that
+do not take what the list tools show: :func:`resolve_image_id` (scan reports
+and ignore records are keyed by the complete image ID).  The container tools
+that need the full ID (update, redeploy) get it from the inspect call they
+make anyway for their confirmation text (``tools/containers.py``).
 """
 
 from __future__ import annotations
@@ -427,16 +428,3 @@ async def resolve_image_id(image: str, env_id: str = "0", agent_token: str | Non
     body = await api_request("GET", agent_path(env_id, "images", image), agent_token=agent_token)
     resolved = nested(body, "data", "id")
     return resolved if isinstance(resolved, str) and resolved else image
-
-
-async def resolve_container_id(container: str, env_id: str = "0", agent_token: str | None = None) -> str:
-    """Turn a container name (or short ID) into its Docker ID with one inspect call.
-
-    Only for endpoints that do not take a name
-    (``POST .../containers/{containerId}/update`` matches with Docker's ``id``
-    list filter).  An unknown container surfaces as the inspect request's 404;
-    if the answer carries no ID the reference is returned unchanged.
-    """
-    details = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
-    found = nested(details, "data", "id")
-    return found if isinstance(found, str) and found else container

@@ -266,7 +266,6 @@ CONTAINER_TOOLS: dict[str, tuple[str, str, dict[str, Any]]] = {
     "restart_container": ("POST", "", {}),
     "pause_container": ("POST", "", {}),
     "unpause_container": ("POST", "", {}),
-    "redeploy_container": ("POST", "/redeploy", {}),
     "commit_container": ("POST", "/commit", {"repo": "snap"}),
     "set_container_auto_update": ("PUT", "/autoupdate", {"enabled": True}),
 }
@@ -274,6 +273,7 @@ ALL_CONTAINER_REF_TOOLS = [
     *CONTAINER_TOOLS,
     "remove_container",
     "kill_container",
+    "redeploy_container",
     "update_container",
     "exec_in_container",
     "get_container_logs",
@@ -293,7 +293,7 @@ async def test_container_tools_take_container_not_container_id(mcp: Any, tool_na
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", [*CONTAINER_TOOLS, "remove_container", "kill_container", "update_container"])
+@pytest.mark.parametrize("tool_name", [*CONTAINER_TOOLS, "remove_container", "kill_container", "redeploy_container", "update_container"])
 async def test_container_argument_is_described_as_name_or_id(mcp: Any, tool_name: str) -> None:
     """The guidance lives on the parameter (one short schema description), not in every docstring."""
     tool = await mcp.get_tool(tool_name)
@@ -314,8 +314,9 @@ async def test_name_or_short_id_goes_into_the_path_unchanged(mcp: Any, httpx_moc
 
 
 @pytest.mark.asyncio
-async def test_update_container_resolves_a_name_to_the_docker_id(mcp: Any, httpx_mock: Any) -> None:
+async def test_update_container_resolves_a_name_to_the_docker_id(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """The update endpoint matches Docker's ``id`` filter only, so a name is looked up first."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # one call; the confirmation path is covered in test_container_safety.py
     httpx_mock.add_response(method="GET", json={"success": True, "data": {"id": FULL_ID, "name": "radarr"}})
     httpx_mock.add_response(method="POST", json={"success": True, "data": {"updated": 1}})
     result = await call_tool(mcp, "update_container", container="radarr")
@@ -323,6 +324,7 @@ async def test_update_container_resolves_a_name_to_the_docker_id(mcp: Any, httpx
     lookup, update = httpx_mock.get_requests()
     assert (lookup.method, lookup.url.path) == ("GET", "/api/agents/0/containers/radarr")
     assert (update.method, update.url.path) == ("POST", f"/api/agents/0/containers/{FULL_ID}/update")
+    assert update.content == b""  # the endpoint takes no body (it used to get a stray "{}")
 
 
 @pytest.mark.asyncio
@@ -334,7 +336,10 @@ async def test_update_container_stops_when_the_container_is_unknown(mcp: Any, ht
 
 
 @pytest.mark.asyncio
-async def test_update_container_keeps_the_reference_when_inspect_has_no_id(mcp: Any, httpx_mock: Any) -> None:
+async def test_update_container_keeps_the_reference_when_inspect_has_no_id(
+    mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
     httpx_mock.add_response(method="GET", json={"success": True, "data": {}})
     httpx_mock.add_response(method="POST", json={"success": True})
     await call_tool(mcp, "update_container", container="4f9a1c2b3d4e")

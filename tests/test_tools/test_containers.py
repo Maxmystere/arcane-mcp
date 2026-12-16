@@ -40,16 +40,17 @@ async def test_list_containers_http_error(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_inspect_container(mcp: Any, httpx_mock: Any) -> None:
-    """inspect_container wraps the details in a credential-sensitive envelope."""
+    """inspect_container returns the details under ``data`` and says how many secrets it masked (none here).
+
+    Redaction and ``reveal_secrets`` are covered in ``test_container_safety.py``.
+    """
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/containers/c1",
         method="GET",
         json={"id": "c1", "name": "web", "config": {}},
     )
     result = await call_tool(mcp, "inspect_container", container="c1")
-    assert result["classification"] == "credential_sensitive"
-    assert "warning" in result
-    assert result["data"]["id"] == "c1"
+    assert result == {"secrets_redacted": 0, "data": {"id": "c1", "name": "web", "config": {}}}
 
 
 # ── start / stop / restart / pause / unpause ──────────────────────────
@@ -115,25 +116,61 @@ async def test_unpause_container(mcp: Any, httpx_mock: Any) -> None:
 
 # ── remove_container ──────────────────────────────────────────────────
 
+FULL_ID = "c1" + "0" * 62
+
+
+def inspected(httpx_mock: Any) -> None:
+    """The one GET remove / kill send before they propose: the container they are about to act on."""
+    details = {"id": FULL_ID, "name": "/web", "image": "nginx:1.27", "state": {"status": "running"}}
+    httpx_mock.add_response(method="GET", json={"success": True, "data": details}, is_reusable=True)
+
+
+def writes(httpx_mock: Any) -> list[Any]:
+    return [request for request in httpx_mock.get_requests() if request.method != "GET"]
+
 
 @pytest.mark.asyncio
 async def test_remove_container_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
-    """remove_container returns a proposal and touches no endpoint."""
+    """remove_container returns a proposal that names the container, and changes nothing."""
+    inspected(httpx_mock)
     result = await call_tool(mcp, "remove_container", container="c1")
     assert result["action"] == "remove_container"
     assert result["target"] == "c1"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
-    assert "warning" in result
-    assert httpx_mock.get_requests() == []
+    assert result["container"] == {"id": "c10000000000", "name": "web", "image": "nginx:1.27", "state": "running"}
+    assert "removes container 'web' (c10000000000)" in result["warning"]
+    assert "It is running: Docker refuses that unless force=true." in result["warning"]
+    assert [(r.method, r.url.path) for r in httpx_mock.get_requests()] == [("GET", "/api/agents/0/containers/c1")]
+
+
+@pytest.mark.asyncio
+async def test_remove_or_kill_of_an_unknown_container_proposes_nothing(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="GET", status_code=404, json={"detail": "container not found"}, is_reusable=True)
+    for tool_name in ("remove_container", "kill_container"):
+        assert "HTTP 404" in await call_tool_error(mcp, tool_name, container="ghost")
+    assert len(get_token_store()) == 0 and writes(httpx_mock) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["remove_container", "kill_container"])
+async def test_remove_and_kill_are_one_request_in_none_mode(
+    mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, tool_name: str
+) -> None:
+    """Nobody reads a preview when the client does the approving: no inspect call, just the change."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(json={"message": "done"})
+    assert await call_tool(mcp, tool_name, container="c1") == {"message": "done"}
+    assert len(httpx_mock.get_requests()) == 1 and len(writes(httpx_mock)) == 1
 
 
 @pytest.mark.asyncio
 async def test_remove_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     """remove_container executes the DELETE after confirm_operation."""
+    inspected(httpx_mock)
     httpx_mock.add_response(method="DELETE", json={"message": "removed"})
     proposal = await call_tool(ops_mcp, "remove_container", container="c1")
-    assert httpx_mock.get_requests() == []
+    assert writes(httpx_mock) == []
 
     result = await call_tool(
         ops_mcp,
@@ -142,7 +179,7 @@ async def test_remove_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None
     )
     assert result == {"message": "removed"}
 
-    request = httpx_mock.get_requests()[0]
+    request = writes(httpx_mock)[0]
     assert request.method == "DELETE"
     assert request.url.path == "/api/agents/0/containers/c1"
     assert request.url.params["force"] == "false"
@@ -202,19 +239,22 @@ async def test_get_container_stats_reports_unavailable(mcp: Any, httpx_mock: Any
 
 @pytest.mark.asyncio
 async def test_kill_container_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
-    """kill_container returns a proposal and touches no endpoint."""
+    """kill_container returns a proposal that names the container, and changes nothing."""
+    inspected(httpx_mock)
     result = await call_tool(mcp, "kill_container", container="c1")
     assert result["action"] == "kill_container"
     assert result["confirmation_token"]
-    assert httpx_mock.get_requests() == []
+    assert "sends SIGKILL to container 'web' (c10000000000)" in result["warning"]
+    assert writes(httpx_mock) == []
 
 
 @pytest.mark.asyncio
 async def test_kill_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     """kill_container executes POST /containers/{id}?action=kill after confirm."""
+    inspected(httpx_mock)
     httpx_mock.add_response(method="POST", json={"message": "killed"})
     proposal = await call_tool(ops_mcp, "kill_container", container="c1")
-    assert httpx_mock.get_requests() == []
+    assert writes(httpx_mock) == []
 
     result = await call_tool(
         ops_mcp,
@@ -223,7 +263,7 @@ async def test_kill_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     )
     assert result == {"message": "killed"}
 
-    request = httpx_mock.get_requests()[0]
+    request = writes(httpx_mock)[0]
     assert request.method == "POST"
     assert request.url.path == "/api/agents/0/containers/c1"
     assert request.url.params["action"] == "kill"
@@ -234,8 +274,10 @@ async def test_kill_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
 @pytest.mark.asyncio
 async def test_kill_container_confirmed_with_signal(ops_mcp: Any, httpx_mock: Any) -> None:
     """kill_container forwards the signal query param through confirmation."""
+    inspected(httpx_mock)
     httpx_mock.add_response(method="POST", json={"message": "killed"})
     proposal = await call_tool(ops_mcp, "kill_container", container="c1", signal="SIGTERM")
+    assert "sends SIGTERM to" in proposal["warning"]
 
     await call_tool(
         ops_mcp,
@@ -243,7 +285,7 @@ async def test_kill_container_confirmed_with_signal(ops_mcp: Any, httpx_mock: An
         token=proposal["confirmation_token"],
     )
 
-    params = httpx_mock.get_requests()[0].url.params
+    params = writes(httpx_mock)[0].url.params
     assert params["action"] == "kill"
     assert params["signal"] == "SIGTERM"
 
@@ -359,9 +401,9 @@ async def test_start_container_keeps_action_param_separate_from_hostile_id(mcp: 
 async def test_sub_route_tool_encodes_hostile_id(mcp: Any, httpx_mock: Any) -> None:
     """The ID stays one segment when a fixed sub-route follows it."""
     httpx_mock.add_response(method="POST", status_code=404, json={"detail": "container not found"})
-    await call_tool_error(mcp, "redeploy_container", container="up/up/projects/p1")
+    await call_tool_error(mcp, "commit_container", container="up/up/projects/p1")
     request = httpx_mock.get_requests()[0]
-    assert request.url.raw_path == b"/api/agents/0/containers/up%2Fup%2Fprojects%2Fp1/redeploy"
+    assert request.url.raw_path == b"/api/agents/0/containers/up%2Fup%2Fprojects%2Fp1/commit"
 
 
 @pytest.mark.asyncio
@@ -371,6 +413,7 @@ async def test_remove_container_replays_the_encoded_path(ops_mcp: Any, httpx_moc
     Before the fix: ``remove_container("../volumes/data")`` issued a token and then
     sent ``DELETE /api/agents/0/volumes/data``.
     """
+    inspected(httpx_mock)
     httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "container not found"})
     proposal = await call_tool(ops_mcp, "remove_container", container="up/volumes/data", force=True)
     assert proposal["target"] == "up/volumes/data"
@@ -380,7 +423,10 @@ async def test_remove_container_replays_the_encoded_path(ops_mcp: Any, httpx_moc
 
     result = await call_tool_error(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result
-    requests = httpx_mock.get_requests()
+    assert (
+        httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/0/containers/up%2Fvolumes%2Fdata"
+    )  # the preview stays on the route too
+    requests = writes(httpx_mock)
     assert len(requests) == 1
     assert requests[0].method == "DELETE"
     assert requests[0].url.raw_path == b"/api/agents/0/containers/up%2Fvolumes%2Fdata?force=true"
@@ -390,9 +436,10 @@ async def test_remove_container_replays_the_encoded_path(ops_mcp: Any, httpx_moc
 @pytest.mark.asyncio
 async def test_kill_container_replays_the_encoded_path(ops_mcp: Any, httpx_mock: Any) -> None:
     """A hostile ID cannot override the ``action`` of the confirmed kill request."""
+    inspected(httpx_mock)
     httpx_mock.add_response(method="POST", json={"success": True})
     proposal = await call_tool(ops_mcp, "kill_container", container="c1?action=start&x=", signal="SIGKILL")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    request = httpx_mock.get_requests()[0]
+    request = writes(httpx_mock)[0]
     assert request.url.path == "/api/agents/0/containers/c1?action=start&x="
     assert dict(request.url.params) == {"action": "kill", "signal": "SIGKILL"}

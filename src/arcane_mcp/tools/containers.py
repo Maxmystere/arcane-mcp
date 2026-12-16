@@ -10,6 +10,13 @@ resolves a name, a full ID or a unique ID prefix, so the 12-character IDs that
 up with Docker's ``id`` list filter (``kit.getarcane.app/updater``
 ``container.go``, ``UpdateContainer``), which does not match names, so
 ``update_container`` resolves the reference with one inspect call first.
+
+Secrets: a container's ``config.env`` and labels routinely hold credentials.
+``inspect_container`` and ``list_containers(detail=True)`` return them masked
+(:func:`arcane_mcp.safety.secret_bearing_result`, ``fetch_list``); ``inspect_container(reveal_secrets=True)``
+returns the values and is written to the audit log.  ``redeploy_container``
+answers with the new container's full details, so it runs as a named executor
+that returns a compact summary instead.
 """
 
 from __future__ import annotations
@@ -21,8 +28,7 @@ from pydantic import Field
 
 from ..client import ToolFailure, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, nested, pick, short_id
-from ..resolve import resolve_container_id
-from ..safety import propose_operation, sensitive_result, tool
+from ..safety import RevealSecrets, preview_wanted, propose_operation, register_executor, secret_bearing_result, tool
 
 _FILTERS_HINT = "Filters: search, status, project, updates, label, standalone."
 COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
@@ -53,6 +59,88 @@ def _container_summary(item: dict[str, Any]) -> dict[str, Any]:
         out["hasUpdate"] = has_update
     return out
 
+
+def _details_summary(details: Any) -> dict[str, Any]:
+    """Compact ``ContainerDetails``: short id, name, image, state, compose project/service."""
+    if not isinstance(details, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if details.get("id"):
+        out["id"] = short_id(details["id"])
+    name = details.get("name")
+    if isinstance(name, str) and name:
+        out["name"] = name.removeprefix("/")
+    out.update(pick(details, "image"))
+    state = nested(details, "state", "status")
+    if state:
+        out["state"] = state
+    project = nested(details, "composeInfo", "projectName") or nested(details, "labels", COMPOSE_PROJECT_LABEL)
+    if project:
+        out["project"] = project
+    service = nested(details, "composeInfo", "serviceName") or nested(details, "labels", COMPOSE_SERVICE_LABEL)
+    if service:
+        out["service"] = service
+    return out
+
+
+async def _lookup(container: str, env_id: str, agent_token: str | None) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """One inspect call: ``(full Docker ID, compact summary, full details)``.
+
+    What a gated tool shows before it acts, and the ID for the endpoints that
+    match IDs only.  An unknown container is the inspect request's 404, so
+    nothing is proposed for it; an answer without an ID keeps the reference.
+    """
+    body = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
+    details = nested(body, "data")
+    details = details if isinstance(details, dict) else {}
+    found = details.get("id")
+    return (found if isinstance(found, str) and found else container), _details_summary(details), details
+
+
+def _label(container: str, summary: dict[str, Any]) -> str:
+    """``'web' (1a2b3c4d5e6f)`` for a warning text; the bare reference when the lookup told nothing."""
+    name, found = summary.get("name"), summary.get("id")
+    if name and found:
+        return f"'{name}' ({found})"
+    return f"'{name or found or container}'"
+
+
+async def _shown(container: str, env_id: str, agent_token: str | None) -> tuple[str, dict[str, Any]]:
+    """``(label for the warning, extra for the proposal)`` of a tool that takes the reference as it is.
+
+    One inspect call when somebody will read the result (an unknown container
+    is then that request's 404 and nothing is proposed); none in ``none`` mode,
+    where the tool sends exactly its one changing request.
+    """
+    if not preview_wanted():
+        return f"'{container}'", {}
+    _, summary, _ = await _lookup(container, env_id, agent_token)
+    return _label(container, summary), {"container": summary}
+
+
+REDEPLOY_CONTAINER = "redeploy_container"
+
+
+async def _run_redeploy_container(args: dict[str, Any]) -> dict[str, Any]:
+    """Executor of ``redeploy_container``: one POST, answered with a compact summary.
+
+    The endpoint returns the new container's ``ContainerDetails`` — env vars
+    included — which must not reach the model unmasked, and is far more than
+    "it worked, this is the new container" needs.
+    """
+    body = await api_request(
+        "POST",
+        agent_path(args["env_id"], "containers", args["container_id"], "redeploy"),
+        agent_token=args.get("agent_token"),
+    )
+    result: dict[str, Any] = {"success": True, "replaced": short_id(args["container_id"])}
+    summary = _details_summary(nested(body, "data"))
+    if summary:
+        result["container"] = summary
+    return result
+
+
+register_executor(REDEPLOY_CONTAINER, _run_redeploy_container)
 
 _STUB_HINT = "No request was sent; do not retry this tool. Use SSH to the Docker host instead."
 
@@ -93,7 +181,7 @@ def register(mcp: FastMCP) -> None:
         if project is not None:
             # v3.1.1 has no project parameter on this list; the compose project is a container label.
             label = f"{COMPOSE_PROJECT_LABEL}={project}"
-        return await fetch_list(
+        listing = await fetch_list(
             agent_path(env_id, "containers"),
             params={
                 "search": search,
@@ -114,12 +202,18 @@ def register(mcp: FastMCP) -> None:
             filters_hint=_FILTERS_HINT,
             agent_token=agent_token,
         )
+        return listing
 
     @tool(mcp)
-    async def inspect_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get detailed information about one container."""
+    async def inspect_container(
+        container: Container,
+        env_id: str = "0",
+        reveal_secrets: RevealSecrets = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """Get one container's full details: config, env vars, labels, mounts, networks, state. Secret values are redacted."""
         result = await api_request("GET", agent_path(env_id, "containers", container), agent_token=agent_token)
-        return sensitive_result(result)
+        return secret_bearing_result(result, reveal=reveal_secrets, action="inspect_container", target=container, env_id=env_id)
 
     @tool(mcp)
     async def start_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
@@ -143,15 +237,22 @@ def register(mcp: FastMCP) -> None:
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Remove a container. Asks for confirmation."""
+        """Remove a container; force=true also removes a running one. Asks for confirmation."""
+        endpoint = agent_path(env_id, "containers", container)
+        label, extra = await _shown(container, env_id, agent_token)
+        warning = f"Destructive: removes container {label}; everything written inside it outside its volumes is lost."
+        if nested(extra, "container", "state") == "running":
+            warning += " It is running" + (" and force=true stops it first." if force else ": Docker refuses that unless force=true.")
         return await propose_operation(
             action="remove_container",
             target=container,
-            endpoint=agent_path(env_id, "containers", container),
+            endpoint=endpoint,
             method="DELETE",
             params={"force": str(force).lower()},
             env_id=env_id,
             agent_token=agent_token,
+            warning=warning,
+            extra=extra,
         )
 
     @tool(mcp)
@@ -216,14 +317,19 @@ def register(mcp: FastMCP) -> None:
         params = {"action": "kill"}
         if signal:
             params["signal"] = signal
+        endpoint = agent_path(env_id, "containers", container)
+        label, extra = await _shown(container, env_id, agent_token)
         return await propose_operation(
             action="kill_container",
             target=container,
-            endpoint=agent_path(env_id, "containers", container),
+            endpoint=endpoint,
             method="POST",
             params=params,
             env_id=env_id,
             agent_token=agent_token,
+            warning=f"Destructive: sends {signal or 'SIGKILL'} to container {label}; its process gets no chance to shut down cleanly "
+            "(unsaved state is lost, a restart policy may start it again).",
+            extra=extra,
         )
 
     @tool(mcp)
@@ -238,8 +344,20 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def redeploy_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Redeploy a container using its original image and configuration."""
-        return await api_request("POST", agent_path(env_id, "containers", container, "redeploy"), agent_token=agent_token)
+        """Pull a container's image, remove the container and create it again with the same configuration. Asks for confirmation."""
+        container_id, summary, _ = await _lookup(container, env_id, agent_token)
+        agent_path(env_id, "containers", container_id, "redeploy")  # a bad segment is refused here, before anything is proposed
+        return await propose_operation(
+            action="redeploy_container",
+            target=container_id,
+            executor=REDEPLOY_CONTAINER,
+            executor_args={"env_id": env_id, "container_id": container_id, "agent_token": agent_token},
+            env_id=env_id,
+            agent_token=agent_token,
+            warning=f"Destructive: pulls the image of container {_label(container, summary)}, removes the container and creates it again "
+            "with the same configuration. Everything written inside the container outside its volumes is lost; it is down meanwhile.",
+            extra={"container": summary},
+        )
 
     @tool(mcp)
     async def commit_container(
@@ -251,10 +369,22 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def update_container(container: Container, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Pull the latest image for one container and recreate it with that image."""
+        """Pull the newest image for one container and recreate the container on it. Asks for confirmation."""
         # The update endpoint only matches IDs (module docstring), so a name is looked up first.
-        container_id = await resolve_container_id(container, env_id, agent_token)
-        return await api_request("POST", agent_path(env_id, "containers", container_id, "update"), json={}, agent_token=agent_token)
+        container_id, summary, details = await _lookup(container, env_id, agent_token)
+        info = details.get("updateInfo")
+        update = pick(info, "hasUpdate", "currentVersion", "latestVersion", "updateType") if isinstance(info, dict) else {}
+        return await propose_operation(
+            action="update_container",
+            target=container_id,
+            endpoint=agent_path(env_id, "containers", container_id, "update"),
+            method="POST",
+            env_id=env_id,
+            agent_token=agent_token,
+            warning=f"Destructive: pulls the newest image for container {_label(container, summary)} and recreates the container on it. "
+            "Everything written inside the container outside its volumes is lost; it is down meanwhile.",
+            extra={"container": summary, "update": update},
+        )
 
     @tool(mcp)
     async def set_container_auto_update(container: Container, enabled: bool, env_id: str = "0", agent_token: str | None = None) -> Any:
