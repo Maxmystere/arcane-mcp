@@ -627,6 +627,11 @@ async def execute_operation(operation: Operation, *, mode: str) -> Any:
         failure = describe_failure(exc)
         _audit("operation_result", operation, mode, success=False, duration_ms=_elapsed_ms(started), error=summarize(failure.message))
         raise failure.with_prefix(f"{operation.action} failed: ") from exc
+    except BaseException:
+        # asyncio.CancelledError: the client gave up or the session dropped after the request left.
+        clear_cache()
+        _audit("operation_result", operation, mode, success=False, outcome="unknown", duration_ms=_elapsed_ms(started), error=CANCELLED)
+        raise
     clear_cache()
     failed = _reports_failure(result)
     _audit(
@@ -639,6 +644,10 @@ async def execute_operation(operation: Operation, *, mode: str) -> Any:
         error=summarize(str(result.get("error") or "the operation reported failure")) if failed else None,
     )
     return fit_to_budget(result)
+
+
+#: ``error`` of an audit entry for a call that was cancelled while its request was out.
+CANCELLED = "cancelled before Arcane answered; the request may have been applied — check the resource's state"
 
 
 def _elapsed_ms(started: float) -> int:
@@ -895,11 +904,17 @@ def _audited_directly(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Calla
         started = clock()
         error: str | None = None
         result: Any = None
+        cancelled = False
         try:
             result = await fn(*args, **kwargs)
             return result
         except Exception as exc:
             error = describe_failure(exc).message
+            raise
+        except BaseException:
+            # asyncio.CancelledError is not an Exception: without this branch a call that was
+            # cancelled mid-request was logged as a success.
+            cancelled, error = True, CANCELLED
             raise
         finally:
             handled = _accounted.get()
@@ -909,6 +924,7 @@ def _audited_directly(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Calla
                 failed = error is not None or _reports_failure(result)
                 get_audit_log().write(
                     "operation_result",
+                    outcome="unknown" if cancelled else None,
                     action=fn.__name__,
                     env_id=kwargs.get("env_id"),
                     classification=spec.cls.value,
