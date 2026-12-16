@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from ..client import agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, MAX_LIMIT, Detail, Limit, Start, clip, fetch_list, pick, short_id
@@ -13,6 +14,9 @@ from ..safety import propose_operation, tool
 #: ID of the scheduler job that runs the automatic updater
 #: (``backend/internal/scheduler/auto_update_job.go``).
 AUTO_UPDATE_JOB = "auto-update"
+
+#: Resources listed per group in a dry-run summary.
+MAX_DRY_RUN_ITEMS = 40
 
 #: Entries of oldImageVersions / newImageVersions kept in a compact history record.
 MAX_VERSION_ENTRIES = 3
@@ -80,17 +84,93 @@ def _first_entries(value: Any, count: int = MAX_VERSION_ENTRIES) -> Any:
     return kept
 
 
+def _main_image(images: Any) -> Any:
+    """``{"main": ref}`` -> ``ref`` (``resultFromModule`` in updater/service.go writes exactly that map)."""
+    if isinstance(images, dict):
+        return images.get("main") or next(iter(images.values()), None)
+    return None
+
+
+def _dry_run_summary(result: dict[str, Any]) -> dict[str, Any]:
+    """What a dry run of the updater found: the resources a real run would update, and why others are left alone.
+
+    With ``dryRun`` the engine (``kit.getarcane.app/updater`` v0.12.4) reports
+    every planned resource with status ``skipped`` and its old / new image
+    instead of pulling and recreating; a resource it would not touch is
+    ``skipped`` *with a reason* in ``error``.
+    """
+    would: list[dict[str, Any]] = []
+    left: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    items = result.get("items")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        entry = pick(item, "resourceType", "resourceName")
+        if item.get("resourceId"):
+            entry["resourceId"] = short_id(item["resourceId"])
+        old, new = _main_image(item.get("oldImages")), _main_image(item.get("newImages"))
+        reason = item.get("error")
+        if item.get("status") == "failed":
+            failed.append({**entry, "error": clip(reason or "failed", 200)})
+        elif not reason and new and (item.get("updateAvailable") is True or item.get("resourceType") == "image"):
+            would.append({**entry, "from": old, "to": new})
+        else:
+            left.append({**entry, "reason": clip(reason or item.get("status") or "no update", 200)})
+    out: dict[str, Any] = {
+        "dry_run": True,
+        "would_update_count": len(would),
+        "would_update": would[:MAX_DRY_RUN_ITEMS],
+        "not_updated_count": len(left),
+        "not_updated": left[:MAX_DRY_RUN_ITEMS],
+    }
+    if failed:
+        out["failed"] = failed[:MAX_DRY_RUN_ITEMS]
+    out.update(pick(result, "checked", "activityId", "duration"))
+    out["note"] = (
+        "Preview only: nothing was pulled or recreated. Arcane still records it (an auto_update activity and "
+        "'skipped' rows in the updater history). Call run_updater without dry_run to apply."
+    )
+    return out
+
+
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
-    async def run_updater(env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Run the updater to apply pending container updates. Requires confirmation via confirmation_token."""
+    async def run_updater(
+        env_id: str = "0",
+        dry_run: Annotated[
+            bool, Field(description="true: only report what a run would update; nothing is pulled or recreated, no confirmation.")
+        ] = False,
+        include_excluded: Annotated[
+            bool,
+            Field(
+                description="true: also update containers excluded from auto-update (opt-out label or settings); default leaves them alone."
+            ),
+        ] = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """Run Arcane's updater now: pull newer images and recreate every container with a pending update. Asks for confirmation.
+
+        dry_run=true returns the list of what would be updated instead.
+        """
+        path = agent_path(env_id, "updater", "run")
+        # updater/handler.go RunUpdater: IgnoreSettingsExclusions = !automatic.  Without the
+        # parameter a manual run also updates the containers the user excluded from updates.
+        params = None if include_excluded else {"automatic": "true"}
+        if dry_run:
+            body = await api_request("POST", path, params=params, json={"dryRun": True}, agent_token=agent_token)
+            return _dry_run_summary(_unwrap(body))
         return await propose_operation(
             action="run_updater",
             target=env_id,
-            endpoint=agent_path(env_id, "updater", "run"),
+            endpoint=path,
             method="POST",
+            params=params,
             env_id=env_id,
             agent_token=agent_token,
+            warning=f"Runs the updater on environment {env_id}: every container with a pending image update"
+            + (", INCLUDING those excluded from auto-update," if include_excluded else "")
+            + " is recreated on the newer image, one after the other. Use dry_run=true first to see which.",
         )
 
     @tool(mcp)

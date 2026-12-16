@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -9,7 +10,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import updater
-from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, register_operations
+from tests.conftest import PROPOSAL_KEYS, audit_entries, call_tool, call_tool_error, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0/updater"
@@ -217,9 +218,12 @@ async def test_updater_read_http_error_shape(mcp: FastMCP, httpx_mock: Any) -> N
 
 @pytest.mark.asyncio
 async def test_run_updater_requires_confirmation(mcp: FastMCP, httpx_mock: Any) -> None:
-    """run_updater only issues a token; the POST is sent, without a body, on confirm_operation."""
+    """run_updater only issues a token; the POST is sent, without a body, on confirm_operation.
+
+    ``automatic=true`` makes the run honour the containers excluded from updates (the default of the tool).
+    """
     register_operations(mcp)
-    httpx_mock.add_response(url=f"{BASE}/run", method="POST", json={"updated": 2})
+    httpx_mock.add_response(url=f"{BASE}/run?automatic=true", method="POST", json={"updated": 2})
     proposal = await call_tool(mcp, "run_updater")
     assert set(proposal) == PROPOSAL_KEYS
     assert proposal["target"] == "0"
@@ -277,4 +281,157 @@ async def test_run_updater_replays_the_encoded_path(mcp: FastMCP, httpx_mock: An
 
     result = await call_tool_error(mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result
-    assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/up%2Fx/updater/run"
+    assert httpx_mock.get_requests()[0].url.raw_path == b"/api/agents/up%2Fx/updater/run?automatic=true"
+
+
+# ── run_updater: dry run and exclusions (Phase 4) ──────────────────────
+
+#: ``UpdaterResult`` of a dry run, as the engine reports it (kit.getarcane.app/updater v0.12.4):
+#: a planned resource is ``skipped`` with old / new image, one it leaves alone is ``skipped`` with a reason.
+DRY_RUN = {
+    "success": True,
+    "data": {
+        "activityId": "act-7",
+        "duration": "1.2s",
+        "checked": 4,
+        "updated": 0,
+        "skipped": 4,
+        "failed": 0,
+        "items": [
+            {
+                "resourceId": "4f9a" * 16,
+                "resourceName": "radarr",
+                "resourceType": "container",
+                "status": "skipped",
+                "updateAvailable": True,
+                "oldImages": {"main": "lscr.io/linuxserver/radarr:5.2.6"},
+                "newImages": {"main": "lscr.io/linuxserver/radarr:5.3.0"},
+            },
+            {
+                "resourceId": "docker.io/library/redis:7",
+                "resourceName": "docker.io/library/redis:7",
+                "resourceType": "image",
+                "status": "skipped",
+                "oldImages": {"main": "docker.io/library/redis:7"},
+                "newImages": {"main": "docker.io/library/redis:7"},
+            },
+            {
+                "resourceId": "ab12" * 16,
+                "resourceName": "db",
+                "resourceType": "container",
+                "status": "skipped",
+                "error": "excluded by label",
+            },
+            {
+                "resourceId": "cd34" * 16,
+                "resourceName": "pinned",
+                "resourceType": "container",
+                "status": "skipped",
+                "updateAvailable": False,
+            },
+        ],
+    },
+}
+
+
+def test_dry_run_and_automatic_are_in_the_spec() -> None:
+    """``UpdaterOptions.dryRun`` (body) and ``automatic`` (query) exist on POST /updater/run in v3.1.1."""
+    spec = load_spec()
+    assert spec.accepts_query_param("POST", "/agents/{id}/updater/run", "automatic")
+    options = spec.document["components"]["schemas"]["UpdaterOptions"]["properties"]
+    assert options["dryRun"]["type"] == "boolean"
+
+
+@pytest.mark.asyncio
+async def test_run_updater_dry_run_previews_without_confirmation(mcp: FastMCP, httpx_mock: Any) -> None:
+    """dry_run=True sends ``{"dryRun": true}`` at once — nothing is pulled or recreated — and says what a run would update."""
+    httpx_mock.add_response(url=f"{BASE}/run?automatic=true", method="POST", json=DRY_RUN)
+    result = await call_tool(mcp, "run_updater", dry_run=True)
+    assert "confirmation_token" not in result and len(get_token_store()) == 0
+    (request,) = httpx_mock.get_requests()
+    assert json.loads(request.content) == {"dryRun": True}
+
+    assert result["dry_run"] is True
+    assert result["would_update_count"] == 2
+    assert result["would_update"] == [
+        {
+            "resourceType": "container",
+            "resourceName": "radarr",
+            "resourceId": "4f9a4f9a4f9a",
+            "from": "lscr.io/linuxserver/radarr:5.2.6",
+            "to": "lscr.io/linuxserver/radarr:5.3.0",
+        },
+        {
+            "resourceType": "image",
+            "resourceName": "docker.io/library/redis:7",
+            "resourceId": "docker.io/library/redis:7",
+            "from": "docker.io/library/redis:7",
+            "to": "docker.io/library/redis:7",
+        },
+    ]
+    assert result["not_updated_count"] == 2
+    assert [(item["resourceName"], item["reason"]) for item in result["not_updated"]] == [
+        ("db", "excluded by label"),
+        ("pinned", "skipped"),
+    ]
+    assert result["checked"] == 4 and result["activityId"] == "act-7"
+    assert "nothing was pulled or recreated" in result["note"] and "updater history" in result["note"]
+
+
+@pytest.mark.asyncio
+async def test_run_updater_dry_run_is_audited_as_a_direct_write(mcp: FastMCP, httpx_mock: Any) -> None:
+    """The preview is a POST that Arcane records (activity, history rows): it is logged, with ``dryRun`` visible."""
+    httpx_mock.add_response(method="POST", json=DRY_RUN)
+    await call_tool(mcp, "run_updater", dry_run=True)
+    (entry,) = audit_entries()
+    assert (entry["event"], entry["mode"], entry["action"], entry["success"]) == ("operation_result", "direct", "run_updater", True)
+
+
+@pytest.mark.asyncio
+async def test_run_updater_dry_run_reports_failed_items_and_bounds_long_lists(mcp: FastMCP, httpx_mock: Any) -> None:
+    items = [
+        {"resourceId": f"{i:064x}", "resourceName": f"c{i}", "resourceType": "container", "status": "skipped", "updateAvailable": True}
+        | {"newImages": {"main": f"app:{i}"}}
+        for i in range(120)
+    ]
+    items.append(
+        {"resourceId": "x", "resourceName": "broken", "resourceType": "container", "status": "failed", "error": "registry timeout"}
+    )
+    httpx_mock.add_response(method="POST", json={"success": True, "data": {"items": items, "checked": 121, "failed": 1}})
+    result = await call_tool(mcp, "run_updater", dry_run=True)
+    assert result["would_update_count"] == 120 and len(result["would_update"]) == updater.MAX_DRY_RUN_ITEMS
+    assert result["failed"] == [{"resourceType": "container", "resourceName": "broken", "resourceId": "x", "error": "registry timeout"}]
+
+
+@pytest.mark.asyncio
+async def test_run_updater_honours_exclusions_unless_asked_not_to(mcp: FastMCP, httpx_mock: Any) -> None:
+    """Without ``automatic=true`` Arcane's manual run also updates containers excluded from updates (updater/handler.go:55)."""
+    default = await call_tool(mcp, "run_updater")
+    entry = get_token_store().peek(default["confirmation_token"])
+    assert entry is not None and entry.params == {"automatic": "true"} and entry.body is None
+    assert "INCLUDING" not in default["warning"] and "dry_run=true" in default["warning"]
+
+    everything = await call_tool(mcp, "run_updater", include_excluded=True)
+    entry = get_token_store().peek(everything["confirmation_token"])
+    assert entry is not None and entry.params is None
+    assert "INCLUDING those excluded from auto-update" in everything["warning"]
+    assert httpx_mock.get_requests() == []
+
+    httpx_mock.add_response(url=f"{BASE}/run", method="POST", json=DRY_RUN)
+    await call_tool(mcp, "run_updater", dry_run=True, include_excluded=True)
+    assert "automatic" not in httpx_mock.get_requests()[0].url.params
+
+
+@pytest.mark.asyncio
+async def test_run_updater_dry_run_failure_is_an_mcp_error(mcp: FastMCP, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="POST", status_code=409, json={"detail": "Failed to run updater: an update is already running"})
+    text = await call_tool_error(mcp, "run_updater", dry_run=True)
+    assert text.startswith("run_updater failed: POST /api/agents/0/updater/run failed: HTTP 409: Failed to run updater")
+
+
+@pytest.mark.asyncio
+async def test_run_updater_description_is_mode_neutral(mcp: FastMCP) -> None:
+    tool = await mcp.get_tool("run_updater")
+    assert "confirmation_token" not in tool.description and "Asks for confirmation" in tool.description
+    assert tool.parameters["properties"]["dry_run"]["default"] is False
+    assert tool.parameters["properties"]["include_excluded"]["default"] is False
