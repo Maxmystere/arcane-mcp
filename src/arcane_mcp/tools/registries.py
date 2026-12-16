@@ -8,20 +8,71 @@ tool signatures for API compatibility but no longer affects the URL.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
-from ..client import api_path, api_request, handle_api_errors, paginate_all
+from ..client import api_path, api_request, handle_api_errors
+from ..listing import DEFAULT_LIMIT, clip, fetch_list, pick
 from ..safety import propose_operation
+
+#: ``ContainerRegistry`` fields that hold a credential.  ``token`` and
+#: ``awsSecretAccessKey`` are write-only in the v3.1.1 schema and ``ecrToken``
+#: exists only on the database model, so Arcane should never send them — a
+#: list result drops them anyway, in compact and in detail form.
+_CREDENTIAL_FIELDS = frozenset({"token", "awsSecretAccessKey", "ecrToken", "password"})
+
+
+def _registry_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact ``ContainerRegistry``: what identifies a registry, never a credential."""
+    out = pick(item, "id", "url", "username", "registryType", "enabled")
+    if item.get("description"):
+        out["description"] = clip(item["description"], 100)
+    return out
+
+
+def _registry_detail(item: dict[str, Any]) -> dict[str, Any]:
+    """The full record minus credential fields."""
+    return {key: value for key, value in item.items() if key not in _CREDENTIAL_FIELDS}
 
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
-    async def list_registries(env_id: str = "0", agent_token: str | None = None) -> Any:
-        """List all container registries (global; paginated)."""
-        return await paginate_all(api_path("registries"), agent_token=agent_token)
+    async def list_registries(
+        env_id: str = "0",
+        search: str | None = None,
+        sort: Literal["url", "username", "description", "registryType", "enabled", "insecure", "createdAt", "updatedAt"] | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        start: int = 0,
+        detail: bool = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """List the configured container registries (compact: id, url, username, registryType, enabled, description).
+
+        Registries are global: env_id is accepted but not used. Credentials (token,
+        AWS secret key) are never part of the result, also with detail=True.
+
+        Filters (optional):
+        - search: substring of the registry URL, username or description - use it to find one
+          registry ("ghcr.io") and get the id that get_registry / test_registry / update_registry need.
+        - sort / order: column and asc/desc.
+
+        Returns at most `limit` items (default 50) from offset `start`, with total and has_more
+        (next_start when there is more). detail=True adds host, namespace, repositoryNames,
+        insecure, AWS region / access key ID and timestamps.
+        """
+        return await fetch_list(
+            api_path("registries"),
+            params={"search": search, "sort": sort, "order": order},
+            limit=limit,
+            start=start,
+            # Not fetch_list's own detail switch: full records are filtered too.
+            compact=_registry_detail if detail else _registry_summary,
+            filters_hint="Filters: search.",
+            agent_token=agent_token,
+        )
 
     @mcp.tool()
     @handle_api_errors

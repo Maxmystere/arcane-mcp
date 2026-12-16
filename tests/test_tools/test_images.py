@@ -30,43 +30,45 @@ def _page(data: list[dict[str, Any]], has_next: bool = False) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_list_images_paginates(mcp: Any, httpx_mock: Any) -> None:
-    """list_images walks every page instead of stopping at the first 20."""
-    first = _page([{"id": "img1", "repo": "nginx"}], has_next=True)
-    second = _page([{"id": "img2", "repo": "redis"}])
+async def test_list_images_follows_pages_up_to_the_limit(mcp: Any, httpx_mock: Any) -> None:
+    """list_images keeps paging while hasNextPage is true (filters and compact output: test_image_lists.py)."""
+    first = _page([{"id": "img1", "repoTags": ["nginx:1"]}], has_next=True)
+    second = _page([{"id": "img2", "repoTags": ["redis:7"]}])
 
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/images",
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "50"},
         json=first,
     )
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/images",
         method="GET",
-        match_params={"start": "1", "limit": "100"},
+        match_params={"start": "1", "limit": "49"},
         json=second,
     )
 
     result = await call_tool(mcp, "list_images")
 
-    assert [image["id"] for image in result["data"]] == ["img1", "img2"]
-    assert result["pagination"]["totalItems"] == 2
+    assert [image["id"] for image in result["items"]] == ["img1", "img2"]
+    assert result["returned"] == 2
+    assert result["has_more"] is False
     assert len(httpx_mock.get_requests()) == 2
 
 
 @pytest.mark.asyncio
 async def test_list_images_single_page(mcp: Any, httpx_mock: Any) -> None:
-    """A single-page envelope is returned once the server reports no next page."""
+    """One request when the server reports no next page; the result uses the shared list shape."""
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/images",
         method="GET",
-        match_params={"start": "0", "limit": "100"},
-        json=_page([{"id": "img1", "repo": "nginx"}]),
+        match_params={"start": "0", "limit": "50"},
+        json=_page([{"id": "img1", "repoTags": ["nginx:1"], "repo": "nginx"}]),
     )
     result = await call_tool(mcp, "list_images")
-    assert result["data"] == [{"id": "img1", "repo": "nginx"}]
-    assert httpx_mock.get_requests()[0].url.params["limit"] == "100"
+    assert result["items"] == [{"id": "img1", "repoTags": ["nginx:1"]}]
+    assert "data" not in result and "pagination" not in result
+    assert len(httpx_mock.get_requests()) == 1
 
 
 # ── pull / build stream ────────────────────────────────────────────────
@@ -216,6 +218,7 @@ IMAGE_ID_TOOLS = [
     ("get_image_attestations", "name"),
     ("scan_image_vulnerabilities", "image_id"),
     ("get_image_vulnerabilities", "image_id"),
+    ("list_image_vulnerabilities", "image_id"),
     ("get_vulnerability_summary", "image_id"),
 ]
 

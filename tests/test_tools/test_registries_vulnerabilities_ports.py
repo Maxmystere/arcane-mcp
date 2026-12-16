@@ -43,17 +43,17 @@ async def test_list_registries_is_global_and_paginated(v3_mcp: FastMCP, httpx_mo
     """list_registries hits /api/registries (no env_id) and walks pages."""
     url = f"{BASE}/api/registries"
     httpx_mock.add_response(
-        url=f"{url}?start=0&limit=100",
+        url=f"{url}?start=0&limit=50",
         method="GET",
         json={"data": [{"id": "r1"}], "pagination": {"hasNextPage": True}, "success": True},
     )
     httpx_mock.add_response(
-        url=f"{url}?start=1&limit=100",
+        url=f"{url}?start=1&limit=49",
         method="GET",
         json={"data": [{"id": "r2"}], "pagination": {"hasNextPage": False}, "success": True},
     )
     result = await call_tool(v3_mcp, "list_registries")
-    assert [r["id"] for r in result["data"]] == ["r1", "r2"]
+    assert [r["id"] for r in result["items"]] == ["r1", "r2"]
 
     requests = httpx_mock.get_requests()
     assert len(requests) == 2
@@ -143,17 +143,17 @@ async def test_list_all_vulnerabilities_paginates(v3_mcp: FastMCP, httpx_mock: A
     """list_all_vulnerabilities walks /vulnerabilities/all pages."""
     url = f"{AGENT}/vulnerabilities/all"
     httpx_mock.add_response(
-        url=f"{url}?start=0&limit=100",
+        url=f"{url}?start=0&limit=50",
         method="GET",
-        json={"data": [{"id": "v1"}], "pagination": {"hasNextPage": True}, "success": True},
+        json={"data": [{"vulnerabilityId": "v1"}], "pagination": {"hasNextPage": True}, "success": True},
     )
     httpx_mock.add_response(
-        url=f"{url}?start=1&limit=100",
+        url=f"{url}?start=1&limit=49",
         method="GET",
-        json={"data": [{"id": "v2"}], "pagination": {"hasNextPage": False}, "success": True},
+        json={"data": [{"vulnerabilityId": "v2"}], "pagination": {"hasNextPage": False}, "success": True},
     )
     result = await call_tool(v3_mcp, "list_all_vulnerabilities")
-    assert [v["id"] for v in result["data"]] == ["v1", "v2"]
+    assert [v["vulnerabilityId"] for v in result["items"]] == ["v1", "v2"]
     assert len(httpx_mock.get_requests()) == 2
 
 
@@ -168,14 +168,14 @@ async def test_ignore_vulnerability_posts_ignored_collection(v3_mcp: FastMCP, ht
     result = await call_tool(
         v3_mcp,
         "ignore_vulnerability",
-        image_id="sha256:abc123",
+        image_id="sha256:" + "ab" * 32,
         vulnerability_id="CVE-2023-1234",
         pkg_name="openssl",
         reason="False positive",
     )
     assert result == {"id": "ign1"}
     assert request_body(httpx_mock.get_request()) == {
-        "imageId": "sha256:abc123",
+        "imageId": "sha256:" + "ab" * 32,
         "vulnerabilityId": "CVE-2023-1234",
         "pkgName": "openssl",
         "reason": "False positive",
@@ -187,12 +187,12 @@ async def test_list_ignored_vulnerabilities_paginates(v3_mcp: FastMCP, httpx_moc
     """list_ignored_vulnerabilities reads /vulnerabilities/ignored."""
     url = f"{AGENT}/vulnerabilities/ignored"
     httpx_mock.add_response(
-        url=f"{url}?start=0&limit=100",
+        url=f"{url}?start=0&limit=50",
         method="GET",
         json={"data": [{"id": "ign1"}], "pagination": {"hasNextPage": False}, "success": True},
     )
     result = await call_tool(v3_mcp, "list_ignored_vulnerabilities")
-    assert [i["id"] for i in result["data"]] == ["ign1"]
+    assert [i["id"] for i in result["items"]] == ["ign1"]
     assert httpx_mock.get_request().url.params["start"] == "0"
 
 
@@ -230,10 +230,10 @@ async def test_list_ports_paginates(v3_mcp: FastMCP, httpx_mock: Any) -> None:
     """list_ports reads the paginated /agents/{id}/ports."""
     url = f"{AGENT}/ports"
     httpx_mock.add_response(
-        url=f"{url}?start=0&limit=100",
+        url=f"{url}?start=0&limit=50",
         method="GET",
-        json={"data": [{"id": "p1"}], "pagination": {"hasNextPage": False}, "success": True},
+        json={"data": [{"id": "p1", "hostPort": 8080}], "pagination": {"hasNextPage": False}, "success": True},
     )
     result = await call_tool(v3_mcp, "list_ports")
-    assert [p["id"] for p in result["data"]] == ["p1"]
-    assert httpx_mock.get_request().url.params["limit"] == "100"
+    assert result["items"] == [{"hostPort": 8080}]
+    assert httpx_mock.get_request().url.params["limit"] == "50"
