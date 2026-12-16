@@ -131,6 +131,75 @@ def redact(value: Any) -> Any:
     return value
 
 
+#: One ``NAME=value`` string: an entry of a container's ``env`` list, or a ``--flag=value`` argument.
+_NAMED_VALUE = re.compile(r"(?s)\A(?P<name>-{0,2}[A-Za-z0-9_.-]+)=(?P<value>.+)\Z")
+
+
+#: Keys whose string value is a whole file (a compose file, ``.env`` content, a file read from a
+#: project or volume): :func:`mask_secrets` treats it as free text, not as one value.
+TEXT_KEYS = frozenset({"composeContent", "envContent", "content"})
+
+
+def mask_secrets(value: Any, text_keys: frozenset[str] = TEXT_KEYS) -> tuple[Any, int]:
+    """A copy of a tool *result* with secret values replaced, and how many values were replaced.
+
+    For what the model is shown (container inspect output: ``config.env``,
+    ``labels``; project records with their compose and ``.env`` files), where
+    :func:`redact` would be too coarse: it replaces whatever sits under a
+    secret-looking key, and in an inspect result that can be a whole network
+    called ``keycloak_default``.  Same name list as everywhere else
+    (:func:`is_secret_key`); only *string* values are touched:
+
+    * a string ``NAME=value`` (an ``env`` entry, a ``--password=...``
+      argument) whose NAME looks secret becomes ``NAME=[redacted]``;
+    * a string under a secret-looking dict key (a label, an env map entry),
+      also as an item of a list under such a key, becomes ``[redacted]``; a
+      dict under such a key is walked;
+    * a string under one of ``text_keys`` is a file: every secret-looking
+      ``NAME=value`` / ``NAME: value`` line in it loses its value
+      (:func:`redact_text`);
+    * the ``user:password@`` part of a URL is replaced in every string.
+
+    Empty strings are left alone (nothing to hide).
+    """
+    count = 0
+
+    def userinfo(item: str) -> str:
+        nonlocal count
+        cleaned, found = _URL_USERINFO.subn(lambda match: f"{match.group('scheme')}{REDACTED}@", item)
+        count += found
+        return cleaned
+
+    def text(item: str) -> str:
+        nonlocal count
+        named = _NAMED_VALUE.match(item)
+        if named is not None and is_secret_key(named.group("name")):
+            count += 1
+            return f"{named.group('name')}={REDACTED}"
+        return userinfo(item)
+
+    def file_text(item: str) -> str:
+        nonlocal count
+        cleaned, found = _SECRET_ASSIGNMENT.subn(lambda match: f"{match.group('name')}{match.group('sep')}{REDACTED}", userinfo(item))
+        count += found
+        return cleaned
+
+    def walk(item: Any, key: object = None) -> Any:
+        nonlocal count
+        if isinstance(item, dict):
+            return {name: walk(child, name) for name, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [walk(child, key) for child in item]  # ``"tokens": ["a", "b"]``: the key covers the items
+        if isinstance(item, str) and item:
+            if is_secret_key(key):
+                count += 1
+                return REDACTED
+            return file_text(item) if key in text_keys else text(item)
+        return item
+
+    return walk(value), count
+
+
 def _clip(text: str, limit: int = _MAX_STRING) -> str:
     return text if len(text) <= limit else f"{text[:limit]}… [{len(text) - limit} more chars]"
 

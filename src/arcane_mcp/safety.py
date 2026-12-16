@@ -40,7 +40,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, ParamSpec
+from typing import Annotated, Any, Literal, ParamSpec
 
 import mcp.types as mt
 from fastmcp import Context, FastMCP
@@ -48,8 +48,9 @@ from fastmcp.server.dependencies import get_context
 from fastmcp.server.elicitation import AcceptedElicitation
 from mcp.shared.exceptions import McpError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
-from .audit import get_audit_log, summarize
+from .audit import REDACTED, get_audit_log, mask_secrets, summarize
 from .budget import fit_to_budget
 from .client import ToolFailure, api_request, describe_failure, handle_api_errors, multipart_fields, request_line, sent_changes
 from .resolve import clear_cache
@@ -188,7 +189,9 @@ TOOLS: dict[str, ToolSpec] = {
     "archive_project": _write("Archive project", idempotent=True),
     "unarchive_project": _write("Unarchive project", idempotent=True),
     "restart_project": _write("Restart project", gated=True),
-    "deploy_project": _destructive("Deploy new project"),
+    # Creates the project (stopped) from compose content; nothing runs until it is redeployed.  Gated
+    # all the same: the file it stores is what the next deploy executes (privileged, host mounts ...).
+    "deploy_project": _write("Create project", gated=True),
     "update_project": _destructive("Update project compose", idempotent=True),
     "update_project_images": _destructive("Update project images"),
     "update_project_services": _destructive("Update project services to new tags"),
@@ -282,6 +285,50 @@ def annotations_for(spec: ToolSpec) -> ToolAnnotations:
     )
 
 
+_CLASSIFICATION_HEAD = """# Tool classification
+
+Generated from `arcane_mcp.safety.TOOLS`, the one table that decides each tool's title, its MCP
+annotations and whether it asks for confirmation. Do not edit: `tests/test_classification.py`
+fails when this file and the table differ. Regenerate with
+
+    uv run python -c "from arcane_mcp.safety import classification_document as d; print(d(), end='')" > docs/tool-classification.md
+
+* **read** — changes nothing on the Arcane side: only `GET` / `HEAD` requests, or a local helper.
+  `readOnlyHint` is true for these tools and for no other.
+* **write** — changes state without deleting anything (start, stop, create, pull, settings).
+* **destructive** — removes or replaces something the API cannot bring back (containers, volumes,
+  images, records, a running deployment). `destructiveHint` is true.
+
+`openWorldHint` is false for every tool: the server only talks to the configured Arcane instance.
+
+"Asks" means the tool goes through `propose_operation`. What happens then depends on
+`ARCANE_MCP_CONFIRM`: `elicit` (default) asks the user through MCP elicitation and runs on an
+explicit yes; `token` returns a `confirmation_token` for `confirm_operation` — a second look for
+the agent, not approval by a person; `none` runs at once, for clients that ask their user before
+every tool call. Every destructive tool asks, and so do the few writes that hit many containers at
+once or store a compose file. A tool with a `dry_run` argument only reports while that is true
+(the default). Every change is written to the audit log in every mode.
+"""
+
+
+def classification_document() -> str:
+    """:data:`TOOLS` as the Markdown document ``docs/tool-classification.md`` (a test keeps the file in step)."""
+    counts = {cls: sum(1 for spec in TOOLS.values() if spec.cls is cls) for cls in ToolClass}
+    summary = ", ".join(f"{count} {cls.value}" for cls, count in counts.items())
+    lines = [
+        _CLASSIFICATION_HEAD,
+        f"{len(TOOLS)} tools: {summary}; {sum(1 for spec in TOOLS.values() if spec.gated)} ask for confirmation.",
+        "",
+        "| tool | title | class | asks | readOnlyHint | destructiveHint | idempotentHint |",
+        "|---|---|---|:-:|:-:|:-:|:-:|",
+    ]
+    for name, spec in TOOLS.items():
+        hints = annotations_for(spec)
+        flags = (spec.gated, hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint)
+        lines.append(f"| `{name}` | {spec.title} | {spec.cls.value} | " + " | ".join("yes" if flag else "no" for flag in flags) + " |")
+    return "\n".join(lines) + "\n"
+
+
 # ── Confirmation mode ──
 
 CONFIRM_ENV_VAR = "ARCANE_MCP_CONFIRM"
@@ -320,6 +367,18 @@ def token_tools_enabled() -> bool:
 
     True in ``token`` mode and in ``elicit`` mode (the fallback for clients
     without elicitation); false in ``none``, where gated tools run directly.
+    """
+    return confirm_mode() is not ConfirmMode.NONE
+
+
+def preview_wanted() -> bool:
+    """Should a gated tool spend GET requests on a preview for whoever approves?
+
+    Yes in ``elicit`` and ``token`` mode: the preview goes into the question to
+    the user or into the proposal.  No in ``none`` mode — the operation runs at
+    once and nobody inside this server reads it; the tool sends exactly its
+    one changing request.  (A ``dry_run`` is not a gated call and always
+    previews.)
     """
     return confirm_mode() is not ConfirmMode.NONE
 
@@ -862,6 +921,46 @@ def _audited_directly(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Calla
     return wrapper
 
 
+class _Unmasked(dict[str, Any]):
+    """A result that carries a credential on purpose; see :func:`unmasked`."""
+
+
+def unmasked(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Mark a tool result that must reach the model as it is, credentials included.
+
+    Every tool result passes :func:`arcane_mcp.audit.mask_secrets` in
+    :func:`tool` — so a tool that forgets about secrets leaks none.  The few
+    results that exist to hand a credential out say so by returning this:
+    ``reveal_secrets=True`` (:func:`sensitive_result`), the token of a webhook
+    that was just created, and records a module has filtered field by field
+    itself (registries).  ``tests/test_no_secret_leaks.py`` lists them.
+    """
+    return _Unmasked(result)
+
+
+#: Keys of a result that look secret by name but are the model's to use.
+_NOT_SECRET_KEYS = frozenset({"confirmation_token"})
+
+
+def _mask_output(result: Any) -> Any:
+    """The default for everything a tool returns: secret-looking values replaced (proposals and results alike)."""
+    if isinstance(result, _Unmasked):
+        return dict(result)
+    masked, _ = mask_secrets(result)
+    if isinstance(result, Mapping):
+        for key in _NOT_SECRET_KEYS & set(result):
+            masked[key] = result[key]
+    return masked
+
+
+def _masked(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+        return _mask_output(await fn(*args, **kwargs))
+
+    return wrapper
+
+
 def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, Awaitable[Any]]]:
     """Register a tool function on ``mcp`` — the only way a tool module registers one.
 
@@ -873,16 +972,18 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
 
     The function's name is looked up in :data:`TOOLS` (no row, no tool), which
     supplies the title and the MCP annotations.  Failures become MCP errors
-    and results are bounded (:func:`arcane_mcp.client.handle_api_errors`).  A
-    ``write`` / ``destructive`` tool that sends a changing request without
-    going through :func:`propose_operation` is audited here: one
-    ``operation_result`` entry with ``mode: "direct"`` per call.
+    and results are bounded (:func:`arcane_mcp.client.handle_api_errors`).
+    Secret-looking values in the result are replaced (:func:`_mask_output`)
+    unless the tool marked it :func:`unmasked`.  A ``write`` / ``destructive``
+    tool that sends a changing request without going through
+    :func:`propose_operation` is audited here: one ``operation_result`` entry
+    with ``mode: "direct"`` per call.
     """
 
     def decorate(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
         spec = tool_spec(fn.__name__)
         inner = fn if spec.cls is ToolClass.READ else _audited_directly(fn, spec)
-        wrapped = handle_api_errors(inner)
+        wrapped = handle_api_errors(_masked(inner))
         mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
         return wrapped
 
@@ -890,8 +991,83 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
 
 
 SENSITIVE_WARNING = "This response may contain sensitive data (env vars, secrets, config). Handle with care."
+REDACTED_NOTE = (
+    "Secret-looking values (env vars, labels, lines of compose / .env files, URL passwords) are shown as [redacted]. "
+    "Call again with reveal_secrets=true only when the user needs the real values, e.g. to edit and write the file back."
+)
+
+#: The ``reveal_secrets`` argument of every read tool whose result can carry credentials.
+RevealSecrets = Annotated[
+    bool,
+    Field(
+        description="true: return secret-looking values (names containing token, password, secret, key, credential ...) "
+        "instead of [redacted]. Only when the user needs them; the call is written to the audit log."
+    ),
+]
 
 
 def sensitive_result(data: Any) -> dict[str, Any]:
-    """Wrap a result that can contain secrets (inspect output, compose files) with a warning for the model."""
-    return {"classification": "credential_sensitive", "warning": SENSITIVE_WARNING, "data": data}
+    """Wrap a result that is handed out *with* its secrets (``reveal_secrets=True``, a file read) with a warning for the model."""
+    return unmasked({"classification": "credential_sensitive", "warning": SENSITIVE_WARNING, "data": data})
+
+
+def masked_result(data: Any) -> dict[str, Any]:
+    """Wrap an inspect-style result with its secret values replaced (:func:`arcane_mcp.audit.mask_secrets`).
+
+    The default form of a result that carries container env vars, labels or
+    compose / ``.env`` files.  ``secrets_redacted`` is the number of values
+    replaced; the ``note`` is only there when something was.
+    """
+    masked, count = mask_secrets(data)
+    result: dict[str, Any] = {"secrets_redacted": count}
+    if count:
+        result["note"] = REDACTED_NOTE
+    result["data"] = masked
+    return result
+
+
+def audit_disclosure(action: str, target: str, env_id: str | None = "0") -> None:
+    """Record that a read tool handed out unredacted secrets (``reveal_secrets=True``).
+
+    A read is on neither audit path (it proposes nothing and sends no changing
+    request), so this is written once the tool holds the data.  One
+    ``secrets_revealed`` entry: which tool, on what, where — never the values.
+    """
+    get_audit_log().write(
+        "secrets_revealed",
+        action=action,
+        target=target,
+        env_id=env_id,
+        classification=tool_spec(action).cls.value,
+    )
+
+
+def secret_bearing_result(data: Any, *, reveal: bool, action: str, target: str, env_id: str | None = "0") -> dict[str, Any]:
+    """What a read tool returns for data that can hold credentials — the one place that decides masked or not.
+
+    Default: :func:`masked_result`.  With the tool's ``reveal_secrets=True``:
+    the data as Arcane sent it (:func:`sensitive_result`), and one audit entry
+    (:func:`audit_disclosure`).  Call it after the fetch, so a failed read
+    records nothing.  ``data`` is the API answer: Arcane's ``{"success",
+    "data"}`` envelope is taken off, so the record sits directly under
+    ``data`` of the result.
+    """
+    if isinstance(data, Mapping) and "data" in data and isinstance(data.get("success"), bool):
+        data = data["data"]
+    if not reveal:
+        return masked_result(data)
+    audit_disclosure(action, target, env_id)
+    return sensitive_result(data)
+
+
+def refuse_masked_content(content: str | None, what: str) -> None:
+    """Refuse to write back a file that came from a masked read (it still holds ``[redacted]`` placeholders).
+
+    Without this an agent that reads a compose file, changes one line and
+    saves it would replace every secret in it with the literal placeholder.
+    """
+    if content is not None and REDACTED in content:
+        raise ToolFailure(
+            f"The {what} contains the placeholder {REDACTED}: it is a masked copy, and saving it would overwrite the real secrets.",
+            hint="Read the file again with reveal_secrets=true, apply the change to that text and send it. Nothing was sent.",
+        )

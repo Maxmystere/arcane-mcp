@@ -38,6 +38,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+from .audit import mask_secrets
 from .budget import fit_to_budget
 from .client import api_request
 
@@ -192,7 +193,8 @@ async def fetch_list(
         must tolerate missing keys (use :func:`pick` / :func:`nested`).
     detail:
         The tool's ``detail`` argument: ``True`` returns the records as Arcane
-        sent them.
+        sent them (``@tool(mcp)`` replaces secret-looking values in whatever
+        a tool returns).
     include_total:
         Send ``includeTotal=true`` with the first page — only for endpoints
         whose spec has that parameter (events, activities, volume backups);
@@ -283,6 +285,10 @@ async def fetch_list(
 
     if not detail and compact is not None:
         items = [compact(item) if isinstance(item, dict) else item for item in items]
+    elif detail:
+        # Full records: mask here, before the budget is applied, so that the page that was cut to
+        # fit still fits (``@tool(mcp)`` masks every result anyway, but after the list was sized).
+        items, _ = mask_secrets(items)
 
     result: dict[str, Any] = {
         "total": total,

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from arcane_mcp import audit
-from arcane_mcp.audit import REDACTED, AuditLog, redact, redact_text, summarize
+from arcane_mcp.audit import REDACTED, AuditLog, mask_secrets, redact, redact_text, summarize
 
 
 def entries(path: Path) -> list[dict[str, Any]]:
@@ -413,6 +413,7 @@ def test_redaction_is_linear_in_the_length_of_the_text(text: str) -> None:
     started = time.perf_counter()
     redact_text(text)
     summarize({"log": text})
+    mask_secrets([text, "A=" + text])
     assert time.perf_counter() - started < 2.0
 
 
