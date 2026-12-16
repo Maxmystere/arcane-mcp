@@ -344,3 +344,50 @@ async def test_every_tool_fails_as_an_mcp_error_when_arcane_is_down(httpx_mock: 
     ):
         text = await call_tool_error(server, name, **args)
         assert text.startswith(f"{name} failed: ") and "could not connect to Arcane" in text, text
+
+
+# ── arguments that do not fit the schema ───────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_invalid_arguments_are_a_short_error_and_their_values_are_logged_nowhere() -> None:
+    """Regression: FastMCP logged pydantic's error list, and each error carries its ``input``.
+
+    For a missing or unknown argument the input is the whole argument dict,
+    so ``create_registry`` without ``name`` wrote the password to stderr — the
+    container log in the Hermes deployment.  The error text was pydantic's
+    multi-line dump instead of ``"<tool> failed: ... Hint: ..."``.
+    """
+    import logging
+
+    from fastmcp import Client
+
+    from tests.conftest import build_full_server
+
+    records: list[str] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    collector = Collect(level=logging.DEBUG)
+    targets = [logging.getLogger(name) for name in ("", "fastmcp", "fastmcp.server.server", "arcane_mcp")]
+    for target in targets:
+        target.addHandler(collector)
+    try:
+        async with Client(build_full_server()) as session:
+            arguments = {"url": "r.example.com", "username": "u", "password": "hunter2-arg", "insecure": "maybe-not-bool"}
+            result = await session.call_tool("create_registry", arguments, raise_on_error=False)
+    finally:
+        for target in targets:
+            target.removeHandler(collector)
+
+    text = result.content[0].text
+    assert result.is_error is True
+    assert text.startswith("create_registry failed: invalid arguments: ")
+    assert "name: Missing required argument" in text and "insecure: Unexpected keyword argument" in text
+    assert text.endswith("Hint: Nothing was sent. Check the tool's parameters and call again with corrected arguments.")
+    assert "hunter2-arg" not in text and "r.example.com" not in text and len(text) < 400
+    logged = "\n".join(records)
+    assert "Invalid arguments for tool 'create_registry'" in logged  # the warning is still there, without the values
+    assert "hunter2-arg" not in logged and "maybe-not-bool" not in logged

@@ -53,6 +53,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
+from pydantic import ValidationError as PydanticValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -634,8 +635,57 @@ def limit_tool_result(result: Any) -> Any:
     )
 
 
+#: Most argument errors one error text spells out.
+_MAX_ARGUMENT_ERRORS = 5
+_ARGUMENT_HINT = "Nothing was sent. Check the tool's parameters and call again with corrected arguments."
+
+
+def argument_errors(errors: Any) -> list[str]:
+    """``["name: Missing required argument", ...]`` from pydantic's error list — locations and messages, never the input.
+
+    Pydantic attaches the offending ``input`` to every error; for a missing
+    or unknown argument that is the *whole* argument dict, passwords included.
+    """
+    lines: list[str] = []
+    for error in errors if isinstance(errors, (list, tuple)) else []:
+        if not isinstance(error, dict):
+            continue
+        where = ".".join(str(part) for part in error.get("loc") or ()) or "arguments"
+        lines.append(f"{where}: {str(error.get('msg') or error.get('type') or 'invalid')[:160]}")
+    return lines
+
+
+class _NoArgumentValues(logging.Filter):
+    """Keep argument values out of FastMCP's "Invalid arguments for tool" warning.
+
+    FastMCP 3.3.1 (``server/server.py``) logs ``e.errors()`` of a failed
+    argument validation, and each error carries the input it was raised for.
+    The record is rewritten to locations and messages before any handler
+    formats it; nothing else is touched.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if (
+            isinstance(record.msg, str)
+            and record.msg.startswith("Invalid arguments for tool")
+            and isinstance(args, tuple)
+            and len(args) == 2
+        ):
+            record.args = (args[0], argument_errors(args[1]))
+        return True
+
+
 class ResponseBudgetMiddleware(Middleware):
-    """Shorten every tool result that exceeds ``ARCANE_MCP_MAX_RESPONSE_CHARS``."""
+    """Bound what leaves the server for a tool call: the result, the error text, and what an argument error says.
+
+    * a result above ``ARCANE_MCP_MAX_RESPONSE_CHARS`` is shortened;
+    * the text of an MCP error is bounded too;
+    * arguments that do not fit the tool's schema never reach the tool
+      function (and so not ``@tool(mcp)`` either): pydantic's error becomes
+      the same kind of short MCP error — ``"<tool> failed: invalid arguments:
+      <where>: <what>. Hint: ..."`` — without the values that were passed.
+    """
 
     async def on_call_tool(
         self,
@@ -644,6 +694,12 @@ class ResponseBudgetMiddleware(Middleware):
     ) -> ToolResult:
         try:
             result = await call_next(context)
+        except PydanticValidationError as exc:
+            lines = argument_errors(exc.errors(include_url=False, include_input=False, include_context=False))
+            shown = "; ".join(lines[:_MAX_ARGUMENT_ERRORS]) or "the arguments do not fit the tool's parameters"
+            more = f" (+{len(lines) - _MAX_ARGUMENT_ERRORS} more)" if len(lines) > _MAX_ARGUMENT_ERRORS else ""
+            text = f"{context.message.name} failed: invalid arguments: {shown}{more}. Hint: {_ARGUMENT_HINT}"
+            raise ToolError(fit_error_text(text)) from None  # ``from None``: the cause holds the input values
         except ToolError as exc:
             # An MCP error is text; it must not exceed the budget either.
             text = str(exc)
@@ -659,3 +715,6 @@ def install_response_budget(server: FastMCP) -> None:
     """Add :class:`ResponseBudgetMiddleware` to ``server`` (once)."""
     if not any(isinstance(middleware, ResponseBudgetMiddleware) for middleware in server.middleware):
         server.add_middleware(ResponseBudgetMiddleware())
+    fastmcp_log = logging.getLogger("fastmcp.server.server")
+    if not any(isinstance(existing, _NoArgumentValues) for existing in fastmcp_log.filters):
+        fastmcp_log.addFilter(_NoArgumentValues())
