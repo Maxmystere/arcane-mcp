@@ -7,7 +7,7 @@ source (no import side effects) so the old patterns cannot creep back in:
 * no ``httpx`` / ``require_client`` / ``get_client`` in a tool module — only
   ``client.api_request`` talks to the HTTP client;
 * no ``raise_for_status`` and no ``try`` block (``@handle_api_errors`` does it);
-* every path handed to ``api_request`` / ``paginate_all`` / ``propose_operation``
+* every path handed to ``api_request`` / ``fetch_list`` / ``propose_operation``
   is built by ``agent_path`` / ``agent_collection_path`` / ``api_path``, and
   no argument of those builders is an f-string, a concatenation or a
   pre-joined ``"a/b"`` literal;
@@ -42,8 +42,13 @@ PATH_BUILDERS = {"agent_path", "agent_collection_path", "api_path"}
 #: Helpers whose second positional argument is the request path ...
 PATH_SECOND = {"api_request", "try_api_request"}
 #: ... and whose first is.
-PATH_FIRST = {"paginate_all", "fetch_list"}
-HELPERS = PATH_BUILDERS | PATH_SECOND | PATH_FIRST | {"propose_operation", "resolve_project", "lookup_project", "suggest_projects"}
+PATH_FIRST = {"fetch_list", "fetch_events"}
+HELPERS = (
+    PATH_BUILDERS
+    | PATH_SECOND
+    | PATH_FIRST
+    | {"propose_operation", "resolve_project", "lookup_project", "suggest_projects", "resolve_image_id", "resolve_container_id"}
+)
 FORBIDDEN_NAMES = {
     "httpx",
     "require_client",
@@ -147,7 +152,7 @@ def test_all_tool_modules_are_checked() -> None:
         ('async def f(c):\n    return await api_request("GET", f"/api/agents/0/containers/{c}")\n', "path builder"),
         ('async def f(c):\n    return await api_request("GET", agent_path("0", f"containers/{c}"))\n', "interpolation"),
         ('async def f():\n    return await api_request("GET", agent_path("0", "images/updates/check"))\n', "pre-joined"),
-        ('async def f(c):\n    return await paginate_all("/api/agents/0/volumes")\n', "path builder"),
+        ('async def f(c):\n    return await fetch_events("/api/events/agent/" + c, limit=5)\n', "path builder"),
         ('async def f(c):\n    return await propose_operation(action="a", target=c, endpoint="/api/x/" + c)\n', "path builder"),
         ('async def f(c):\n    return await fetch_list(f"/api/agents/0/projects/{c}")\n', "path builder"),
         ('async def f(c):\n    return await try_api_request("GET", "/api/agents/0/jobs")\n', "path builder"),

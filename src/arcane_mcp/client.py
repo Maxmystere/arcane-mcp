@@ -8,8 +8,9 @@ to ``/api/agents/{env_id}`` (upstream PR #4731) — v3 serves no
 sub-paths onto a query parameter (``POST /containers/{id}?action=start``).
 
 Lists paginate: every v3 collection returns 20 items by default with a
-``pagination`` envelope, so :func:`paginate_all` walks the pages instead of
-letting an agent silently see the first 20 of 35.
+``pagination`` envelope.  List tools go through
+:func:`arcane_mcp.listing.fetch_list`, which pages up to the caller's ``limit``
+and always reports ``total`` / ``has_more``.
 """
 
 from __future__ import annotations
@@ -473,53 +474,3 @@ def parse_stream_response(resp: httpx.Response) -> dict[str, Any]:
             logs.append(record["log"])
 
     return result
-
-
-async def paginate_all(
-    path: str,
-    params: dict[str, Any] | None = None,
-    agent_token: str | None = None,
-    page_size: int = 100,
-    max_items: int = 5000,
-) -> dict[str, Any]:
-    """Fetch every page of a v3 collection and return one merged envelope.
-
-    v3 returns 20 items by default with ``{"data": [...], "pagination":
-    {"hasNextPage": bool, ...}}``. An agent asking "list my projects" means all
-    of them, not the first 20 and no way to ask for more — the tools take no
-    paging arguments, so paging is done here.
-
-    The returned envelope keeps the server's shape with ``data`` replaced by the
-    accumulated items. ``max_items`` is a guard against a runaway loop, not a
-    limit anyone should normalise to.
-
-    ``agent_token`` is forwarded as ``X-Arcane-Agent-Token`` — same as the
-    non-paginated path, so a remote agent's list is not silently empty.
-    """
-    collected: list[Any] = []
-    envelope: dict[str, Any] = {}
-    start = 0
-
-    while True:
-        query = dict(params or {})
-        query["start"] = start
-        query["limit"] = page_size
-        body = await api_request("GET", path, params=query, agent_token=agent_token)
-        envelope = body if isinstance(body, dict) else {"data": body}
-        page = envelope.get("data") or []
-        if not isinstance(page, list):
-            return envelope
-
-        collected.extend(page)
-        pagination = envelope.get("pagination") or {}
-        if not pagination.get("hasNextPage") or not page or len(collected) >= max_items:
-            break
-        start += len(page)
-
-    envelope["data"] = collected
-    if isinstance(envelope.get("pagination"), dict):
-        envelope["pagination"] = {
-            **envelope["pagination"],
-            "totalItems": len(collected),
-        }
-    return envelope

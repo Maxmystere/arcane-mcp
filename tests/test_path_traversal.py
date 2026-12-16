@@ -56,8 +56,8 @@ PAYLOADS = [
 KNOWN_PATH_ARGUMENTS = {
     ("remove_volume", "name"),
     ("remove_volume", "env_id"),
-    ("remove_container", "container_id"),
-    ("kill_container", "container_id"),
+    ("remove_container", "container"),
+    ("kill_container", "container"),
     ("remove_image", "image_id"),
     ("remove_network", "network_id"),
     ("remove_project", "project"),

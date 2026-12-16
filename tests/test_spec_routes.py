@@ -56,6 +56,9 @@ from tests.spec_utils import ArcaneSpec, load_spec
 ARG_OVERRIDES: dict[str, dict[str, Any]] = {
     # ToolClass(classification) raises on anything but an enum value.
     "classify_tool": {"classification": "read"},
+    # `since` must parse as a timestamp and only works with the newest-first order.
+    "list_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
+    "get_environment_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
 }
 
 #: Tools that send no HTTP request at all, with the reason.
@@ -78,13 +81,6 @@ NO_REQUEST_TOOLS: dict[str, str] = {
 #: ``{tool: {problem code: why it is drift}}`` — requests that do not match the
 #: v3.1.1 spec today.  Problem codes are produced by :func:`check_request`.
 KNOWN_DRIFT: dict[str, dict[str, str]] = {
-    "list_containers": {
-        "query:all": "ListContainersInput has no 'all' param; the list always includes stopped containers (use status=/includeInternal=)",
-    },
-    "list_webhooks": {
-        "query:start": "GET /agents/{id}/webhooks takes no query params and returns a bare array, not a paginated envelope",
-        "query:limit": "GET /agents/{id}/webhooks takes no query params and returns a bare array, not a paginated envelope",
-    },
     "search_images": {
         "query:query": "GET /agents/{id}/images/search reads 'term' (handler answers 400 'term is required' without it)",
     },

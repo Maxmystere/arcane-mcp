@@ -380,8 +380,6 @@ async def test_api_request_refuses_unsafe_prebuilt_paths(httpx_mock: HTTPXMock, 
     """Defence in depth for paths that bypassed the builders (f-strings, stored endpoints)."""
     with pytest.raises(InvalidPathError):
         await client.api_request("DELETE", path)
-    with pytest.raises(InvalidPathError):
-        await client.paginate_all(path)
     assert httpx_mock.get_requests() == []
 
 
@@ -522,41 +520,3 @@ async def test_handle_api_errors_passes_results_and_keeps_signature() -> None:
     assert tool.__name__ == "tool"
     assert tool.__doc__ == "Doc."
     assert list(inspect.signature(tool).parameters) == ["project_id", "env_id"]
-
-
-# ── paginate_all ──────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_paginate_all_walks_pages_and_forwards_agent_token(httpx_mock: HTTPXMock) -> None:
-    path = client.agent_path("0", "projects")
-    httpx_mock.add_response(
-        url=f"{HOST}{path}?start=0&limit=2",
-        json={"success": True, "data": [{"id": 1}, {"id": 2}], "pagination": {"hasNextPage": True, "totalItems": 3}},
-    )
-    httpx_mock.add_response(
-        url=f"{HOST}{path}?start=2&limit=2",
-        json={"success": True, "data": [{"id": 3}], "pagination": {"hasNextPage": False, "totalItems": 3}},
-    )
-    result = await client.paginate_all(path, agent_token="tok_abc", page_size=2)
-    assert [item["id"] for item in result["data"]] == [1, 2, 3]
-    assert result["pagination"]["totalItems"] == 3
-    requests = httpx_mock.get_requests()
-    assert len(requests) == 2
-    assert all(r.headers["X-Arcane-Agent-Token"] == "tok_abc" for r in requests)
-
-
-@pytest.mark.asyncio
-async def test_paginate_all_keeps_caller_params(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_response(json={"data": [], "pagination": {"hasNextPage": False}})
-    await client.paginate_all(client.agent_path("0", "containers"), params={"all": "true"})
-    request = httpx_mock.get_requests()[0]
-    assert dict(request.url.params) == {"all": "true", "start": "0", "limit": "100"}
-    assert "X-Arcane-Agent-Token" not in request.headers
-
-
-@pytest.mark.asyncio
-async def test_paginate_all_raises_http_status_error(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_response(status_code=500, text="boom")
-    with pytest.raises(httpx.HTTPStatusError):
-        await client.paginate_all(client.agent_path("0", "projects"))
