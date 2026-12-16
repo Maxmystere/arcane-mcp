@@ -4,6 +4,14 @@ Registries are **global** in Arcane v3: they live at ``/api/registries``, outsid
 the per-agent namespace, so these routes carry no ``env_id`` and are built with
 :func:`api_path` rather than :func:`agent_path`. ``env_id`` stays in the
 tool signatures for API compatibility but no longer affects the URL.
+
+Credentials: ``create_registry`` / ``update_registry`` have to take the
+registry password as an argument (there is no other way to set it), but no
+result of this module carries one — every record passes
+:func:`_registry_detail` (credential fields dropped, the rest masked with the
+shared :func:`arcane_mcp.audit.mask_secrets`; ``awsAccessKeyId`` stays, it
+identifies the account).  The audit entry of a create /
+update is written by ``@tool(mcp)`` from a redacted summary of the arguments.
 """
 
 from __future__ import annotations
@@ -13,15 +21,18 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ..audit import mask_secrets
 from ..client import api_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, pick
-from ..safety import propose_operation, tool
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
+from ..safety import preview_wanted, propose_operation, tool, unmasked
 
 #: ``ContainerRegistry`` fields that hold a credential.  ``token`` and
 #: ``awsSecretAccessKey`` are write-only in the v3.1.1 schema and ``ecrToken``
 #: exists only on the database model, so Arcane should never send them — a
 #: list result drops them anyway, in compact and in detail form.
 _CREDENTIAL_FIELDS = frozenset({"token", "awsSecretAccessKey", "ecrToken", "password"})
+#: Fields whose name looks secret to the shared mask but that only identify an account.
+_IDENTIFIER_FIELDS = frozenset({"awsAccessKeyId"})
 
 
 def _registry_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -33,8 +44,35 @@ def _registry_summary(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _registry_detail(item: dict[str, Any]) -> dict[str, Any]:
-    """The full record minus credential fields."""
-    return {key: value for key, value in item.items() if key not in _CREDENTIAL_FIELDS}
+    """The full record minus credential fields; whatever else looks secret is masked.
+
+    The mask (same name list as the audit log) catches what the field list
+    cannot know: a credential field of a later Arcane version, and a
+    ``user:password@`` part in the URL.
+    """
+    kept = {key: value for key, value in item.items() if key not in _CREDENTIAL_FIELDS}
+    masked, _ = mask_secrets({key: value for key, value in kept.items() if key not in _IDENTIFIER_FIELDS})
+    return {key: value if key in _IDENTIFIER_FIELDS else masked[key] for key, value in kept.items()}
+
+
+def _without_credentials(body: Any) -> Any:
+    """An API answer about one registry (``{"success", "data": {record}}``) with the record filtered.
+
+    Marked :func:`arcane_mcp.safety.unmasked`: the record was filtered field by
+    field here, and the general mask would also hide ``awsAccessKeyId``.
+    """
+    if not isinstance(body, dict):
+        return body
+    record = body.get("data")
+    if isinstance(record, dict):
+        return unmasked({**body, "data": _registry_detail(record)})
+    return unmasked(_registry_detail(body))
+
+
+RegistryId = Annotated[str, Field(description="The registry's id, as list_registries shows it.")]
+Password = Annotated[
+    str, Field(description="Password or access token for the registry. It is stored by Arcane and never returned or logged.")
+]
 
 
 def register(mcp: FastMCP) -> None:
@@ -56,7 +94,7 @@ def register(mcp: FastMCP) -> None:
 
         Registries are global (env_id is not used); credentials are never returned.
         """
-        return await fetch_list(
+        listing = await fetch_list(
             api_path("registries"),
             params={"search": search, "sort": sort, "order": order},
             limit=limit,
@@ -66,17 +104,19 @@ def register(mcp: FastMCP) -> None:
             filters_hint="Filters: search.",
             agent_token=agent_token,
         )
+        return unmasked(listing)  # every item passed _registry_detail / _registry_summary
 
     @tool(mcp)
     async def create_registry(
-        name: str, url: str, username: str = "", password: str = "", env_id: str = "0", agent_token: str | None = None
+        name: Annotated[str, Field(description="Display name; stored as the registry's description.")],
+        url: Annotated[str, Field(description='Registry host, e.g. "ghcr.io" or "registry.example.com:5000".')],
+        username: str = "",
+        password: Password = "",
+        env_id: str = "0",
+        agent_token: str | None = None,
     ) -> Any:
-        """Create a new container registry.
-
-        ``name`` is sent as the registry's ``description`` and ``password`` as its
-        ``token`` — those are the v3 ``ContainerRegistry`` field names (it has no
-        ``name`` or ``password``).
-        """
+        """Add a container registry with its login. The answer is the stored record without credentials."""
+        # v3 ``ContainerRegistry`` has no ``name`` / ``password``: they are ``description`` / ``token``.
         payload: dict[str, Any] = {"url": url}
         if name:
             payload["description"] = name
@@ -84,27 +124,26 @@ def register(mcp: FastMCP) -> None:
             payload["username"] = username
         if password:
             payload["token"] = password
-        return await api_request("POST", api_path("registries"), json=payload, agent_token=agent_token)
+        return _without_credentials(await api_request("POST", api_path("registries"), json=payload, agent_token=agent_token))
 
     @tool(mcp)
-    async def get_registry(registry_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get a container registry by ID."""
-        return await api_request("GET", api_path("registries", registry_id), agent_token=agent_token)
+    async def get_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:
+        """Get one container registry's settings (url, username, type, enabled); credentials are never returned."""
+        return _without_credentials(await api_request("GET", api_path("registries", registry_id), agent_token=agent_token))
 
     @tool(mcp)
     async def update_registry(
-        registry_id: str,
-        name: str | None = None,
+        registry_id: RegistryId,
+        name: Annotated[str | None, Field(description="New display name (the registry's description).")] = None,
         url: str | None = None,
         username: str | None = None,
-        password: str | None = None,
+        password: Annotated[
+            str | None, Field(description="New password or access token. It is stored by Arcane and never returned or logged.")
+        ] = None,
         env_id: str = "0",
         agent_token: str | None = None,
     ) -> Any:
-        """Update a container registry (v3 uses ``PATCH``).
-
-        ``name`` maps to ``description`` and ``password`` to ``token``.
-        """
+        """Change a container registry; only the given fields are sent. The answer is the record without credentials."""
         payload: dict[str, Any] = {}
         if name is not None:
             payload["description"] = name
@@ -115,24 +154,38 @@ def register(mcp: FastMCP) -> None:
         if password is not None:
             payload["token"] = password
         if not payload:
-            return {"warning": "No update payload provided."}
-        return await api_request("PATCH", api_path("registries", registry_id), json=payload, agent_token=agent_token)
+            raise ValueError("Nothing to update: give at least one of name, url, username, password. Nothing was sent.")
+        return _without_credentials(await api_request("PATCH", api_path("registries", registry_id), json=payload, agent_token=agent_token))
 
     @tool(mcp)
-    async def delete_registry(registry_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Delete a container registry. Requires confirmation via confirmation_token."""
+    async def delete_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:
+        """Delete a container registry and its stored login. Asks for confirmation."""
+        endpoint = api_path("registries", registry_id)
+        warning = "Destructive: deletes the registry entry and its stored login; pulls from that registry then run without credentials."
+        extra: dict[str, Any] = {}
+        if preview_wanted():  # nobody reads a preview when the call executes at once
+            # Also the existence check: an unknown id is this request's 404 and nothing is proposed.
+            record = nested(await api_request("GET", endpoint, agent_token=agent_token), "data")
+            if isinstance(record, dict):
+                summary = _registry_summary(_registry_detail(record))  # masked first: the warning is free text
+                extra = {"registry": summary}
+                if summary.get("url"):
+                    user = f" (user {summary['username']})" if summary.get("username") else ""
+                    warning = warning.replace("the registry entry", f"the registry entry for {clip(str(summary['url']), 80)}{user}")
         return await propose_operation(
             action="delete_registry",
             target=registry_id,
-            endpoint=api_path("registries", registry_id),
+            endpoint=endpoint,
             method="DELETE",
-            env_id=env_id,
+            env_id=None,
             agent_token=agent_token,
+            warning=warning,
+            extra=extra,
         )
 
     @tool(mcp)
-    async def test_registry(registry_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Test connectivity to a container registry."""
+    async def test_registry(registry_id: RegistryId, env_id: str = "0", agent_token: str | None = None) -> Any:
+        """Try the stored login against the registry; a failed login is an error."""
         return await api_request(
             "POST",
             api_path("registries", registry_id),

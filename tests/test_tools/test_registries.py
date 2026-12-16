@@ -70,10 +70,10 @@ async def test_test_registry_hostile_id_keeps_only_the_action_query(reg_mcp: Fas
 @pytest.mark.asyncio
 async def test_delete_registry_hostile_id_stays_on_registries_route_when_confirmed(reg_mcp: FastMCP, httpx_mock: Any) -> None:
     """Before the fix: a confirmed ``delete_registry("../users/1")`` used to ``DELETE /api/users/1``."""
-    httpx_mock.add_response(status_code=404, json={"detail": "registry not found"})
+    httpx_mock.add_response(method="GET", json={"success": True, "data": {"id": "up/users/1", "url": "ghcr.io"}})
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "registry not found"})
     proposal = await call_tool(reg_mcp, "delete_registry", registry_id="up/users/1")
     assert proposal["target"] == "up/users/1"
-    assert httpx_mock.get_requests() == []
 
     await call_tool_error(
         reg_mcp,
@@ -81,6 +81,5 @@ async def test_delete_registry_hostile_id_stays_on_registries_route_when_confirm
         token=proposal["confirmation_token"],
     )
     requests = httpx_mock.get_requests()
-    assert len(requests) == 1
-    assert requests[0].method == "DELETE"
-    assert requests[0].url.raw_path == b"/api/registries/up%2Fusers%2F1"
+    assert [request.method for request in requests] == ["GET", "DELETE"]  # the lookup for the preview, then the delete
+    assert [request.url.raw_path for request in requests] == [b"/api/registries/up%2Fusers%2F1"] * 2

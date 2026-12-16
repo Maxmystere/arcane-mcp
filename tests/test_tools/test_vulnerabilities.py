@@ -1,7 +1,8 @@
 """Path-safety tests for the vulnerability tools.
 
 Route/shape tests live in ``test_registries_vulnerabilities_ports.py``; this
-file covers how ``ignore_id`` and ``env_id`` are turned into URL path segments.
+file covers how ``ignore_id`` and ``env_id`` are turned into URL path segments,
+and (Phase 4) what ``unignore_vulnerability`` / ``ignore_vulnerability`` ask and log.
 """
 
 from __future__ import annotations
@@ -13,7 +14,9 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import vulnerabilities
-from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.conftest import audit_entries, call_tool, call_tool_error, register_operations
+
+BASE = "http://localhost:3552/api/agents/0"
 
 
 @pytest.fixture
@@ -88,3 +91,39 @@ async def test_unignore_vulnerability_hostile_id_stays_on_ignored_route_when_con
     assert len(requests) == 1
     assert requests[0].method == "DELETE"
     assert requests[0].url.raw_path == raw_path
+
+
+# ── Phase 4: confirmation text and audit ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_unignore_proposal_says_what_is_lost(vuln_mcp: FastMCP, httpx_mock: Any) -> None:
+    proposal = await call_tool(vuln_mcp, "unignore_vulnerability", ignore_id="ign-1")
+    assert proposal["status"] == "confirmation_required" and proposal["classification"] == "destructive"
+    assert proposal["warning"].startswith("Deletes the ignore record with its reason: the finding is reported and counted again.")
+    assert httpx_mock.get_requests() == []
+    assert [(entry["event"], entry["target"]) for entry in audit_entries()] == [("operation_proposed", "ign-1")]
+
+
+@pytest.mark.asyncio
+async def test_unignore_in_none_mode_runs_at_once_and_is_audited(
+    vuln_mcp: FastMCP, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(url=f"{BASE}/vulnerabilities/ignored/ign-1", method="DELETE", json={"success": True})
+    assert await call_tool(vuln_mcp, "unignore_vulnerability", ignore_id="ign-1") == {"success": True}
+    done = audit_entries("operation_result")[-1]
+    assert (done["action"], done["mode"], done["success"]) == ("unignore_vulnerability", "none", True)
+
+
+@pytest.mark.asyncio
+async def test_ignore_vulnerability_is_an_ungated_write_that_is_audited(vuln_mcp: FastMCP, httpx_mock: Any) -> None:
+    """Ignoring hides a finding but deletes nothing and is undone with unignore_vulnerability: no confirmation, one audit entry."""
+    httpx_mock.add_response(url=f"{BASE}/vulnerabilities/ignored", method="POST", json={"success": True, "data": {"id": "ign-1"}})
+    result = await call_tool(
+        vuln_mcp, "ignore_vulnerability", image_id="sha256:" + "ab" * 32, vulnerability_id="CVE-2026-0001", pkg_name="openssl"
+    )
+    assert result["data"]["id"] == "ign-1" and "confirmation_token" not in result
+    (entry,) = audit_entries()
+    assert (entry["event"], entry["action"], entry["mode"]) == ("operation_result", "ignore_vulnerability", "direct")
+    assert entry["arguments"]["vulnerability_id"] == "CVE-2026-0001"

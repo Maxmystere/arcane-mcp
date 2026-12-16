@@ -115,11 +115,12 @@ async def test_test_registry_uses_action_query(v3_mcp: FastMCP, httpx_mock: Any)
 
 @pytest.mark.asyncio
 async def test_delete_registry_proposes_without_request(v3_mcp: FastMCP, httpx_mock: Any) -> None:
-    """delete_registry keeps the confirm-token flow and sends nothing."""
+    """delete_registry keeps the confirm-token flow: it reads the registry for the preview and changes nothing."""
+    httpx_mock.add_response(url=f"{BASE}/api/registries/r1", method="GET", json={"success": True, "data": {"id": "r1"}})
     ops_mcp = register_operations(v3_mcp)
     result = await call_tool(ops_mcp, "delete_registry", registry_id="r1")
     assert result["confirmation_token"]
-    assert httpx_mock.get_requests() == []
+    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
 
 
 # ── vulnerabilities ──

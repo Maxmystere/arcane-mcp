@@ -143,8 +143,12 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def unignore_vulnerability(ignore_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Un-ignore a previously ignored vulnerability. Requires confirmation via confirmation_token."""
+    async def unignore_vulnerability(
+        ignore_id: Annotated[str, Field(description="The ignore record's id, as list_ignored_vulnerabilities shows it.")],
+        env_id: str = "0",
+        agent_token: str | None = None,
+    ) -> Any:
+        """Delete a vulnerability ignore record, so the finding counts again. Asks for confirmation."""
         return await propose_operation(
             action="unignore_vulnerability",
             target=ignore_id,
@@ -152,6 +156,8 @@ def register(mcp: FastMCP) -> None:
             method="DELETE",
             env_id=env_id,
             agent_token=agent_token,
+            warning="Deletes the ignore record with its reason: the finding is reported and counted again. "
+            "It can be ignored again with ignore_vulnerability.",
         )
 
     @tool(mcp)
