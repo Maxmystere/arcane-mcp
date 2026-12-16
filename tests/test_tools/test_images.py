@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
@@ -92,28 +91,33 @@ async def test_pull_image(mcp: Any, httpx_mock: Any) -> None:
 # ── remove ─────────────────────────────────────────────────────────────
 
 
+# Previews, the force parameter and the modes: tests/test_tools/test_image_safety.py.
+
+
 @pytest.mark.asyncio
 async def test_remove_image_needs_confirm(mcp: Any, httpx_mock: Any) -> None:
-    """remove_image returns a proposal and touches no endpoint."""
+    """remove_image returns a proposal; it only reads (inspect + usage lookup)."""
+    httpx_mock.add_response(method="GET", json={"success": True, "data": []}, is_reusable=True)
     result = await call_tool(mcp, "remove_image", image_id="img1")
     assert result["action"] == "remove_image"
     assert result["target"] == "img1"
     assert result["classification"] == "destructive"
     assert result["confirmation_token"]
     assert "warning" in result
-    assert httpx_mock.get_requests() == []
+    assert {request.method for request in httpx_mock.get_requests()} == {"GET"}
 
 
 @pytest.mark.asyncio
 async def test_remove_image_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     """remove_image executes the DELETE after confirm_operation."""
+    httpx_mock.add_response(method="GET", json={"success": True, "data": []}, is_reusable=True)
     httpx_mock.add_response(
-        url="http://localhost:3552/api/agents/0/images/img1",
+        url="http://localhost:3552/api/agents/0/images/img1?force=false",
         method="DELETE",
         json={"message": "removed"},
     )
     proposal = await call_tool(ops_mcp, "remove_image", image_id="img1")
-    assert httpx_mock.get_requests() == []
+    assert "DELETE" not in [request.method for request in httpx_mock.get_requests()]
 
     result = await call_tool(
         ops_mcp,
@@ -122,10 +126,10 @@ async def test_remove_image_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     )
     assert result == {"message": "removed"}
 
-    request = httpx_mock.get_requests()[0]
+    request = httpx_mock.get_requests()[-1]
     assert request.method == "DELETE"
     assert request.url.path == "/api/agents/0/images/img1"
-    assert json.loads(request.content) == {"force": "false"}
+    assert request.content == b""
 
 
 # ── inspect / tag ──────────────────────────────────────────────────────
@@ -140,7 +144,7 @@ async def test_inspect_image(mcp: Any, httpx_mock: Any) -> None:
         json={"id": "img1", "repo": "nginx"},
     )
     result = await call_tool(mcp, "inspect_image", image_id="img1")
-    assert result["id"] == "img1"
+    assert result == {"secrets_redacted": 0, "data": {"id": "img1", "repo": "nginx"}}
 
 
 @pytest.mark.asyncio
@@ -277,10 +281,10 @@ async def test_inspect_image_cannot_leave_the_images_route(mcp: Any, httpx_mock:
 @pytest.mark.asyncio
 async def test_remove_image_hostile_id_stays_on_images_route_when_confirmed(ops_mcp: Any, httpx_mock: Any) -> None:
     """Before the fix: a confirmed ``remove_image("../containers/abc")`` used to ``DELETE /api/agents/0/containers/abc``."""
-    httpx_mock.add_response(status_code=404, json={"detail": "image not found"})
+    httpx_mock.add_response(method="GET", json={"success": True, "data": []}, is_reusable=True)
+    httpx_mock.add_response(method="DELETE", status_code=404, json={"detail": "image not found"})
     proposal = await call_tool(ops_mcp, "remove_image", image_id="up/containers/abc")
     assert proposal["target"] == "up/containers/abc"
-    assert httpx_mock.get_requests() == []
 
     await call_tool_error(
         ops_mcp,
@@ -288,9 +292,9 @@ async def test_remove_image_hostile_id_stays_on_images_route_when_confirmed(ops_
         token=proposal["confirmation_token"],
     )
     requests = httpx_mock.get_requests()
-    assert len(requests) == 1
-    assert requests[0].method == "DELETE"
+    assert [request.method for request in requests] == ["GET", "DELETE"]
     assert requests[0].url.raw_path == b"/api/agents/0/images/up%2Fcontainers%2Fabc"
+    assert requests[1].url.raw_path == b"/api/agents/0/images/up%2Fcontainers%2Fabc?force=false"
 
 
 @pytest.mark.asyncio
