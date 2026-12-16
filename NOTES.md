@@ -1414,6 +1414,128 @@ The worst-case default output of a single tool is 19,980 characters
   real updater dry run; how a client renders a 2,000-character elicitation;
   how Hermes / mcp-proxy show an `isError` result.
 
+## Phase 4 review fixes (after two adversarial reviews)
+
+Fourteen findings were reported against Phase 4. Each was checked against the
+code (and, where it names Arcane or compose-go behaviour, against the v3.1.1
+source); all fourteen describe real defects, one of them overstated in part
+(1). Commits `e895374..` (one per concern where the files allowed it — see
+"Commit granularity" below).
+
+### Per finding
+
+| # | finding | verdict | fix | regression test |
+|---|---|---|---|---|
+| 1 | elicit mode: an elicitation *error* fell back to the token flow, i.e. the agent could confirm by itself | **real** for a client that answers with an error or whose handler raises (the old test pinned it). **Not reproduced** for a malformed `accept` (`{}`, `{"value": "YES"}` ...): at `c6237d4` `ctx.elicit` raises a pydantic `ValidationError` for those, which was an MCP error, not a token — but it left `operation_proposed` without a closing audit event | `safety._ask_user` returns "unsupported" only without a session, without the advertised capability, or for JSON-RPC `-32601`; anything else raises `ElicitationFailed` → `operation_declined` (reason `elicitation failed: ...`) and an MCP error, no token. A call cancelled while the question is open is audited as declined | `test_confirmation.py::test_a_failed_or_malformed_elicitation_is_not_a_yes_and_not_a_token` (8 cases), `::test_a_client_that_advertises_elicitation_but_does_not_implement_it_gets_the_token_flow` |
+| 2 | `prune_system` confirmation shows "volumes: 0" while the run deletes the volumes of stopped containers | **real** (`prune/service.go` `runSystemPrune`: containers first, then `preparePrunePlan` for the rest; `selectPruneVolumes` keeps volumes whose `RefCount` is covered by the removed containers) | cascade sentence in the *warning* (elicitation and proposal); image / volume / network counts are minimums (`count_is_minimum`, `0+`) when stopped containers are selected; the volumes those containers mount are named (`also_removed_with_their_containers`, per mode) | `test_system.py::test_prune_system_names_the_volumes_that_go_with_the_stopped_containers`, `::test_prune_system_without_stopped_containers_gives_exact_counts` |
+| 3, 12 | the confirmation text is built from unbounded, multi-line model strings: risk lines pushed out of the 2000 characters or forged | **real** | `confirmation_message`: every part one bounded line, the server's findings (`risk_level`, `risks`, `changes`, `would_remove`, `reclaimable`, `count`) directly after the request line, only trailing previews are cut; `deploy_project` / `update_project` refuse a `project_name` that is not 1..100 printable characters; `kill_container` validates `signal`; names in warnings are clipped; compose service names are flattened to one line | `test_confirmation.py::test_model_supplied_text_cannot_displace_or_forge_the_risk_lines`, `::test_update_project_shows_its_risks_whatever_the_new_name_is`, `::test_kill_container_only_accepts_a_signal_as_signal`, `test_compose.py::test_names_cannot_start_a_line_of_their_own` |
+| 4 | `update_environment` / `update_registry` replace an endpoint URL / credential without confirmation | **real** (minor) | both rows are `write`, `gated=True`; the proposal shows the current record and what changes, never a credential | `test_environments.py::test_update_environment_asks_before_it_repoints_an_environment`, `test_registry_safety.py::test_update_registry_asks_before_it_replaces_a_login`; both are driven in every mode by `test_gated_modes.py` |
+| 5 | MCP error texts bypass the mask (Arcane's error text, stream log tails), and the response body is logged | **real** | `ToolFailure.__str__` redacts message and candidates (`audit.redact_inline`); upstream text and log lines are redacted before they are cut; warning logs are redacted; the unexpected-error log prints frames, not a rendered traceback | `test_no_secret_leaks.py::test_no_error_text_leaks_a_secret` (every tool × HTTP 500 on writes / on reads / failing stream; error text, audit file, log records), `::test_the_failing_answers_reach_the_error_text` |
+| 6 | the name list misses `*_PASS` / `PWD` / `AUTH`; URL credentials without user or colon; a password containing `@` | **real** | words `pass`, `pwd`, `auth(s)`, `cookie`, `dsn` (as name components — `PWD`, `OLDPWD`, `authType`, `bypass`, `author` stay readable); URL login = everything before the last `@` of the authority | `test_mask_secrets.py::test_more_spellings_of_a_secret_name`, `::test_names_that_only_look_alike_are_kept`, `::test_url_credentials_without_a_user_or_without_a_colon`; planted in `test_no_secret_leaks.py` |
+| 7 | multi-line secret values are only redacted on their first line | **real** | PEM private-key blocks anywhere; the lines a YAML value continues on (block / folded / multi-line scalars); quoted multi-line `.env` values; one `NAME=value` entry with line breaks | `test_mask_secrets.py::test_multi_line_values_are_redacted_whole`, `test_compose.py::test_a_changed_multi_line_secret_is_not_shown` |
+| 8 | `mask_secrets` is weaker than `redact` | **real** | assignments, `--flag value` and `"name": "value"` inside prose; JSON strings; numbers; everything below `secrets` / `credentials` / `auth` / `tokens`; any multi-line string is treated as a file | `test_mask_secrets.py::test_secrets_inside_ordinary_strings_and_below_secret_keys`; prose plants in `test_no_secret_leaks.py` |
+| 9 | the compose diff is clipped before it is redacted | **real** | both files are redacted whole, then compared (also fixes 7 for diffs); a change only visible in secret values is `secret_values_changed` | `test_compose.py::test_a_long_url_password_in_a_changed_line_is_not_shown` |
+| 10 | compose risk flags are evadable with variable defaults and quoted YAML 1.1 booleans | **real** (compose-go v2.17.0 `toBoolean`: `true`, `y`, `yes`, `on`; interpolation before casting) | `compose._truthy`, `compose._expand` (defaults, nested, `${VAR-x}`, `:+`), bare `$VAR`; a risky setting from a variable without default is flagged medium as unchecked; a whole volume entry in a variable is expanded or listed as unknown; "none found" names what was not checked | `test_compose.py::test_risks_that_were_evadable_are_flagged` (27 cases), `::test_no_risks_never_reads_as_checked_when_something_was_not` |
+| 11 | the plan misses host access outside `volumes:` and reads `22:22` as 1342 | **real** | top-level `secrets` / `configs` `file:`; `use_api_socket`; `cgroup: host`; `container:` / `service:` namespaces; `build.privileged`, `build.network: host`, build contexts; directories that contain a high path (`/var/lib`); credential directories; `/proc/...`; `~/..`; whole shared trees (`/mnt`, `/home/<user>`) medium; a `SafeLoader` subclass with YAML 1.2 scalars | same parametrised test, `::test_host_files_behind_secrets_and_configs_are_judged_like_mounts`, `::test_unquoted_port_pairs_are_read_like_compose_reads_them` |
+| 13 | cancelled changing calls are audited as success (direct) or not at all (gated) | **real** | both audit paths catch `BaseException`, write `success: false, outcome: "unknown"` and re-raise | `test_confirmation.py::test_a_cancelled_direct_change_is_audited_as_unknown_not_as_success`, `::test_a_cancelled_gated_change_still_gets_its_result_entry` |
+| 14 | invalid tool arguments are logged with their values; the error text is pydantic's | **real** (FastMCP 3.3.1 `server/server.py:1280`) | the server middleware turns the `ValidationError` into `"<tool> failed: invalid arguments: <where>: <what>. Hint: ..."`; a `logging.Filter` on `fastmcp.server.server` rewrites the warning to locations and messages | `test_errors.py::test_invalid_arguments_are_a_short_error_and_their_values_are_logged_nowhere` |
+
+### Decisions
+
+* **Elicitation errors fail closed with an MCP error**, not with a
+  `{"status": "not_confirmed"}` result: the model must not mistake it for
+  something it can retry or route around, and Hermes shows `isError`.
+* **`update_environment` / `update_registry` stay class `write`** (their
+  `destructiveHint` is unchanged) and are gated on every call, also for a mere
+  rename: a row is either gated or not, which keeps the table, the guards
+  (`gated = proposes`) and the client's expectations simple. Their executed
+  result is Arcane's answer through the general mask (so `awsAccessKeyId` is
+  masked there, unlike in `get_registry`).
+* **Two redaction strengths, one name list.** *File* mode (`redact_text`: audit
+  entries, compose / `.env` / multi-line strings) removes a secret value to the
+  end of the line and its continuation lines. *Prose* mode (`redact_inline`:
+  single-line strings in results, error texts, log lines) removes only the
+  value token, and `name: value` only when the name is more than a bare word —
+  otherwise "invalid token: expired" or "API key: not found" would lose the
+  reason. `Authorization:` / `Cookie:` headers are always redacted;
+  `KeyError: 'data'` is not a key.
+* **Booleans and `<placeholders>` are never a secret value**
+  (`reveal_secrets=true`, `confirm_operation(token=<confirmation_token>)` in
+  our own texts); `secrets_redacted` is not a secret name.
+* **A number under a secret-looking name is masked unless the name says what it
+  measures** (`TOKEN_TTL`, `passkeyCount`, `tokenTtlSeconds` stay).
+* **Not added to the name list**: `bearer`, `private`, `cert`, `session` (the
+  reviewer's longer list) — `isPrivate`, `sessionAffinity`, certificates are
+  common and public; private keys are caught by value (PEM blocks).
+* **URL credentials are looked for in the authority only** (up to the first
+  `/`, `?`, `#`). A password with an unencoded `/` is not a valid URL and keeps
+  its tail; widening the pattern would redact `https://host/users/me@example.com`.
+* **Compose: the medium flag for "a whole tree"** is limited to the top
+  directories (`/mnt`, `/srv`, `/opt`, `/media`, `/data`, `/var/lib`,
+  `/var/log`, `/tmp`, `/home/<user>`, `/var/lib/<x>`). A deep path such as
+  `/mnt/media/tv` or `/opt/appdata/radarr` is listed under `host_mounts` and
+  not flagged: flagging every absolute bind mount would make every ordinary
+  stack "medium" and the flag meaningless.
+* **Compose is loaded with YAML 1.2 scalars** (`compose._ComposeLoader`, still a
+  `SafeLoader`): unquoted `yes` / `on` / `no` are strings (compose-go then
+  casts them), `010` is a string, `22:22` is a string.
+* **`prune_system` names volumes, not images or networks, of the cascade.** The
+  container list carries each mount's name; whether another container shares
+  the volume is not known there, so the text says "unless another container
+  uses them". For images and networks the counts are marked as minimums.
+* **A bug of my own, found by the suite's run time and fixed in the same
+  series** (`6873f15`): the first version of the wider name pattern had two
+  bounded quantifiers in a row, which made a 1.3 MB build log take 19 s to
+  mask. A case for it is in `test_redaction_is_linear_in_the_length_of_the_text`.
+
+### Brief Phase 4 and HERMES 1 / 3 / 5, walked again
+
+The integration agent's table ("Brief Phase 4, item by item" above) was checked
+item by item against code and tests; nothing was missing. Changes to it from
+this step: 4.2 — two more gated rows (35 tools ask); 4.3 — the fallback is
+narrower; 4.6 — a cancelled call has a result entry; 4.7 — the mask covers
+error texts and more spellings; 4.8 — the plan cannot be evaded with variables;
+4.9 — `prune_system` shows the container cascade. `grep` confirms no
+`classify_tool`, `__import__`, `resource_hash`, `inspect_endpoint`,
+`operation_hash` in `src`.
+
+The table of the 30 Hermes tools above (annotations, default result, measured
+sizes) was regenerated with `uv run python -m tests.hermes_report` after these
+fixes: **identical**, character for character — the wider mask changes none of
+the 30 default results on the fixtures, and none of the 30 tools is one of the
+two newly gated ones.
+
+### Commit granularity
+
+`df4d00e` carries three things that share `safety.py` / `test_confirmation.py`
+and could not be separated without rewriting the test file twice: the
+confirmation text layout (3, 12), the argument checks in `containers.py` /
+`projects.py` that belong to it, and the elicitation fallback (1). The tests
+for `46be61f` (13) are in that commit's test file too. Everything else is one
+finding (or one module) per commit.
+
+### Open after the Phase 4 review fixes
+
+* (2) The cascade is not computed for images and networks, and a volume named
+  as "also removed" may survive if a running container shares it.
+* (8) Still by name only: a bare `password: hunter2` inside one line of prose,
+  a secret that is its own argv item (`["--password", "hunter2"]`), and a
+  multi-line base64 value without PEM markers inside a file whose later lines
+  look like assignments.
+* (3) The fixed head of the confirmation text is bounded per line, not as a
+  whole: with every verdict key at its maximum it can reach about 3,500
+  characters. `secrets_redacted` can count a PEM block inside a block scalar
+  twice.
+* (11) `build.secrets` / `build.ssh`, `extends` across files, `include` and
+  `env_file` contents are still not analysed (named in `notes`).
+* Not verifiable without a live Arcane or a real client: that the container
+  list carries `mounts` for stopped containers as the schema says; how a client
+  renders the elicitation text; which JSON-RPC error a real client without a
+  working elicitation dialog returns (FastMCP's own client turns every handler
+  error into `-32603`).
+* Phase 5 (unchanged): `agent_token` is still a tool argument, and
+  `create_environment` / `update_environment` take the access token as one.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -1644,3 +1766,44 @@ From Phase 4 integration:
   `unmasked`, `preview_wanted`, `refuse_masked_content`, `classification_document`;
   new modules `arcane_mcp.previews` and `arcane_mcp.compose`;
   `projects._parse_compose_plan` is gone.
+
+From the Phase 4 review fixes:
+
+* **`update_environment` and `update_registry` ask for confirmation** (elicit /
+  token mode); `update_environment` without a field is an error. Their executed
+  result is Arcane's answer through the general mask.
+* **`elicit` mode: a failed elicitation is an MCP error** ("The user could not
+  be asked ... Nothing was changed"), no longer a `confirmation_token`. The
+  token fallback remains for clients without the elicitation capability.
+* **The mask is wider**: names with `pass` / `pwd` / `auth` / `cookie` / `dsn`;
+  URL logins without user or colon; multi-line values and PEM private keys;
+  `NAME=value`, `--flag value`, `"name": "value"` inside messages and log
+  lines; JSON strings; numbers; everything below `secrets` / `credentials` /
+  `auth`; any multi-line string is treated like a file. MCP error texts are
+  redacted too.
+* **Compose proposals**: new and changed `risks` texts (variables, quoted
+  booleans, `use_api_socket`, secrets / configs files, build settings, more
+  host paths); a port from a variable reads `8080->80 (from a variable;
+  default shown)`; the `diff` no longer contains lines that differ only in a
+  secret value — `secret_values_changed: true` and "changes secret values (not
+  shown)" instead; unquoted `yes` / `on` / `22:22` are read as compose reads
+  them.
+* **`deploy_project` / `update_project`** refuse a `project_name` that is not 1
+  to 100 printable characters; **`kill_container`** refuses a `signal` that is
+  not a signal name or number.
+* **`prune_system`** previews: `count_is_minimum` / `N+` on images, volumes and
+  networks when stopped containers are selected; new
+  `also_removed_with_their_containers` / `also_removed_omitted` under
+  `would_remove.volumes`; the warning carries the cascade sentence.
+* **Confirmation text layout**: `risk_level`, `risks`, `changes`,
+  `would_remove`, `reclaimable`, `count` follow the request line; every part is
+  one line; only the trailing previews are cut.
+* **Invalid arguments**: the error text is `"<tool> failed: invalid arguments:
+  <where>: <what>. Hint: ..."` instead of pydantic's text.
+* **Audit log**: `outcome: "unknown"` on the `operation_result` of a cancelled
+  call (`success: false`); `operation_declined` reasons `elicitation failed:
+  ...` and `the call ended before the user answered`.
+* Python API: new `audit.redact_inline`, `safety.ElicitationFailed`,
+  `safety.CANCELLED`, `compose.one_line`, `budget.argument_errors`;
+  `audit.redact_text` also applies the inline patterns; `compose.unified_diff`
+  returns `secret_values_changed`.

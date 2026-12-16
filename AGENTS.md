@@ -102,11 +102,18 @@ def register(mcp: FastMCP) -> None:
   tools, the audit wrapper. Never use `@mcp.tool()` or `handle_api_errors` in a tool module.
   `docs/tool-classification.md` is the table as a document (generated; a test keeps it in step).
 - **No secret reaches the model by default.** `@tool(mcp)` passes *every* result — results,
-  proposals, lists with `detail=True` — through `audit.mask_secrets`: a string under a
-  secret-looking key (`token`, `password`, `secret`, `key`, `authorization`, `credential` anywhere
-  in the name), a `NAME=value` string with such a name, secret-looking lines inside
-  `composeContent` / `envContent` / `content`, and `user:pw@` in URLs become `[redacted]`. So a
-  new tool that just returns Arcane's answer leaks nothing. Consequences:
+  proposals, lists with `detail=True` — through `audit.mask_secrets`: a string or number under a
+  secret-looking key (`token`, `password`, `secret`, `key`, `authorization`, `credential`, `cookie`
+  anywhere in the name; `pass` / `pwd` / `auth` / `dsn` as a part of it: `DB_PASS`, `MYSQL_PWD`,
+  `REDIS_AUTH`), everything below a key that names credentials (`secrets`, `credentials`, `auth`),
+  a `NAME=value` string with such a name, `NAME=value` / `--password value` / `"name": "value"`
+  inside a log line or message, secret-looking lines of any multi-line text (with the lines a
+  value continues on: block scalars, PEM keys), and the login part of URLs (`user:pw@`, `:pw@`,
+  `token@`) become `[redacted]`. So a new tool that just returns Arcane's answer leaks nothing.
+  **An MCP error text is not a result**: `ToolFailure` redacts its own text
+  (`audit.redact_inline`), and whatever is quoted from Arcane (error detail, stream log lines) is
+  redacted *before* it is cut. Never log `resp.text` or an exception message unredacted.
+  Consequences:
   - A read tool whose data carries env vars or compose files takes
     `reveal_secrets: RevealSecrets = False` and returns
     `secret_bearing_result(body, reveal=reveal_secrets, action="<tool>", target=..., env_id=...)`:
@@ -171,7 +178,9 @@ def register(mcp: FastMCP) -> None:
 - `tests/test_no_secret_leaks.py` — **every** tool against an Arcane whose answers are full of
   planted credentials, and with planted credential arguments: none may show up in a result, a
   proposal, an elicitation text or the audit file. A tool that hands a credential out on purpose
-  must be listed in `RETURNS_A_CREDENTIAL`.
+  must be listed in `RETURNS_A_CREDENTIAL`. Also every tool against an Arcane that *fails* with
+  credentials in its error detail and in a failing build stream: none may be in the MCP error
+  text, the audit file or a log record.
 - `tests/test_hermes_scenario.py` — the `ARCANE_MCP_CONFIRM=none` deployment: the four action
   tools run in one call with short, audited results; the audit log lands in the temp dir when the
   home directory is not writable; failures are `isError` with a short text; the annotation values
@@ -231,6 +240,9 @@ def register(mcp: FastMCP) -> None:
   A tool that **changes** a project passes `fresh=True` (the 60 s cache serves reads only); a gated
   tool that sends no GET of its own also passes `verify=True` (a UUID is checked, so an unknown one
   is never proposed). `safety.execute_operation` clears the cache after everything it runs.
+- **`prune_system` previews the cascade**: Arcane removes stopped containers first, so with
+  containers selected the image / volume / network counts are minimums and the volumes those
+  containers mount are named.
 - **Response size budget:** `@tool(mcp)` (`handle_api_errors`) shortens any result above
   `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000; `0` disables) and marks it `truncated` with a
   `hint`; the server also installs `budget.ResponseBudgetMiddleware` for tools without the decorator.
@@ -252,9 +264,19 @@ def register(mcp: FastMCP) -> None:
 - **Stream actions return a summary, not the log**: `pull_project_images`, `build_project`,
   `redeploy_project` return `workflows.action_summary(...)` — `{success, action, project,
   activityId, log_lines, log_tail (last 5), warnings}`; the whole log is `get_activity(activityId)`.
-- **Compose content is parsed before anything else** (`compose.compose_plan`, `yaml.safe_load`):
-  invalid YAML or a file without services is refused in every mode; the proposal carries
-  `risk_level`, `risks`, and for `update_project` the `changes` / `diff` against the current file.
+- **Compose content is parsed before anything else** (`compose.compose_plan`, a `SafeLoader` with
+  YAML 1.2 scalars like compose-go's): invalid YAML or a file without services is refused in every
+  mode; the proposal carries `risk_level`, `risks`, and for `update_project` the `changes` / `diff`
+  against the current file. A risk check must never read "unknown" as "safe": booleans are read
+  with `compose._truthy` (compose-go's `yes` / `on` / `y`), values go through `compose._expand`
+  (a `${X:-default}` is judged like a literal, a bare variable is flagged as unchecked), and the
+  diff is computed on the two files *after* `redact_text` (never redact a diff line by line).
+- **Arguments that do not fit the schema** fail in FastMCP before the tool runs; the server
+  middleware (`budget.ResponseBudgetMiddleware`) turns pydantic's error into
+  `"<tool> failed: invalid arguments: <where>: <what>. Hint: ..."` without the values, and a log
+  filter keeps the values out of FastMCP's warning.
+- **A cancelled call** (`asyncio.CancelledError` is not an `Exception`) is audited as
+  `success: false, outcome: "unknown"` on both audit paths.
 
 ---
 
@@ -393,7 +415,7 @@ A gated tool does nothing mutating itself. It builds the request and ends with
 
 | `ARCANE_MCP_CONFIRM` | What `propose_operation` does | Who approves |
 |---|---|---|
-| `elicit` (default) | asks the user through MCP elicitation (`ctx.elicit`, summary of action, target, request, warning, plan) and on "yes" runs the operation in the same call; "no" / cancel returns `{"status": "declined" \| "cancelled", "executed": false}`. A client without elicitation gets the token flow with a `note`. | the human |
+| `elicit` (default) | asks the user through MCP elicitation (`ctx.elicit`, summary of action, target, request, the server's findings, warning, plan) and on "yes" runs the operation in the same call; "no" / cancel returns `{"status": "declined" \| "cancelled", "executed": false}`. A client that **cannot be asked** (no session, capability not advertised, JSON-RPC "method not found") gets the token flow with a `note`. A client that was asked and answered with an error or a malformed form gets an MCP error and **no token** (audited as `operation_declined`). | the human |
 | `token` | returns `{"status": "confirmation_required", "confirmation_token", ...}`; `confirm_operation(token)` runs it (once, within 120 s). | the same agent — a second look, **not** human approval |
 | `none` | runs it immediately. | the MCP client (e.g. Hermes asks per call) |
 
@@ -407,6 +429,14 @@ A gated tool does nothing mutating itself. It builds the request and ends with
   in the elicitation text (bounded, redacted) and merged into a token proposal. `warning=` says what
   is lost, naming the thing (`'radarr' (4f9a1c2b3d4e)`); do not put confirmation instructions in it
   (they depend on the mode).
+- **The confirmation text is the only barrier in `elicit` mode, and the model writes parts of it.**
+  `safety.confirmation_message` therefore makes every part one bounded line and puts the server's
+  own findings (`risk_level`, `risks`, `changes`, `would_remove`, `reclaimable`, `count` — the keys
+  in `safety._VERDICT_KEYS`) directly after the request line, before the free-text warning; only
+  the trailing previews are cut. In a tool: `clip()` every model-supplied string in a warning to 80
+  characters, and refuse values that cannot be what they claim (`projects._checked_name`, the
+  `kill_container` signal pattern) before proposing. Put a finding the approver must see into one
+  of the verdict keys, not into the warning's tail.
 - **Previews** are built from GETs before `propose_operation` and only `if preview_wanted():` — in
   `none` mode nobody inside this server reads one, so the tool sends exactly its one changing
   request. A mandatory lookup (the inspect of `remove_volume`, `update_container`) doubles as the

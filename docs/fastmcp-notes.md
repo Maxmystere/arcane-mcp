@@ -221,8 +221,39 @@ async def can_elicit(ctx: Context) -> bool:
         mt.ClientCapabilities(elicitation=mt.ElicitationCapability()))
 ```
 
-…and still wrap `ctx.elicit` in `try/except McpError`, because a client can
-advertise the capability and fail anyway.
+…and still wrap `ctx.elicit` in `try/except`, because a client can advertise
+the capability and fail anyway. **Such a failure is not "unsupported"** (Phase 4
+review): the dialog may have been shown and nobody said yes, so `safety._ask_user`
+only falls back to the token flow for the two cases above and for JSON-RPC
+`-32601` (method not found); any other error fails the call without a token.
+
+What a failing client looks like from inside the tool (verified with
+`fastmcp.Client(elicitation_handler=...)`, `fastmcp/client/elicitation.py:38-88`):
+
+* the handler raises anything (also an `McpError` with its own code) → the
+  client wraps it as `ErrorData(code=-32603 INTERNAL_ERROR, message=str(e))` →
+  `McpError` in the tool. The original code is lost, so a "method not found"
+  answer can only come from another client implementation.
+* `ElicitResult(action="accept", content=...)` with content that does not fit
+  the requested schema (`{}`, `{"value": "YES"}`, `{"value": True}`,
+  `{"other": "yes"}`, `content=None`) → a pydantic `ValidationError`
+  ("... for ScalarElicitationType") raised by `ctx.elicit` itself, not an
+  `McpError`. Catch `Exception`, not just `McpError`.
+
+### Invalid tool arguments never reach the tool function
+
+`FastMCP._call_tool` (`fastmcp/server/server.py:1273-1286`) validates the
+arguments with pydantic *before* the function (and every decorator around it)
+runs. On failure it logs
+`logger.warning("Invalid arguments for tool %r: %s", name, e.errors(include_url=False))`
+on the logger `fastmcp.server.server` and re-raises the `pydantic.ValidationError`;
+the client receives pydantic's multi-line text as an `isError` result. Each
+entry of `e.errors()` carries the `input` it was raised for — for
+`missing_argument` / `unexpected_keyword_argument` that is the whole argument
+dict. A server middleware sees the exception (`on_call_tool` → `call_next`
+raises it) and can replace it by a `ToolError`; the log line can only be changed
+with a `logging.Filter` on that logger (it is written before the middleware
+gets the exception). `budget.install_response_budget` does both.
 
 ### Tested example
 
