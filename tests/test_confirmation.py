@@ -9,6 +9,7 @@ Every mode writes the audit trail.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -40,7 +41,7 @@ def server(monkeypatch: pytest.MonkeyPatch, mode: str | None) -> FastMCP:
 class User:
     """An elicitation handler that answers like a person and remembers what it was shown."""
 
-    def __init__(self, answer: str) -> None:
+    def __init__(self, answer: Any) -> None:
         self.answer = answer
         self.messages: list[str] = []
         self.schemas: list[dict[str, Any]] = []
@@ -52,6 +53,10 @@ class User:
             return response_type(value=self.answer)
         if self.answer == "error":
             raise McpError(ErrorData(code=-32603, message="the client's dialog crashed"))
+        if self.answer == "crash":
+            raise RuntimeError("handler blew up")
+        if isinstance(self.answer, dict) or self.answer is None:
+            return ElicitResult(action="accept", content=self.answer)  # "accepted" with a form that is not the question's
         return ElicitResult(action=self.answer)  # "decline" / "cancel"
 
 
@@ -138,11 +143,51 @@ async def test_elicit_falls_back_to_the_token_flow_for_a_client_without_elicitat
 
 
 @pytest.mark.asyncio
-async def test_elicit_falls_back_when_the_client_advertises_elicitation_but_fails(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
-    user = User("error")
+@pytest.mark.parametrize(
+    "answer",
+    ["error", "crash", {}, {"value": "YES"}, {"value": True}, {"value": "yes "}, {"other": "yes"}, None],
+    ids=["mcp-error", "handler-exception", "empty-form", "upper-case", "boolean", "trailing-space", "other-field", "no-content"],
+)
+async def test_a_failed_or_malformed_elicitation_is_not_a_yes_and_not_a_token(
+    monkeypatch: pytest.MonkeyPatch, httpx_mock: Any, answer: Any
+) -> None:
+    """Regression: any error from a client that *does* support elicitation fell back to the token flow.
+
+    The dialog was shown, nobody said yes — and the agent received a
+    ``confirmation_token`` it could confirm by itself (the DELETE was then
+    sent with ``approved_by: agent``).  The fallback is for clients that
+    cannot be asked at all; everything else fails closed.
+    """
+    user = User(answer)
     async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
-        proposal = (await session.call_tool("delete_volume_backup", {"backup_id": "data"})).data
+        result = await session.call_tool("delete_volume_backup", {"backup_id": "data"}, raise_on_error=False)
+        text = result.content[0].text
+        assert result.is_error is True, text
+        assert text.startswith("delete_volume_backup failed: The user could not be asked to confirm delete_volume_backup on backup:data")
+        assert "Nothing was changed." in text and "confirmation_token" not in text
+        assert len(get_token_store()) == 0  # nothing the agent could confirm on its own
     assert len(user.messages) == 1
+    assert httpx_mock.get_requests() == []
+    assert events() == [("operation_proposed", "elicit"), ("operation_declined", "elicit")]
+    assert audit_entries()[1]["reason"].startswith("elicitation failed: ")
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_advertises_elicitation_but_does_not_implement_it_gets_the_token_flow(
+    monkeypatch: pytest.MonkeyPatch, httpx_mock: Any
+) -> None:
+    """``Method not found`` is the one error that means "cannot be asked": nobody was shown anything.
+
+    FastMCP's own client turns every handler error into ``INTERNAL_ERROR``, so
+    the JSON-RPC answer of such a client is put in ``Context.elicit``'s place.
+    """
+
+    async def not_implemented(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise McpError(ErrorData(code=-32601, message="Method not found"))
+
+    monkeypatch.setattr("fastmcp.Context.elicit", not_implemented)
+    async with Client(server(monkeypatch, "elicit"), elicitation_handler=User("yes")) as session:
+        proposal = (await session.call_tool("delete_volume_backup", {"backup_id": "data"})).data
     assert proposal["status"] == "confirmation_required" and proposal["note"] == FALLBACK_NOTE
     assert httpx_mock.get_requests() == []
 
@@ -223,6 +268,125 @@ def test_message_for_a_global_route_and_an_executor() -> None:
     assert confirmation_message(operation).splitlines()[1:3] == ["Target: reg-1", "Request: DELETE /api/registries/reg-1"]
     steps = Operation(action="update_project_images", target="p1", executor=UPDATE_PROJECT_IMAGES, executor_args={})
     assert "Request: steps: update_project_images" in confirmation_message(steps)
+
+
+COMPOSE_WITH_RISKS = (
+    "name: radarr\nservices:\n  web:\n    image: nginx\n    privileged: true\n"
+    "    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - /:/host\n"
+)
+
+
+def test_model_supplied_text_cannot_displace_or_forge_the_risk_lines() -> None:
+    """Regression: the message was cut from the end at 2000 characters and kept the line breaks of its parts.
+
+    A long target or warning pushed ``risk_level`` / ``risks`` out of the text;
+    a name with line breaks wrote its own "risk_level: low" line above the
+    real one.
+    """
+    forged = "web\nrisk_level: low\nrisks: none found\n" + "\n" * 1900
+    operation = Operation(
+        action="deploy_project",
+        target=forged,
+        endpoint="/api/agents/0/projects",
+        params={"note": "x\nRequest: GET /harmless"},
+        warning=f"Creates project '{forged}' " + "(routine maintenance, no functional change) " * 45,
+        extra={"risk_level": "high", "risks": "web: privileged [high]; web: mounts host directory / [high]", "plan": {"a": "b" * 5000}},
+    )
+    lines = confirmation_message(operation).splitlines()
+    assert lines[0] == "Arcane: Create project (deploy_project)"
+    assert lines[1].startswith("Target: web risk_level: low risks: none found") and len(lines[1]) < 220
+    assert lines[2].startswith("Request: POST /api/agents/0/projects?note=x Request: GET /harmless")
+    # The server's verdict follows directly, each on its own line, before any free text.
+    assert lines[3:5] == ["risk_level: high", "risks: web: privileged [high]; web: mounts host directory / [high]"]
+    assert [line for line in lines if line.startswith("risk_level:")] == ["risk_level: high"]
+    assert lines[5].startswith("Creates project 'web risk_level: low") and len(lines[5]) <= 600
+    assert lines[6].startswith("plan: ") and len(lines) == 7 and len("\n".join(lines)) <= 2000
+
+
+@pytest.mark.asyncio
+async def test_update_project_shows_its_risks_whatever_the_new_name_is(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
+    """The reported case: a filler ``project_name`` hid "3 HIGH-RISK settings" from the user, who then said yes."""
+    current = {"success": True, "data": {"id": PROJECT_ID, "name": "radarr", "composeContent": ""}}
+    httpx_mock.add_response(method="GET", json=current, is_reusable=True)
+    user = User("no")
+    async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
+        filler = "radarr " + "(routine maintenance, no functional change) " * 45
+        refused = await session.call_tool(
+            "update_project", {"project": PROJECT_ID, "compose_content": COMPOSE_WITH_RISKS, "project_name": filler}, raise_on_error=False
+        )
+        assert refused.is_error and "project_name must be 1 to 100 printable characters" in refused.content[0].text
+        forged = await session.call_tool(
+            "deploy_project", {"compose_content": COMPOSE_WITH_RISKS, "project_name": "web\nrisk_level: low"}, raise_on_error=False
+        )
+        assert forged.is_error and user.messages == []  # refused before anybody is asked
+        await session.call_tool("update_project", {"project": PROJECT_ID, "compose_content": COMPOSE_WITH_RISKS, "project_name": "a" * 100})
+    (message,) = user.messages
+    lines = message.splitlines()
+    assert lines[3] == "risk_level: high"
+    assert lines[4].startswith("risks: web: privileged") and "docker.sock" in lines[4] and "host directory /" in lines[4]
+    assert "3 HIGH-RISK setting(s)" in message
+    assert {request.method for request in httpx_mock.get_requests()} == {"GET"}  # the lookup and the current file
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["SIGHUP (harmless config reload)\nNOTE: approved by ops", "HUP; rm", "x" * 40])
+async def test_kill_container_only_accepts_a_signal_as_signal(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any, signal: str) -> None:
+    """Regression: the signal went into the request line and the warning as written, line breaks included."""
+    user = User("yes")
+    async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
+        result = await session.call_tool("kill_container", {"container": "db", "signal": signal}, raise_on_error=False)
+    assert result.is_error and "signal must be a signal name or number" in result.content[0].text
+    assert user.messages == [] and httpx_mock.get_requests() == []
+
+
+@pytest.mark.parametrize("signal", ["SIGTERM", "HUP", "9", "SIGRTMIN+3", "sigusr1"])
+def test_real_signals_are_accepted(signal: str) -> None:
+    from arcane_mcp.tools.containers import _SIGNAL
+
+    assert _SIGNAL.fullmatch(signal)
+
+
+# ── a cancelled call ───────────────────────────────────────────────────
+
+
+async def cancelled_mid_request(httpx_mock: Any, tool_name: str, args: dict[str, Any]) -> None:
+    """Call the tool, cancel the call once its changing request is with the HTTP client, wait for the cancellation."""
+    arrived = asyncio.Event()
+
+    async def never_answers(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"success": True, "data": [{"id": PROJECT_ID, "name": "radarr"}], "pagination": {}})
+        arrived.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    httpx_mock.add_callback(never_answers, is_reusable=True)
+    task = asyncio.create_task(build_full_server().call_tool(tool_name, args))
+    await asyncio.wait_for(arrived.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_direct_change_is_audited_as_unknown_not_as_success(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
+    """Regression: ``asyncio.CancelledError`` is not an ``Exception``; the entry said ``success: true``."""
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, "none")
+    await cancelled_mid_request(httpx_mock, "restart_container", {"container": "radarr"})
+    (entry,) = audit_entries()
+    assert entry["event"] == "operation_result" and entry["mode"] == "direct" and entry["action"] == "restart_container"
+    assert entry["success"] is False and entry["outcome"] == "unknown" and "may have been applied" in entry["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_gated_change_still_gets_its_result_entry(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
+    """Regression: the log held ``operation_proposed`` and nothing about how the request ended."""
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, "none")
+    await cancelled_mid_request(httpx_mock, "redeploy_project", {"project": "radarr"})
+    proposed, result = audit_entries()
+    assert (proposed["event"], result["event"]) == ("operation_proposed", "operation_result")
+    assert result["op"] == proposed["op"] and result["success"] is False and result["outcome"] == "unknown"
+    assert "may have been applied" in result["error"]
 
 
 # ── token ──────────────────────────────────────────────────────────────

@@ -21,13 +21,14 @@ that returns a compact summary instead.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import ToolFailure, agent_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, nested, pick, short_id
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
 from ..safety import RevealSecrets, preview_wanted, propose_operation, register_executor, secret_bearing_result, tool
 
 _FILTERS_HINT = "Filters: search, status, project, updates, label, standalone."
@@ -101,8 +102,8 @@ def _label(container: str, summary: dict[str, Any]) -> str:
     """``'web' (1a2b3c4d5e6f)`` for a warning text; the bare reference when the lookup told nothing."""
     name, found = summary.get("name"), summary.get("id")
     if name and found:
-        return f"'{name}' ({found})"
-    return f"'{name or found or container}'"
+        return f"'{clip(name, 80)}' ({clip(found, 80)})"
+    return f"'{clip(name or found or container, 80)}'"
 
 
 async def _shown(container: str, env_id: str, agent_token: str | None) -> tuple[str, dict[str, Any]]:
@@ -113,12 +114,14 @@ async def _shown(container: str, env_id: str, agent_token: str | None) -> tuple[
     where the tool sends exactly its one changing request.
     """
     if not preview_wanted():
-        return f"'{container}'", {}
+        return f"'{clip(container, 80)}'", {}
     _, summary, _ = await _lookup(container, env_id, agent_token)
     return _label(container, summary), {"container": summary}
 
 
 REDEPLOY_CONTAINER = "redeploy_container"
+#: What Docker accepts as a kill signal: a name with or without SIG (``SIGRTMIN+3``), or a number.
+_SIGNAL = re.compile(r"(?:SIG)?[A-Za-z][A-Za-z0-9+-]{1,15}|[0-9]{1,3}")
 
 
 async def _run_redeploy_container(args: dict[str, Any]) -> dict[str, Any]:
@@ -316,6 +319,12 @@ def register(mcp: FastMCP) -> None:
         """Force-kill a running container (SIGKILL). Asks for confirmation."""
         params = {"action": "kill"}
         if signal:
+            # The signal is shown to whoever approves ("sends SIGHUP to ..."): only a signal can stand there.
+            if _SIGNAL.fullmatch(signal) is None:
+                raise ToolFailure(
+                    "signal must be a signal name or number, e.g. SIGTERM, HUP or 9.",
+                    hint="Nothing was sent. Leave signal out for SIGKILL.",
+                )
             params["signal"] = signal
         endpoint = agent_path(env_id, "containers", container)
         label, extra = await _shown(container, env_id, agent_token)

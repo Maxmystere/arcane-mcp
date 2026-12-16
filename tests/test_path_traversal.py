@@ -136,8 +136,9 @@ async def test_no_string_argument_can_move_a_request_to_another_route(tool_name:
             assert not any(_has_dot_part(path) for path in paths), f"{where} sent {paths}"
             if paths == benign_paths and "Invalid path segment" not in (error or ""):
                 continue  # not a path argument: same route as the benign call
+            # Refused: as a path segment, or by the tool's own check of the argument (a project name, a signal).
             assert error is not None, f"{where} was not refused, requests {paths}"
-            assert "Invalid path segment" in error, f"{where} -> {error}"
+            assert "Invalid path segment" in error or "Nothing was sent" in error, f"{where} -> {error}"
             assert paths == [], f"{where} was refused but still sent {paths}"
             assert len(safety_mod.get_token_store()) == tokens_before, f"{where} was refused but issued a token"
 

@@ -16,9 +16,9 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_path, api_request, try_api_request
+from ..client import ToolFailure, agent_path, api_request, try_api_request
 from ..compose import changes_text, compose_diff, compose_plan, risks_text
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, nested
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested
 from ..resolve import (
     MAX_CANDIDATES,
     ProjectRef,
@@ -72,7 +72,27 @@ def _named(name: str | None) -> dict[str, Any]:
 
 def _label(ref: ProjectRef) -> str:
     """``'radarr' (<uuid>)`` — how a warning names the project."""
-    return f"'{ref.name}' ({ref.id})" if ref.name else ref.id
+    return f"'{clip(ref.name, 80)}' ({ref.id})" if ref.name else ref.id
+
+
+#: Longest project name this server passes on.  Arcane has no documented limit; a name is a directory
+#: name and a compose project name, and it is shown to whoever approves the operation.
+MAX_PROJECT_NAME = 100
+
+
+def _checked_name(name: str) -> str:
+    """``name`` if it can be a project name; refused before anything is proposed otherwise.
+
+    The name is part of the text a person approves.  A name of several lines
+    could write lines of its own into that text ("risk_level: low"), a very
+    long one could push the real ones out — so neither gets that far.
+    """
+    if not name.strip() or len(name) > MAX_PROJECT_NAME or not name.isprintable():
+        raise ToolFailure(
+            f"project_name must be 1 to {MAX_PROJECT_NAME} printable characters on one line (got {len(name)} characters).",
+            hint="Nothing was sent. Use a short name such as 'radarr'.",
+        )
+    return name
 
 
 def _risk_sentence(plan: dict[str, Any]) -> str:
@@ -245,7 +265,7 @@ def register(mcp: FastMCP) -> None:
             executor_args={"project_id": ref.id, "project_name": name, "env_id": env_id, "wait": wait, "agent_token": agent_token},
             env_id=env_id,
             agent_token=agent_token,
-            warning=f"This pulls new images for project '{name or ref.id}' and recreates its containers (all steps in one run).",
+            warning=f"This pulls new images for project '{clip(name or ref.id, 80)}' and recreates its containers (all steps in one run).",
             extra={**_named(name), "plan": plan},
         )
 
@@ -271,6 +291,7 @@ def register(mcp: FastMCP) -> None:
         """
         # Checked and parsed before anything else: a bad file raises here, so nothing is proposed, asked or sent.
         refuse_masked_content(compose_content, "compose file")
+        _checked_name(project_name)
         plan = compose_plan(compose_content)
         body = {
             "project": json.dumps(
@@ -329,7 +350,7 @@ def register(mcp: FastMCP) -> None:
         # TRUE (project/handler.go DestroyProject, `.OrElse(true)`) and deletes
         # the whole project directory.
         also = [what for what, wanted in (("its directory on disk", remove_files), ("its named volumes", remove_volumes)) if wanted]
-        label = f"'{ref.name}' ({ref.id})" if ref.name else ref.id
+        label = _label(ref)
         return await propose_operation(
             action="remove_project",
             target=ref.id,
@@ -362,6 +383,8 @@ def register(mcp: FastMCP) -> None:
             raise ValueError("Nothing to update: pass compose_content and/or project_name.")
         # Checked and parsed before any request: a bad file raises here, so nothing is proposed, asked or sent.
         refuse_masked_content(compose_content, "compose file")
+        if project_name is not None:
+            _checked_name(project_name)
         plan = compose_plan(compose_content) if compose_content is not None else None
         ref = await resolve_project(project, env_id, agent_token, fresh=True, verify=True)
         payload: dict[str, Any] = {}
@@ -557,7 +580,7 @@ def register(mcp: FastMCP) -> None:
             params=params,
             env_id=env_id,
             agent_token=agent_token,
-            warning=f"Updates {scope} of project '{name or ref.id}': Arcane may REWRITE image tags in the compose file, "
+            warning=f"Updates {scope} of project '{clip(name or ref.id, 80)}': Arcane may REWRITE image tags in the compose file, "
             "then pulls the images and recreates those containers. The old tags are not kept anywhere.",
             extra={**_named(name), "plan": plan},
         )

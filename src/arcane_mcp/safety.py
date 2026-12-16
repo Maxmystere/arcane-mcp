@@ -50,7 +50,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .audit import REDACTED, get_audit_log, mask_secrets, summarize
+from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, summarize
 from .budget import fit_to_budget
 from .client import ToolFailure, api_request, describe_failure, handle_api_errors, multipart_fields, request_line, sent_changes
 from .resolve import clear_cache
@@ -658,38 +658,91 @@ def _elapsed_ms(started: float) -> int:
 
 _MAX_MESSAGE_CHARS = 2000
 _MAX_EXTRA_CHARS = 700
+_MAX_TARGET_CHARS = 160
+_MAX_REQUEST_CHARS = 240
+_MAX_WARNING_CHARS = 600
+#: Extras that are the server's own verdict on the operation: shown first, each on its line, never displaced.
+_VERDICT_KEYS = ("risk_level", "risks", "changes", "would_remove", "reclaimable", "count")
+#: Extras whose line structure is their content (a unified diff).
+_MULTILINE_KEYS = frozenset({"diff"})
+
+
+def _one_line(value: Any, limit: int) -> str:
+    """``value`` as one bounded line: line breaks and control characters become spaces.
+
+    Targets, names and request parameters come from the model (or from
+    Arcane).  In the text a person approves they must not be able to start a
+    line of their own or to push the lines after them out of the message.
+    """
+    text = " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _extra_text(key: str, value: Any) -> str:
+    text = redact_text(value) if isinstance(value, str) else _compact_json(summarize(value))
+    if key in _MULTILINE_KEYS:
+        lines = ["".join(char if char.isprintable() else " " for char in line) for line in text.splitlines()]
+        text = "\n".join(lines)
+        return text if len(text) <= _MAX_EXTRA_CHARS else text[:_MAX_EXTRA_CHARS] + "…"
+    return _one_line(text, _MAX_EXTRA_CHARS)
 
 
 def confirmation_message(operation: Operation) -> str:
-    """The text a human reads before approving: what, on what, where, with which request, and the plan."""
+    """The text a human reads before approving: what, on what, the server's verdict, the request, what is lost, the plan.
+
+    In ``elicit`` mode this text is the only thing between a confused or
+    prompt-injected model and the operation, and the model supplies parts of
+    it (names, parameters).  So the layout is fixed: every part is one bounded
+    line (:func:`_one_line`), the server's own findings (``risk_level``,
+    ``risks``, ``changes``, ``would_remove`` ...) come directly after the
+    target and before any free text, and only the trailing previews (plan,
+    diff) are cut when the message would exceed the limit.
+    """
     name = operation.extra.get("project_name")
     target = f"{name} ({operation.target})" if name and name != operation.target else operation.target
-    lines = [
+    head = [
         f"Arcane: {operation.title} ({operation.action})",
-        f"Target: {target}" + (f" in environment {operation.env_id}" if operation.env_id is not None else ""),
-        f"Request: {operation.request_line()}",
+        f"Target: {_one_line(target, _MAX_TARGET_CHARS)}"
+        + (f" in environment {_one_line(operation.env_id, 40)}" if operation.env_id is not None else ""),
+        f"Request: {_one_line(redact_inline(operation.request_line()), _MAX_REQUEST_CHARS)}",
     ]
+    shown = {key: value for key, value in operation.extra.items() if key != "project_name" and value not in (None, "", [], {})}
+    head += [f"{key}: {_extra_text(key, shown[key])}" for key in _VERDICT_KEYS if key in shown]
     if operation.warning:
-        lines.append(operation.warning)
-    for key, value in operation.extra.items():
-        if key == "project_name" or value in (None, "", [], {}):
+        head.append(_one_line(operation.warning, _MAX_WARNING_CHARS))
+    message = "\n".join(head)
+    for key, value in shown.items():
+        if key in _VERDICT_KEYS:
             continue
-        text = value if isinstance(value, str) else _compact_json(summarize(value))
-        lines.append(f"{key}: {text if len(text) <= _MAX_EXTRA_CHARS else text[:_MAX_EXTRA_CHARS] + '…'}")
-    message = "\n".join(lines)
-    return message if len(message) <= _MAX_MESSAGE_CHARS else message[: _MAX_MESSAGE_CHARS - 1] + "…"
+        line = f"\n{key}: {_extra_text(key, value)}"
+        room = _MAX_MESSAGE_CHARS - len(message)
+        if room < 40:
+            break
+        message += line if len(line) <= room else line[: room - 1] + "…"
+    return message
 
 
 def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
 
 
+class ElicitationFailed(Exception):  # noqa: N818 — an outcome of asking, caught in propose_operation
+    """The client supports elicitation, was asked, and gave no usable answer (an error, a malformed form)."""
+
+
 async def _ask_user(operation: Operation) -> Literal["accept", "decline", "cancel", "unsupported"]:
     """Ask through MCP elicitation.  ``"unsupported"`` when the client cannot be asked.
 
-    That is the case without an MCP session (``mcp.call_tool`` on the server
-    object), when the client did not advertise the elicitation capability, and
-    when it advertised it but answers the request with an error.
+    "Cannot be asked" means exactly two things: there is no MCP session
+    (``mcp.call_tool`` on the server object), or the client did not advertise
+    the elicitation capability (or answers "method not found" although it
+    did).  Only then may the token flow stand in.
+
+    Everything else that is not an explicit answer — the dialog crashed, the
+    request timed out, the client "accepted" with something other than the
+    literal ``yes`` — raises :class:`ElicitationFailed`: a person may have
+    been shown the question and did not say yes, so the operation must not
+    become something the agent can confirm on its own.
     """
     ctx = _current_context()
     if ctx is None or ctx.request_context is None:
@@ -709,11 +762,19 @@ async def _ask_user(operation: Operation) -> Literal["accept", "decline", "cance
             response_type=["yes", "no"],  # type: ignore[arg-type]
         )
     except McpError as exc:
-        logger.info("Elicitation failed (%s); falling back to the token flow", exc)
-        return "unsupported"
+        if exc.error.code == mt.METHOD_NOT_FOUND:
+            logger.info("The client advertises elicitation but does not implement it; using the token flow")
+            return "unsupported"
+        raise ElicitationFailed(f"the client answered the question with an error ({_one_line(exc.error.message, 120)})") from exc
+    except Exception as exc:  # a malformed answer: pydantic ValidationError, ValueError ...
+        raise ElicitationFailed(f"the client's answer could not be read ({type(exc).__name__})") from exc
     if isinstance(answer, AcceptedElicitation):
         choice: Any = answer.data
-        return "accept" if choice == "yes" else "decline"
+        if choice == "yes":
+            return "accept"
+        if choice == "no":
+            return "decline"
+        raise ElicitationFailed("the client accepted without choosing yes or no")
     return "cancel" if answer.action == "cancel" else "decline"
 
 
@@ -829,7 +890,19 @@ async def propose_operation(
 
     note: str | None = None
     if mode is ConfirmMode.ELICIT:
-        answer = await _ask_user(operation)
+        try:
+            answer = await _ask_user(operation)
+        except ElicitationFailed as exc:
+            # Fail closed: no token, nothing the agent could confirm by itself.
+            _audit("operation_declined", operation, mode.value, reason=f"elicitation failed: {exc}")
+            raise ToolFailure(
+                f"The user could not be asked to confirm {action} on {_one_line(target, 80)}: {exc}. Nothing was changed.",
+                hint="Do not retry on your own and do not look for another way to run it; tell the user that the confirmation failed.",
+            ) from exc
+        except BaseException:
+            # Cancelled (client timeout, dropped session) while the question was open.
+            _audit("operation_declined", operation, mode.value, reason="the call ended before the user answered")
+            raise
         if answer == "accept":
             _audit("operation_approved", operation, mode.value, approved_by="user (elicitation)")
             return await execute_operation(operation, mode=mode.value)
