@@ -29,43 +29,39 @@ def _envelope(items: list[dict[str, Any]], has_next: bool = False) -> dict[str, 
 
 @pytest.mark.asyncio
 async def test_list_volumes(mcp: Any, httpx_mock: Any) -> None:
-    """list_volumes walks the paginated collection and returns the merged envelope."""
+    """list_volumes asks for one bounded page and returns the shared list shape (details: test_volume_lists.py)."""
     httpx_mock.add_response(
         url=BASE,
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "50"},
         json=_envelope([{"name": "data-vol", "driver": "local"}]),
     )
     result = await call_tool(mcp, "list_volumes")
-    assert result["data"] == [{"name": "data-vol", "driver": "local"}]
+    assert result["items"] == [{"name": "data-vol", "driver": "local"}]
+    assert (result["total"], result["has_more"]) == (1, False)
 
     request = httpx_mock.get_requests()[0]
     assert request.url.path == "/api/agents/0/volumes"
-    assert request.url.params["start"] == "0"
-    assert request.url.params["limit"] == "100"
 
 
 @pytest.mark.asyncio
-async def test_list_volumes_follows_pages(mcp: Any, httpx_mock: Any) -> None:
-    """list_volumes keeps requesting while pagination.hasNextPage is true."""
+async def test_list_volumes_follows_pages_up_to_limit(mcp: Any, httpx_mock: Any) -> None:
+    """list_volumes keeps requesting while hasNextPage is true and the limit is not reached."""
     httpx_mock.add_response(
         url=BASE,
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "50"},
         json=_envelope([{"name": "vol-1"}], has_next=True),
     )
     httpx_mock.add_response(
         url=BASE,
         method="GET",
-        match_params={"start": "1", "limit": "100"},
+        match_params={"start": "1", "limit": "49"},
         json=_envelope([{"name": "vol-2"}], has_next=False),
     )
     result = await call_tool(mcp, "list_volumes")
-    assert [v["name"] for v in result["data"]] == ["vol-1", "vol-2"]
-
-    requests = httpx_mock.get_requests()
-    assert len(requests) == 2
-    assert requests[1].url.params["start"] == "1"
+    assert [v["name"] for v in result["items"]] == ["vol-1", "vol-2"]
+    assert len(httpx_mock.get_requests()) == 2
 
 
 @pytest.mark.asyncio
@@ -189,19 +185,18 @@ async def test_get_volume_usage(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_list_volume_backups(mcp: Any, httpx_mock: Any) -> None:
-    """list_volume_backups paginates /volumes/{name}/backups."""
+    """list_volume_backups reads /volumes/{name}/backups with includeTotal (details: test_volume_lists.py)."""
     httpx_mock.add_response(
         url=f"{BASE}/data-vol/backups",
         method="GET",
-        match_params={"start": "0", "limit": "100"},
+        match_params={"start": "0", "limit": "50", "includeTotal": "true"},
         json=_envelope([{"id": "b1"}]),
     )
     result = await call_tool(mcp, "list_volume_backups", name="data-vol")
-    assert result["data"] == [{"id": "b1"}]
+    assert result["items"] == [{"id": "b1"}]
 
     request = httpx_mock.get_requests()[0]
     assert request.url.path == "/api/agents/0/volumes/data-vol/backups"
-    assert request.url.params["limit"] == "100"
 
 
 @pytest.mark.asyncio

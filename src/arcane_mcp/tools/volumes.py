@@ -3,8 +3,10 @@
 Every route here was checked against the v3.1 ``/api/openapi.json`` spec:
 
 * the collection and per-volume reads are unchanged;
-* lists paginate at 20 items, so ``list_volumes`` / ``list_volume_backups`` go
-  through :func:`paginate_all` and return one merged envelope;
+* ``list_volumes`` / ``list_volume_backups`` go through
+  :func:`arcane_mcp.listing.fetch_list`: server-side filters, at most ``limit``
+  items, compact records unless ``detail=True``.  The backups list reports
+  ``totalItems = -1`` unless ``includeTotal=true`` is sent, so it is;
 * restore moved from ``POST /volumes/{name}/backups/{id}/restore`` onto a query
   action: ``POST /volumes/{name}/backups/{id}?action=restore``;
 * ``DELETE /volumes/{name}`` takes ``force`` as a *query* parameter, not a body;
@@ -18,11 +20,12 @@ Every route here was checked against the v3.1 ``/api/openapi.json`` spec:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
-from ..client import agent_path, api_request, handle_api_errors, paginate_all
+from ..client import agent_path, api_request, handle_api_errors
+from ..listing import DEFAULT_LIMIT, clip, fetch_list, nested, pick
 from ..safety import ToolClass, propose_operation
 
 _WORKSPACE_WRITE_REASON = (
@@ -48,6 +51,30 @@ def _labels_to_dict(labels: str | None) -> dict[str, str] | None:
     return parsed or None
 
 
+def _volume_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact volume: ``name``, ``driver``, ``inUse`` and ``size`` when Arcane has computed one.
+
+    ``Volume.size`` is always serialised and is ``0`` until the size cache is
+    filled (``usageData.size`` is Docker's own figure, ``-1`` when unknown), so
+    only a positive number is reported as a size.
+    """
+    out = pick(item, "name", "driver", "inUse")
+    for size in (item.get("size"), nested(item, "usageData", "size")):
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            out["size"] = size
+            break
+    return out
+
+
+def _backup_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact volume backup; ``error`` (clipped) only when the backup failed."""
+    out = pick(item, "id", "volumeName", "createdAt", "status", "size", "type")
+    error = clip(item.get("error"))
+    if error:
+        out["error"] = error
+    return out
+
+
 def _unsupported_workspace_write(action: str, target: str, alternative: str) -> dict[str, Any]:
     """Uniform 'not supported on v3' answer. Sends no HTTP request and mints no token."""
     return {
@@ -64,9 +91,62 @@ def _unsupported_workspace_write(action: str, target: str, alternative: str) -> 
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
-    async def list_volumes(env_id: str = "0", agent_token: str | None = None) -> Any:
-        """List all volumes in the given environment (every page, not just the first 20)."""
-        return await paginate_all(agent_path(env_id, "volumes"), agent_token=agent_token)
+    async def list_volumes(
+        env_id: str = "0",
+        search: str | None = None,
+        in_use: bool | None = None,
+        label: str | None = None,
+        include_internal: bool | None = None,
+        sort: str | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        start: int = 0,
+        detail: bool = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """List volumes (compact items: name, driver, inUse, and size in bytes when Arcane has computed it).
+
+        Volumes are addressed by name: pass an item's `name` to inspect_volume,
+        get_volume_usage, list_volume_backups or remove_volume.
+
+        Filters (all optional, combined with AND, applied by Arcane):
+        - search: substring of the volume name, driver, mountpoint or scope. Use it to
+          find one volume ("radarr") instead of reading the whole list.
+        - in_use: True = mounted by a container; False = unused (what a cleanup would
+          consider). Omit for both.
+        - label: "key" or "key=value", e.g. "com.docker.compose.project=media" for the
+          volumes of one compose project.
+        - include_internal: True also lists Arcane's own volumes (hidden by default).
+        - sort: name, driver, mountpoint, scope, created, inUse or size, with
+          order "asc" (default) or "desc". sort="size", order="desc" finds the
+          biggest volumes.
+
+        Returns {total, returned, start, limit, has_more, counts, items}: at most
+        `limit` items (default 50) from offset `start`. When has_more is true, call
+        again with start=next_start or narrow with a filter. `counts` is
+        {inuse, unused, total} for the environment. A missing `size` means it has
+        not been computed yet; get_volume_sizes or get_volume_usage ask for it.
+        detail=True returns the full records (labels, mountpoint, options,
+        containers, usageData) - much larger, use it with a filter.
+        """
+        return await fetch_list(
+            agent_path(env_id, "volumes"),
+            params={
+                "search": search,
+                "inUse": in_use,
+                "label": label,
+                "includeInternal": include_internal,
+                "sort": sort,
+                "order": order,
+            },
+            limit=limit,
+            start=start,
+            compact=_volume_summary,
+            detail=detail,
+            extra_keys=("counts",),
+            filters_hint="Filters: search, in_use, label.",
+            agent_token=agent_token,
+        )
 
     @mcp.tool()
     @handle_api_errors
@@ -153,9 +233,50 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @handle_api_errors
-    async def list_volume_backups(name: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """List all backups for a volume (every page, not just the first 20)."""
-        return await paginate_all(agent_path(env_id, "volumes", name, "backups"), agent_token=agent_token)
+    async def list_volume_backups(
+        name: str,
+        env_id: str = "0",
+        search: str | None = None,
+        backup_type: Literal["system", "volume"] | None = None,
+        sort: str | None = None,
+        order: Literal["asc", "desc"] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        start: int = 0,
+        detail: bool = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """List the backups of one volume, newest first (compact items: id, volumeName, createdAt, status, size, type, error).
+
+        `name` is the volume name (see list_volumes). Pass an item's `id` to
+        restore_volume_backup, delete_volume_backup or download_volume_backup.
+
+        Filters (all optional, combined with AND, applied by Arcane):
+        - search: substring of the backup id, status, trigger, destination, snapshot
+          id or error text, e.g. "failed" to find failed backups.
+        - backup_type: "system" = made by Arcane's centralized backup policy,
+          "volume" = made for this volume (manual or its own policy). Omit for both.
+        - sort: createdAt (default, newest first), id, size, status, trigger,
+          destination or remoteSnapshotId, with order "asc" or "desc". When sort is
+          given without order, Arcane sorts ascending.
+
+        Returns {total, returned, start, limit, has_more, items}: at most `limit`
+        items (default 50) from offset `start`. When has_more is true, call again
+        with start=next_start. `warnings` is included when Arcane reports any.
+        detail=True returns the full records (destination, snapshot ids, policy,
+        trigger, timestamps).
+        """
+        return await fetch_list(
+            agent_path(env_id, "volumes", name, "backups"),
+            params={"search": search, "type": backup_type, "sort": sort, "order": order},
+            limit=limit,
+            start=start,
+            compact=_backup_summary,
+            detail=detail,
+            include_total=True,
+            extra_keys=("warnings",),
+            filters_hint="Filters: search, backup_type.",
+            agent_token=agent_token,
+        )
 
     @mcp.tool()
     @handle_api_errors
