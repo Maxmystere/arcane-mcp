@@ -28,6 +28,7 @@ dependencies = [
     "fastmcp>=3.3.1",
     "httpx",
     "python-dotenv",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +38,7 @@ dev = [
     "pytest-asyncio",
     "pytest-httpx>=0.30",
     "ruff>=0.6",
+    "types-pyyaml>=6.0",
 ]
 
 [tool.ruff]
