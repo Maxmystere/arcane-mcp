@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -10,6 +11,7 @@ from fastmcp import FastMCP
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import activities
 from tests.conftest import call_tool, register_operations
+from tests.spec_utils import load_spec
 
 
 @pytest.fixture
@@ -55,16 +57,91 @@ async def test_list_activities_stops_at_the_limit(mcp: Any, httpx_mock: Any) -> 
     assert len(httpx_mock.get_requests()) == 1
 
 
+ACTIVITY_URL = "http://localhost:3552/api/agents/0/activities/act1"
+ACTIVITY_DETAIL: dict[str, Any] = {
+    "success": True,
+    "data": {
+        "activity": {
+            "id": "act1",
+            "type": "project_redeploy",
+            "status": "failed",
+            "resourceType": "project",
+            "resourceId": "p1",
+            "resourceName": "radarr",
+            "startedAt": "2026-12-14T08:00:00Z",
+            "endedAt": "2026-12-14T08:01:10Z",
+            "durationMs": 70000,
+            "latestMessage": "pull failed",
+            "error": "manifest unknown",
+            "metadata": {"services": ["radarr"]},
+            "startedBy": {"id": "u1", "username": "admin"},
+        },
+        "messages": [
+            {"id": "m1", "activityId": "act1", "createdAt": "2026-12-14T08:00:01Z", "level": "info", "message": "Pulling radarr"},
+            {"id": "m2", "activityId": "act1", "createdAt": "2026-12-14T08:01:10Z", "level": "error", "message": "x" * 900},
+        ],
+    },
+}
+
+
 @pytest.mark.asyncio
-async def test_get_activity(mcp: Any, httpx_mock: Any) -> None:
-    """get_activity reads a single activity by id."""
+async def test_get_activity_is_compact_with_the_latest_messages(mcp: Any, httpx_mock: Any) -> None:
+    """One activity plus its newest log lines as short strings; `limit` is the spec's message cap."""
     httpx_mock.add_response(
-        url="http://localhost:3552/api/agents/0/activities/act1",
-        method="GET",
-        json={"id": "act1", "status": "running"},
+        url="http://localhost:3552/api/agents/0/activities/act1", method="GET", match_params={"limit": "50"}, json=ACTIVITY_DETAIL
     )
     result = await call_tool(mcp, "get_activity", activity_id="act1")
-    assert result["status"] == "running"
+    assert result == {
+        "activity": {
+            "id": "act1",
+            "type": "project_redeploy",
+            "status": "failed",
+            "resourceType": "project",
+            "resourceName": "radarr",
+            "resourceId": "p1",
+            "startedAt": "2026-12-14T08:00:00Z",
+            "endedAt": "2026-12-14T08:01:10Z",
+            "durationMs": 70000,
+            "latestMessage": "pull failed",
+            "error": "manifest unknown",
+        },
+        "messages_returned": 2,
+        "messages": ["2026-12-14T08:00:01Z info Pulling radarr", "2026-12-14T08:01:10Z error " + "x" * 200 + "..."],
+    }
+    assert load_spec().accepts_query_param("GET", "/agents/{id}/activities/{activityId}", "limit")
+
+
+@pytest.mark.asyncio
+async def test_get_activity_tail_and_detail(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=ACTIVITY_URL, match_params={"limit": "2"}, json=ACTIVITY_DETAIL)
+    limited = await call_tool(mcp, "get_activity", activity_id="act1", tail=2)
+    assert "latest 2 messages" in limited["note"]  # there may be earlier ones
+    # Arcane serves at most 500 messages; a larger tail is lowered, detail returns its answer as is.
+    httpx_mock.add_response(url=ACTIVITY_URL, match_params={"limit": "500"}, json=ACTIVITY_DETAIL)
+    assert await call_tool(mcp, "get_activity", activity_id="act1", tail=9999, detail=True) == ACTIVITY_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_get_activity_rejects_a_tail_below_one(mcp: Any, httpx_mock: Any) -> None:
+    result = await call_tool(mcp, "get_activity", activity_id="act1", tail=0)
+    assert "tail" in result["error"]
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_get_activity_with_500_long_messages_fits_the_budget(mcp: Any, httpx_mock: Any) -> None:
+    """A 700 KB activity log: the default call returns the newest 50 lines, well inside the budget."""
+    messages = [
+        {"id": f"m{i}", "activityId": "act1", "createdAt": "2026-12-14T08:00:01Z", "level": "info", "message": f"{i} " + "y" * 1400}
+        for i in range(50)
+    ]
+    body = {"success": True, "data": {"activity": ACTIVITY_DETAIL["data"]["activity"], "messages": messages}}
+    httpx_mock.add_response(json=body)
+    result = await call_tool(mcp, "get_activity", activity_id="act1")
+    assert "truncated" not in result
+    assert result["messages_returned"] == 50
+    assert result["messages"][-1].startswith("2026-12-14T08:00:01Z info 49 ")
+    assert len(json.dumps(result)) < 15000
 
 
 @pytest.mark.asyncio
@@ -203,9 +280,9 @@ async def test_clear_activity_history_rejects_dot_env_id_before_issuing_token(mc
 @pytest.mark.parametrize(
     ("activity_id", "raw_path"),
     [
-        ("up/containers/abc", b"/api/agents/0/activities/up%2Fcontainers%2Fabc"),
-        ("a/b", b"/api/agents/0/activities/a%2Fb"),
-        ("a1?action=cancel", b"/api/agents/0/activities/a1%3Faction%3Dcancel"),
+        ("up/containers/abc", b"/api/agents/0/activities/up%2Fcontainers%2Fabc?limit=50"),
+        ("a/b", b"/api/agents/0/activities/a%2Fb?limit=50"),
+        ("a1?action=cancel", b"/api/agents/0/activities/a1%3Faction%3Dcancel?limit=50"),
     ],
 )
 async def test_get_activity_cannot_leave_the_activities_route(mcp: FastMCP, httpx_mock: Any, activity_id: str, raw_path: bytes) -> None:

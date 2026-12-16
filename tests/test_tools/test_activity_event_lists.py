@@ -355,7 +355,7 @@ async def test_events_are_compact_by_default(
             "resourceName": "radarr",
             "environmentId": "0",
             "title": "Container died",
-            "description": record["description"][:200] + "...",
+            "description": record["description"][:160] + "...",
         },
         {},
     ]

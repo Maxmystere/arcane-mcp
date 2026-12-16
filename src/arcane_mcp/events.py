@@ -28,7 +28,8 @@ from .listing import MAX_LIMIT, PAGE_SIZE, clip, fetch_list, pick
 
 EVENT_FILTERS_HINT = "Filters: severity, event_type, search, since."
 #: Length the free-text fields of a compact event are cut to.
-MESSAGE_LENGTH = 200
+MESSAGE_LENGTH = 160
+TITLE_LENGTH = 120
 SINCE_SORT = "timestamp"
 SINCE_ORDER = "desc"
 
@@ -38,7 +39,9 @@ def event_summary(item: dict[str, Any]) -> dict[str, Any]:
     out = pick(item, "id", "timestamp", "type", "severity", "resourceType", "resourceName")
     if "resourceName" not in out:
         out.update(pick(item, "resourceId"))
-    out.update(pick(item, "environmentId", "title"))
+    out.update(pick(item, "environmentId"))
+    if item.get("title"):
+        out["title"] = clip(item["title"], TITLE_LENGTH)
     description = item.get("description")
     # Many events repeat the title as the description; say it once.
     if isinstance(description, str) and description and description != item.get("title"):

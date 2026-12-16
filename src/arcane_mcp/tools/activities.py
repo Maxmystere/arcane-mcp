@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from ..client import agent_path, api_path, api_request, handle_api_errors
 from ..events import fetch_events
-from ..listing import DEFAULT_LIMIT, clip, fetch_list, pick
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
 from ..safety import propose_operation
 
 _ACTIVITY_FILTERS_HINT = "Filters: status, activity_type, resource_type, search."
@@ -31,50 +32,73 @@ def _activity_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+#: Most messages ``GET /activities/{activityId}`` returns (``defaultActivityMessages`` in
+#: ``backend/internal/activity/service.go``; a larger ``limit`` is lowered to it).
+MAX_ACTIVITY_MESSAGES = 500
+_MESSAGE_LENGTH = 200
+
+
+def _activity_overview(item: dict[str, Any]) -> dict[str, Any]:
+    """One activity for ``get_activity``: the list item plus duration, progress and both texts."""
+    out = pick(item, "id", "type", "status", "resourceType", "resourceName", "resourceId", "startedAt", "endedAt", "durationMs")
+    out.update(pick(item, "progress", "step"))
+    if item.get("latestMessage"):
+        out["latestMessage"] = clip(item["latestMessage"], 300)
+    if item.get("error"):
+        out["error"] = clip(item["error"], 1000)
+    return out
+
+
+def _message_line(message: Any) -> Any:
+    """``"<time> <level> <text>"`` for one ``ActivityMessage``; long texts are cut."""
+    if not isinstance(message, dict):
+        return message
+    parts = [str(message[key]) for key in ("createdAt", "level") if message.get(key)]
+    parts.append(str(clip(message.get("message") or "", _MESSAGE_LENGTH)))
+    return " ".join(parts)
+
+
+# Event filters, shared by list_events and get_environment_events.
+EventSearch = Annotated[str | None, Field(description="Substring of the title, description, resource or user name.")]
+EventSeverity = Annotated[str | None, Field(description='info, warning, error or success; comma-separated, e.g. "error,warning".')]
+EventType = Annotated[
+    str | None,
+    Field(description="Exact type (container.die, project.deploy, image.pull) or a category (container, project, image); comma-separated."),
+]
+EventSince = Annotated[
+    str | None, Field(description="ISO 8601 time, e.g. 2026-12-14T08:00:00Z: only events at or after it. Needs the default order.")
+]
+EventSort = Annotated[
+    str | None, Field(description="timestamp (default, newest first), type, severity, title, resourceType, resourceName or username.")
+]
+
+
 def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
     async def list_activities(
         env_id: str = "0",
-        search: str | None = None,
-        status: str | None = None,
-        activity_type: str | None = None,
-        resource_type: str | None = None,
-        sort: str | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        status: Annotated[
+            str | None, Field(description='queued, running, success, failed or cancelled; comma-separated, e.g. "running,queued".')
+        ] = None,
+        activity_type: Annotated[
+            str | None,
+            Field(description="Exact type, e.g. project_redeploy, project_pull, image_pull, auto_update; comma-separated."),
+        ] = None,
+        resource_type: Annotated[str | None, Field(description="project, container, image, ...; comma-separated.")] = None,
+        search: Annotated[str | None, Field(description="Substring of the type, resource name, last message or error.")] = None,
+        sort: Annotated[
+            str | None, Field(description="startedAt, endedAt, durationMs, status, type, resourceType or resourceName.")
+        ] = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List background activities (compact: id, type, status, resource, start/end time, error or last message).
+        """List Arcane's long-running operations (pulls, deploys, auto-updates), in progress first, then newest.
 
-        An activity is one long-running operation Arcane ran or is running:
-        an image pull, a project deploy/redeploy, an auto-update, a prune.
-        Use it to see what is in progress and whether a past operation failed;
-        get_activity(id) returns one activity with its full log.
-
-        Default order (no sort): queued/running first, then finished ones
-        newest first.
-
-        Filters (all optional, combined with AND, applied by Arcane):
-        - status: queued, running, success, failed or cancelled;
-          comma-separated for several. "running,queued" = what is in progress,
-          "failed" = what went wrong.
-        - activity_type: exact type, comma-separated for several, e.g.
-          project_redeploy, project_pull, project_deploy, image_pull,
-          auto_update, container_restart, system_prune, vulnerability_scan.
-        - resource_type: project, container, image, ... (comma-separated).
-        - search: substring of the type, resource name, last message or error.
-          Use it to find the activities of one project or container by name.
-        - sort / order: column (startedAt, endedAt, durationMs, status, type,
-          resourceType, resourceName) and asc/desc.
-
-        Paging: returns at most `limit` items (default 50) starting at `start`,
-        with total, returned, has_more (and next_start when there is more).
-        An item carries its error, or else its last progress message, cut to
-        200 characters; detail=True returns the full records (metadata,
-        startedBy, both texts untruncated).
+        Compact items: id, type, status, resource, times, error or last message; get_activity returns one activity with its log.
         """
         return await fetch_list(
             agent_path(env_id, "activities"),
@@ -97,9 +121,34 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @handle_api_errors
-    async def get_activity(activity_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
-        """Get a specific background activity."""
-        return await api_request("GET", agent_path(env_id, "activities", activity_id), agent_token=agent_token)
+    async def get_activity(
+        activity_id: str,
+        env_id: str = "0",
+        tail: Annotated[int, Field(description="How many of the latest log messages to return (max 500).")] = 50,
+        detail: Detail = False,
+        agent_token: str | None = None,
+    ) -> Any:
+        """Get one activity (status, resource, times, error) with its latest log messages, oldest first."""
+        if isinstance(tail, bool) or not isinstance(tail, int) or tail < 1:
+            raise ValueError(f"tail must be an integer >= 1, got {tail!r}.")
+        tail = min(tail, MAX_ACTIVITY_MESSAGES)
+        # Arcane returns the newest `limit` messages in chronological order.
+        body = await api_request("GET", agent_path(env_id, "activities", activity_id), params={"limit": tail}, agent_token=agent_token)
+        if detail:
+            return body
+        data = nested(body, "data")
+        data = data if isinstance(data, dict) else {}
+        activity = data.get("activity")
+        messages = data.get("messages")
+        messages = messages if isinstance(messages, list) else []
+        result: dict[str, Any] = {"activity": _activity_overview(activity) if isinstance(activity, dict) else {}}
+        result["messages_returned"] = len(messages)
+        if len(messages) >= tail:
+            result["note"] = (
+                f"Only the latest {tail} messages are shown; pass a larger tail (max {MAX_ACTIVITY_MESSAGES}) for earlier ones."
+            )
+        result["messages"] = [_message_line(message) for message in messages]
+        return result
 
     @mcp.tool()
     @handle_api_errors
@@ -134,44 +183,20 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
     async def list_events(
-        search: str | None = None,
-        severity: str | None = None,
-        event_type: str | None = None,
-        since: str | None = None,
-        sort: str | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        severity: EventSeverity = None,
+        event_type: EventType = None,
+        search: EventSearch = None,
+        since: EventSince = None,
+        sort: EventSort = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List Arcane's event log across all environments, newest first (compact: id, timestamp, type, severity, resource, title).
+        """List Arcane's event log (container start/die, deploys, pulls, errors, logins) for all environments, newest first.
 
-        Events are the audit trail: container start/stop/die, image pulls,
-        project deploys and errors, prunes, auto-updates, logins. For the
-        events of one environment use get_environment_events; for the progress
-        and log of a running operation use list_activities.
-
-        Filters (all optional, combined with AND):
-        - severity: info, warning, error or success; comma-separated for
-          several. "error,warning" = what went wrong.
-        - event_type: an exact dotted type (container.die, project.deploy,
-          image.pull, system.prune, user.login) or a category prefix without a
-          dot (container, project, image, volume, system, user);
-          comma-separated values are OR-ed.
-        - search: substring of the title, description, resource name or user
-          name. Use it to find the events of one container or project by name.
-        - since: ISO 8601 timestamp (2026-12-14T08:00:00Z; no offset = UTC).
-          Only events at or after it are returned. Arcane has no such filter:
-          this server reads the list newest first and stops at the first older
-          event, so it works only with the default order, and total is null.
-        - sort / order: column (timestamp, type, severity, title, resourceType,
-          resourceName, username) and asc/desc. Default: timestamp, desc.
-
-        Paging: returns at most `limit` items (default 50) starting at `start`,
-        with total, returned, has_more (and next_start when there is more).
-        Descriptions are cut to 200 characters; detail=True returns the full
-        records (metadata, user, untruncated description).
+        Compact items: id, timestamp, type, severity, resource, title, description.
         """
         return await fetch_events(
             api_path("events"),
@@ -190,41 +215,21 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @handle_api_errors
     async def get_environment_events(
-        environment_id: str,
-        search: str | None = None,
-        severity: str | None = None,
-        event_type: str | None = None,
-        since: str | None = None,
-        sort: str | None = None,
-        order: Literal["asc", "desc"] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        start: int = 0,
-        detail: bool = False,
+        environment_id: Annotated[str, Field(description='Environment id; "0" is the local host.')],
+        severity: EventSeverity = None,
+        event_type: EventType = None,
+        search: EventSearch = None,
+        since: EventSince = None,
+        sort: EventSort = None,
+        order: Order = None,
+        limit: Limit = DEFAULT_LIMIT,
+        start: Start = 0,
+        detail: Detail = False,
         agent_token: str | None = None,
     ) -> Any:
-        """List the event log of one environment, newest first (compact: id, timestamp, type, severity, resource, title).
+        """List the event log of one environment, newest first.
 
-        Same as list_events, limited to the environment `environment_id`
-        ("0" is the local one; list_environments shows the ids).
-
-        Filters (all optional, combined with AND):
-        - severity: info, warning, error or success; comma-separated for
-          several. "error,warning" = what went wrong.
-        - event_type: an exact dotted type (container.die, project.deploy,
-          image.pull) or a category prefix without a dot (container, project,
-          image, volume, system, user); comma-separated values are OR-ed.
-        - search: substring of the title, description, resource name or user
-          name.
-        - since: ISO 8601 timestamp (2026-12-14T08:00:00Z; no offset = UTC).
-          Only events at or after it are returned. Applied by this server, not
-          by Arcane: it reads newest first and stops at the first older event,
-          so it works only with the default order, and total is null.
-        - sort / order: column (timestamp, type, severity, title, resourceType,
-          resourceName, username) and asc/desc. Default: timestamp, desc.
-
-        Paging: returns at most `limit` items (default 50) starting at `start`,
-        with total, returned, has_more (and next_start when there is more).
-        detail=True returns the full records.
+        Compact items: id, timestamp, type, severity, resource, title, description.
         """
         # v3 renamed the per-environment event route: /api/events/environment/{id}
         # became /api/events/agent/{environmentId}.
