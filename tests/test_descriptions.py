@@ -114,7 +114,7 @@ def test_total_schema_size_per_tool_set() -> None:
     sizes = schema_sizes(build_full_server())
     measured = {name: sum(sizes[tool] for tool in tools) for name, tools in tool_sets().items()}
     counts = {name: len(tools) for name, tools in tool_sets().items()}
-    assert counts == {"full": 120, "readonly": 56, "core": 24, "hermes": 30}, counts
+    assert counts == {"full": 121, "readonly": 56, "core": 24, "hermes": 30}, counts
     for name, total in measured.items():
         assert total <= MAX_SCHEMA[name], f"{name}: {total} chars (ceiling {MAX_SCHEMA[name]}); all: {measured}"
         assert total >= MAX_SCHEMA[name] * 0.9, f"{name}: {total} chars - lower the ceiling ({MAX_SCHEMA[name]}) to keep it meaningful"

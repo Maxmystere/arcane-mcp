@@ -419,7 +419,7 @@ GATED_PROJECT_TOOLS: dict[str, tuple[str, dict[str, Any]]] = {
     "update_project": ("PATCH", {"project_name": "renamed"}),
 }
 #: Gated tools that read more than the project record before they propose, or run an executor.
-OTHER_GATED_PROJECT_TOOLS = ("update_project_images", "redeploy_project", "update_project_services")
+OTHER_GATED_PROJECT_TOOLS = ("update_project_images", "redeploy_project", "project_up", "update_project_services")
 
 
 def test_no_project_tool_still_takes_project_id(mcp: Any) -> None:

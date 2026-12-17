@@ -202,6 +202,9 @@ TOOLS: dict[str, ToolSpec] = {
     "update_project_images": _destructive("Update project images"),
     "update_project_services": _destructive("Update project services to new tags"),
     "redeploy_project": _destructive("Redeploy project"),
+    # compose up applies the compose file as it is now: a container that diverged from it is replaced
+    # (pkg/projects/cmds.go RecreateDiverged).  It is the deploy that redeploy_project runs after its pull.
+    "project_up": _destructive("Start project (compose up)", idempotent=True),
     "project_down": _destructive("Take project down", idempotent=True),
     "remove_project": _destructive("Remove project", idempotent=True),
     # registries

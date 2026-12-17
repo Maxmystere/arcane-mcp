@@ -49,6 +49,7 @@ MUST_BE_DESTRUCTIVE: dict[str, str] = {
     "update_project_services": "rewrites image tags in the compose file, then pulls and recreates (project/handler.go:466-481)",
     "redeploy_project": "recreates every container of the project (project/service.go RedeployProject)",
     "project_down": "compose down: removes the project's containers and networks",
+    "project_up": "compose up applies the compose file: a container that diverged from it is replaced (pkg/projects/cmds.go)",
     "restore_volume_backup": "replaces the volume's contents (volume/children/backup/children/restore/service.go)",
     "stop_all_containers": "stops every container of the environment except Arcane's own (system/service.go:262)",
     "trigger_upgrade": "replaces the running Arcane container with a new version",

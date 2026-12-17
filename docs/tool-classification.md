@@ -22,7 +22,7 @@ every tool call. Every destructive tool asks, and so do the few writes that hit 
 once or store a compose file. A tool with a `dry_run` argument only reports while that is true
 (the default). Every change is written to the audit log in every mode.
 
-120 tools: 56 read, 35 write, 29 destructive; 33 ask for confirmation.
+121 tools: 56 read, 35 write, 30 destructive; 34 ask for confirmation.
 
 | tool | title | class | asks | readOnlyHint | destructiveHint | idempotentHint |
 |---|---|---|:-:|:-:|:-:|:-:|
@@ -99,6 +99,7 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `update_project_images` | Update project images | destructive | yes | no | yes | no |
 | `update_project_services` | Update project services to new tags | destructive | yes | no | yes | no |
 | `redeploy_project` | Redeploy project | destructive | yes | no | yes | no |
+| `project_up` | Start project (compose up) | destructive | yes | no | yes | yes |
 | `project_down` | Take project down | destructive | yes | no | yes | yes |
 | `remove_project` | Remove project | destructive | yes | no | yes | yes |
 | `list_registries` | List registries | read | no | yes | no | yes |

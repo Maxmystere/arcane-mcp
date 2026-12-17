@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 UPDATE_PROJECT_IMAGES = "update_project_images"
 REDEPLOY_PROJECT = "redeploy_project"
+PROJECT_UP = "project_up"
 
 DEFAULT_UPDATE_TIMEOUT = 300.0
 DEFAULT_POLL_INTERVAL = 5.0
@@ -323,29 +324,49 @@ def action_summary(action: str, project_id: str, project_name: str | None, resul
     return summary
 
 
-async def run_redeploy_project(args: dict[str, Any]) -> dict[str, Any]:
-    """Redeploy one project (pull, build, recreate) and return :func:`action_summary`.
+async def _run_deploy(executor: str, action: str, options: dict[str, Any], doing: str, args: dict[str, Any]) -> dict[str, Any]:
+    """One ``POST .../projects/{id}/deploy?action=<action>`` and its :func:`action_summary`.
 
     ``args``: ``project_id`` (UUID, already resolved), ``project_name``
-    (display only), ``env_id``.  One request, sent once; a
-    failed or cut-off stream raises (an MCP error with the last log lines).
+    (display only), ``env_id``.  One request, sent once; a failed or cut-off
+    stream raises (an MCP error with the last log lines).
+    """
+    project_id = str(args["project_id"])
+    env_id = str(args.get("env_id", DEFAULT_ENV_ID))
+    name = args.get("project_name")
+    await report_progress(f"{doing} {name or project_id}")
+    result = await api_request(
+        "POST",
+        agent_path(env_id, "projects", project_id, "deploy"),
+        params={"action": action},
+        json=options,
+        stream=True,
+    )
+    return action_summary(executor, project_id, name, result)
+
+
+async def run_redeploy_project(args: dict[str, Any]) -> dict[str, Any]:
+    """Redeploy one project (pull, build, recreate) and return :func:`action_summary`.
 
     ``build: true``: a redeploy that skips the build would serve a stale image
     for services built from source, which is what the upstream GitOps sync
     avoids too.
     """
-    project_id = str(args["project_id"])
-    env_id = str(args.get("env_id", DEFAULT_ENV_ID))
-    name = args.get("project_name")
-    await report_progress(f"Redeploying {name or project_id}")
-    result = await api_request(
-        "POST",
-        agent_path(env_id, "projects", project_id, "deploy"),
-        params={"action": "redeploy"},
-        json={"build": True},
-        stream=True,
-    )
-    return action_summary(REDEPLOY_PROJECT, project_id, name, result)
+    return await _run_deploy(REDEPLOY_PROJECT, "redeploy", {"build": True}, "Redeploying", args)
+
+
+async def run_project_up(args: dict[str, Any]) -> dict[str, Any]:
+    """Bring one project up (``compose up``) and return :func:`action_summary`.
+
+    ``?action=up`` is ``ProjectService.DeployProject`` (``project/service.go``):
+    the deploy a redeploy runs after its pull, without the pull.  The empty
+    ``ProjectDeployOptions`` leave Arcane's defaults in place — images are
+    pulled or built only when missing (the project's or the server's pull
+    policy), containers that diverged from the compose file are recreated
+    (``pkg/projects/cmds.go``: ``RecreateDiverged``), nothing is forced and
+    volumes are kept.
+    """
+    return await _run_deploy(PROJECT_UP, "up", {}, "Starting", args)
 
 
 def _service_changes(before: Mapping[str, dict[str, Any]], after: Mapping[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -527,3 +548,4 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
 
 register_executor(UPDATE_PROJECT_IMAGES, run_update_project_images)
 register_executor(REDEPLOY_PROJECT, run_redeploy_project)
+register_executor(PROJECT_UP, run_project_up)

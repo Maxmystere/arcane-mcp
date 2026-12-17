@@ -26,6 +26,7 @@ from tests.conftest import (
     project_lookup,
     register_operations,
 )
+from tests.spec_utils import load_spec
 from tests.test_confirmation import User
 from tests.test_tools.test_projects import UPDATES
 
@@ -274,6 +275,82 @@ async def test_update_project_services_runs_at_once_without_confirmation_mode(mc
     assert events() == [("operation_proposed", "none"), ("operation_result", "none")]
 
 
+# ── project_up ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_project_up_asks_then_sends_the_up_action_and_returns_a_summary(mcp: Any, httpx_mock: Any) -> None:
+    """The counterpart of project_down: ``POST .../deploy?action=up`` with empty options (no pull, no forced recreate)."""
+    ops = register_operations(mcp)
+    by_name(httpx_mock)
+    httpx_mock.add_response(method="POST", content=stream("Container radarr Created", "Container radarr Started"), headers=STREAM)
+
+    proposal = await call_tool(ops, "project_up", project="radarr")
+    assert set(proposal) == PROPOSAL_KEYS | {"project_name"}
+    assert proposal["target"] == P1 and proposal["project_name"] == "radarr" and proposal["classification"] == "destructive"
+    assert proposal["warning"].startswith(f"Brings project 'radarr' ({P1}) up with its compose file as it is now")
+    assert "REPLACED" in proposal["warning"] and "only pulled when missing" in proposal["warning"]
+    assert writes(httpx_mock) == []  # nothing but the lookup so far
+
+    result = await call_tool(ops, "confirm_operation", token=proposal["confirmation_token"])
+    assert result == {
+        "success": True,
+        "action": "project_up",
+        "project": {"id": P1, "name": "radarr"},
+        "activityId": "act-1",
+        "log_lines": 2,
+        "log_tail": ["Container radarr Created", "Container radarr Started"],
+    }
+    assert writes(httpx_mock) == [("POST", f"/api/agents/0/projects/{P1}/deploy?action=up")]
+    (post,) = [request for request in httpx_mock.get_requests() if request.method == "POST"]
+    assert json.loads(post.content) == {}  # Arcane's defaults: pull policy "missing", recreate what diverged, keep volumes
+    assert events() == [("operation_proposed", "token"), ("operation_approved", "token"), ("operation_result", "token")]
+
+
+def test_up_is_an_action_of_the_deploy_endpoint_in_the_spec() -> None:
+    spec = load_spec()
+    assert spec.query_param_enum("POST", "/agents/{id}/projects/{projectId}/deploy", "action") == ["up", "redeploy", "pull"]
+
+
+@pytest.mark.asyncio
+async def test_project_up_runs_in_one_call_without_confirmation_mode_and_is_audited(mcp: Any, httpx_mock: Any, none_mode: None) -> None:
+    by_name(httpx_mock)
+    httpx_mock.add_response(method="POST", content=stream(*(f"layer {i} " + "x" * 300 for i in range(400))), headers=STREAM)
+    result = await call_tool(mcp, "project_up", project="radarr")
+    assert result["success"] is True and result["action"] == "project_up" and result["log_lines"] == 400
+    assert len(result["log_tail"]) == 5 and len(json.dumps(result)) < 1200
+    assert "images_pulled" not in result  # up does not pull first, so there is no failed pull to report
+    assert writes(httpx_mock) == [("POST", f"/api/agents/0/projects/{P1}/deploy?action=up")]
+    assert events() == [("operation_proposed", "none"), ("operation_result", "none")]
+    done = audit_entries("operation_result")[0]
+    assert done["action"] == "project_up" and done["target"] == P1 and done["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_project_up_is_an_mcp_error_with_the_log_tail(mcp: Any, httpx_mock: Any, none_mode: None) -> None:
+    by_name(httpx_mock)
+    end = '{"error":"failed to deploy project: port is already allocated"}'
+    httpx_mock.add_response(method="POST", content=stream("Creating web", end=end), headers=STREAM)
+    text = await call_tool_error(mcp, "project_up", project="radarr")
+    assert text.startswith(f"project_up failed: POST /api/agents/0/projects/{P1}/deploy: ")
+    assert "port is already allocated" in text and "Last log lines: Creating web" in text
+    assert audit_entries("operation_result")[0]["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_project_up_for_an_unknown_project_proposes_nothing(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="GET", json={"success": True, "data": [], "pagination": {"hasNextPage": False}}, is_reusable=True)
+    text = await call_tool_error(mcp, "project_up", project="ghost")
+    assert "project_up failed" in text and "ghost" in text
+    assert len(get_token_store()) == 0 and writes(httpx_mock) == []
+
+
+@pytest.mark.asyncio
+async def test_project_down_points_at_project_up(mcp: Any, httpx_mock: Any) -> None:
+    by_name(httpx_mock)
+    assert "project_up brings it back" in (await call_tool(mcp, "project_down", project="radarr"))["warning"]
+
+
 # ── project_down / restart_project ─────────────────────────────────────
 
 
@@ -349,7 +426,7 @@ async def test_the_user_sees_the_risks_before_a_project_is_created(monkeypatch: 
 async def test_deploy_project_description_says_the_project_is_not_started(mcp: Any) -> None:
     """POST /projects only creates (project/service.go CreateProject: ``Status: stopped``)."""
     description = (await mcp.get_tool("deploy_project")).description
-    assert "created stopped" in description and "redeploy_project" in description
+    assert "created stopped" in description and "project_up" in description
 
 
 # ── update_project: plan and diff ──────────────────────────────────────

@@ -540,6 +540,7 @@ ALL_ID_TOOLS = [
     "redeploy_project",
     "remove_project",
     "project_down",
+    "project_up",
     "restart_project",
     "build_project",
     "archive_project",

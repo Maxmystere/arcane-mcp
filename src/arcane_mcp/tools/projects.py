@@ -31,6 +31,7 @@ from ..resolve import (
 )
 from ..safety import RevealSecrets, propose_operation, refuse_masked_content, secret_bearing_result, tool
 from ..workflows import (
+    PROJECT_UP,
     REDEPLOY_PROJECT,
     UPDATE_PROJECT_IMAGES,
     action_summary,
@@ -275,7 +276,7 @@ def register(mcp: FastMCP) -> None:
         project_name: Annotated[str, Field(description="Name of the new project.")],
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
-        """Create a new Compose project from compose content; it is created stopped — start it with redeploy_project.
+        """Create a new Compose project from compose content; it is created stopped — start it with project_up.
 
         Asks for confirmation with a plan of the services, images and risky settings; invalid YAML is refused.
         """
@@ -360,7 +361,7 @@ def register(mcp: FastMCP) -> None:
         ] = None,
         project_name: Annotated[str | None, Field(description="New project name (Arcane only renames a stopped project).")] = None,
     ) -> Any:
-        """Replace a project's compose file and/or rename it; running containers change only at the next redeploy_project.
+        """Replace a project's compose file and/or rename it; running containers change only at the next project_up or redeploy_project.
 
         Asks for confirmation with the risky settings and a diff against the current compose file; invalid YAML is refused.
         """
@@ -398,7 +399,8 @@ def register(mcp: FastMCP) -> None:
             body=payload,
             env_id=env_id,
             warning=f"Updates project {_label(ref)}: {' and '.join(parts)}. "
-            "Running containers are not touched until the project is redeployed." + (_risk_sentence(plan) if plan is not None else ""),
+            "Running containers are not touched until the project is redeployed (project_up applies the file too)."
+            + (_risk_sentence(plan) if plan is not None else ""),
             extra=extra,
         )
 
@@ -418,7 +420,26 @@ def register(mcp: FastMCP) -> None:
             params={"action": "down"},
             env_id=env_id,
             warning=f"Takes project {_label(ref)} down: its containers and networks are removed and its services stop. "
-            "Volumes and the compose file are kept; redeploy_project brings it back.",
+            "Volumes and the compose file are kept; project_up brings it back.",
+            extra=_named(ref.name),
+        )
+
+    @tool(mcp)
+    async def project_up(project: Project, env_id: str = DEFAULT_ENV_ID) -> Any:
+        """Start a Compose project (compose up): create and start its containers, replacing those whose configuration changed.
+
+        Asks for confirmation; returns a short summary (activityId, last log lines).
+        """
+        ref = await resolve_project(project, env_id, fresh=True, verify=True)
+        return await propose_operation(
+            action="project_up",
+            target=ref.id,
+            executor=PROJECT_UP,
+            executor_args={"project_id": ref.id, "project_name": ref.name, "env_id": env_id},
+            env_id=env_id,
+            warning=f"Brings project {_label(ref)} up with its compose file as it is now: missing containers are created and "
+            "started, and a container whose configuration or image differs from the file is REPLACED (data outside volumes "
+            "is lost with it). Images are only pulled when missing.",
             extra=_named(ref.name),
         )
 
