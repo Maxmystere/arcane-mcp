@@ -84,9 +84,9 @@ import — and reads `ARCANE_BASE_URL` / `ARCANE_API_KEY`.
 
 ## Key Conventions
 
-- **`env_id: str = "0"`** — targets a specific Arcane agent (local Docker is `"0"`, remote agents UUIDs)
-- **`agent_token: str | None = None`** — optional remote-agent auth, sent as `X-Arcane-Agent-Token`;
-  pass it to `fetch_list` too or paginated lists lose it
+- **`env_id`** (optional) — targets a specific Arcane agent (local Docker is `"0"`, remote agents UUIDs);
+  its default is the server's `ARCANE_MCP_DEFAULT_ENV` and is shown in each tool's schema
+- **No credentials in arguments** — the server's API key is all Arcane needs, also for remote agents
 - **Names, not IDs** — project tools take `project` (name or UUID), container tools take
   `container` (name or ID, full or the 12-character one the lists show); volumes go by `name`.
 - **Tool descriptions are one or two sentences**; per-parameter guidance is a pydantic

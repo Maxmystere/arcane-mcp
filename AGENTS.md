@@ -81,14 +81,14 @@ only caller; a tool module imports the path builders, `api_request` / `try_api_r
 
 ```python
 from fastmcp import FastMCP
-from ..client import agent_path, api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_request
 from ..safety import tool
 
 def register(mcp: FastMCP) -> None:
     @tool(mcp)   # the only decorator; `my_tool` needs a row in safety.TOOLS
-    async def my_tool(thing_id: str, env_id: str = "0", agent_token: str | None = None) -> Any:
+    async def my_tool(thing_id: ThingId, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Tool docstring becomes MCP tool description."""
-        return await api_request("GET", agent_path(env_id, "some", "resource", thing_id), agent_token=agent_token)
+        return await api_request("GET", agent_path(env_id, "some", "resource", thing_id))
 ```
 
 - `api_request()` is the only place a tool talks to httpx. It sends the request, calls
@@ -187,6 +187,12 @@ def register(mcp: FastMCP) -> None:
   of the 30 tools.
 - `tests/test_compose.py` (the compose plan and diff), `tests/test_previews.py` (the preview
   vocabulary), `tests/test_mask_secrets.py`, and per module `tests/test_tools/test_*_safety.py`.
+- `tests/test_default_env.py` — `ARCANE_MCP_DEFAULT_ENV`: the reader, every tool's schema default and
+  requests with a remote default, and the real entrypoint in a subprocess (good and bad value).
+- `tests/test_credential_arguments.py` — no credential-looking tool parameter outside `ALLOWED`; no
+  request function takes a header; every request of every tool carries only the configured key.
+- `tests/test_descriptions.py` — description and parameter-description limits for all tools; the
+  parameters still undescribed (`UNDESCRIBED`: stubs and Phase 6 rewrites); schema size per tool set.
 - `tests/test_budget.py` — property-style check that any result shape fits the response budget.
 - `tests/test_budget_all_tools.py` — drives **every** tool against oversized answers (JSON and
   NDJSON stream): no result, proposal or confirmation may exceed the budget.
@@ -211,8 +217,19 @@ def register(mcp: FastMCP) -> None:
 
 ### Key conventions
 
-- **`env_id: str = "0"`** on every resource tool (string, NOT int — the API uses UUIDs for remote agents)
-- **`agent_token: str | None = None`** on every resource tool (passed as `X-Arcane-Agent-Token` header for remote agent auth)
+- **`env_id: str = DEFAULT_ENV_ID`** on every resource tool (string, NOT int — the API uses UUIDs for remote agents).
+  `client.DEFAULT_ENV_ID` is `ARCANE_MCP_DEFAULT_ENV` (default `"0"`, the local host), read once at import by
+  `client.read_default_env_id()` — the only reader. It is validated like any path segment; a bad value raises
+  `DefaultEnvironmentError` and the server does not start. Never write `"0"` as a default
+  (`tests/test_default_env.py` guards it); the schema of each tool shows the effective default.
+- **No credential is a tool argument, and no header comes from a caller.** `X-Api-Key` is set once on the HTTP
+  client from `ARCANE_API_KEY`; `api_request` takes no headers. There is no agent token: Arcane attaches a remote
+  agent's token itself when it proxies (`docs/api-notes.md` §1.6). A parameter whose name looks like a credential
+  needs an entry with a reason in `ALLOWED` (`tests/test_credential_arguments.py`): today the registry `password`,
+  the confirmation `token` and the `reveal_secrets` switch.
+- **A credential a tool does send** (a registry password) is known by value for that call
+  (`audit.remember_sent_secrets`, called by `api_request` for JSON bodies): it is replaced wherever Arcane quotes
+  it back — error text, server log, audit entry.
 - **Error handling:** results are dicts; failures are raised (`ToolFailure`) and reach the client as MCP errors — `@tool(mcp)` does it.
 - **List tools** take the filters the v3.1.1 spec has (snake_case arguments mapped to the API's
   camelCase names), plus `limit: int = 50`, `start: int = 0`, `detail: bool = False`, and return
@@ -222,9 +239,13 @@ def register(mcp: FastMCP) -> None:
   Events are requested newest first and take a client-side `since`; vulnerability lists default
   to worst first; `list_containers(project=...)` is sent as the compose-project `label` filter.
 - **Descriptions are schema, and the schema is sent with every request.** A tool docstring is one
-  or two sentences (what it returns, what the item id is for). Per-parameter guidance goes into
-  the argument: `search: Annotated[str | None, Field(description="...")] = None`; use
-  `listing.Limit` / `Start` / `Detail` / `Order` for the shared ones. No `ge=` / `le=` on tool
+  or two sentences (what it returns, what the item id is for; "Asks for confirmation." counts as
+  one), at most 300 characters. Per-parameter guidance goes into the argument:
+  `search: Annotated[str | None, Field(description="...")] = None` (at most 140 characters; every
+  parameter but `env_id` has one); use `listing.Limit` / `Start` / `Detail` / `Order` and the
+  per-module id types (`Container`, `Project`, `ImageRef`, `VolumeName`, `NetworkRef`,
+  `ActivityId`, `RegistryId`) for the shared ones. `tests/test_descriptions.py` holds every tool
+  to this and caps the total definition size per tool set. No `ge=` / `le=` on tool
   arguments — a bad value must come back as an MCP error with our own text (`ToolFailure` / `ValueError`
   in the tool), not as a pydantic validation error.
 - **Container tools take `container`** — a name or ID (full or the 12-character one the lists
@@ -233,7 +254,7 @@ def register(mcp: FastMCP) -> None:
   full ID the update endpoint needs. Scan reports and ignore records are keyed by the complete
   image ID: use `resolve_image_id`.
 - **Project tools take `project: str`** — a name or UUID — and start with
-  `ref = await resolve_project(project, env_id, agent_token)`; use `ref.id` in the path. A failed
+  `ref = await resolve_project(project, env_id)`; use `ref.id` in the path. A failed
   or ambiguous resolution raises a `ToolFailure` whose text lists the candidates (name, id, status)
   and a hint; nothing else is sent.
   Never shorten or guess a project id; Arcane has no name prefix rule.
@@ -320,7 +341,10 @@ src/arcane_mcp/
 
 - `.env` holds `ARCANE_API_KEY` and `ARCANE_BASE_URL` — already in `.gitignore`
 - Auth via `X-Api-Key` header (NOT Bearer token), added at client construction
-- Remote agents send `X-Arcane-Agent-Token` header via `api_request(..., agent_token=agent_token)`
+- Remote agents need nothing from this server: the manager authenticates the caller by `X-Api-Key` and sets the
+  agent's stored token on the proxied request itself. `X-Arcane-Agent-Token` is never sent (sent to the manager it
+  would authenticate *as that environment* instead of the API key).
+- `ARCANE_MCP_DEFAULT_ENV` — the environment tools act on when the caller gives no `env_id` (default `"0"`).
 - Default Arcane port: 3552 (`http://localhost:3552`)
 - API is multi-tenant: `/api/agents/{env_id}/{resource}`. **v3+ only** — the v2 `/api/environments`
   routes were dropped in 1.0.0 (Arcane 2.x users must pin `0.4.0`).
@@ -340,7 +364,7 @@ is no runtime branching left.
 | `agent_path(env_id, *segments)` | `/api/agents/{env_id}/seg/seg` (each segment encoded and validated) |
 | `agent_collection_path()` | `/api/agents` (no `env_id`) |
 | `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `registries`) |
-| `await api_request(method, path, params=, json=, files=, stream=, raw=, agent_token=)` | parsed response; raises on failure |
+| `await api_request(method, path, params=, json=, files=, stream=, raw=)` | parsed response; raises on failure |
 | `await try_api_request(method, path, ...)` | `(body, None)` or `(None, ToolFailure)` — for an optional second call |
 | `await listing.fetch_list(path, params=, limit=, start=, compact=, detail=, ...)` | `{total, returned, start, limit, has_more, items}` — what every list tool returns |
 | `await resolve.resolve_project(ref, env_id)` | `ProjectRef(id, name, matched)` for a project name or UUID; raises `ToolFailure` (candidates + hint) otherwise |
@@ -457,7 +481,7 @@ A gated tool does nothing mutating itself. It builds the request and ends with
 
 ```python
 @tool(mcp)
-async def remove_volume(name: str, force: bool = False, env_id: str = "0", agent_token: str | None = None) -> Any:
+async def remove_volume(name: VolumeName, force: bool = False, env_id: str = DEFAULT_ENV_ID) -> Any:
     """Remove a volume by name; its data is deleted. Asks for confirmation."""
     return await propose_operation(
         action="remove_volume",                 # the tool's name = its row in safety.TOOLS
@@ -466,7 +490,6 @@ async def remove_volume(name: str, force: bool = False, env_id: str = "0", agent
         method="DELETE",
         params={"force": str(force).lower()},
         env_id=env_id,
-        agent_token=agent_token,
     )
 ```
 

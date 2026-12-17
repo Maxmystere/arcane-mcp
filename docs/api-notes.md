@@ -183,7 +183,11 @@ Docker (`GetContainerByReference`, `service.go:1533`; `ContainerStop(ctx, id, �
   are issued by Arcane through pairing/enrollment
   (`POST /agents/pair`, `/agents/enroll`, `/enrollment-tokens`), not supplied by clients.
 
-→ Phase 5: delete `agent_token` support entirely.
+→ Phase 5: delete `agent_token` support entirely. **Done** (re-checked against the
+source at tag v3.1.1: `environment.go:115-141`, `:234`, `remenv.go:30-62`,
+`auth/handler.go:760-764`, `:1001-1006`): no tool, no helper and no stored operation
+carries a token, `api_request` sends no per-request headers, and there is no
+environment variable for one.
 
 ## 2. Conventions
 
@@ -1305,3 +1309,20 @@ Response schema `PaginatedEnvironment`: top-level keys `data` (array<Environment
 
 Writable `Environment` fields are only `name` and `enabled`; everything else
 (including `apiUrl`) is read-only.
+
+What the handlers do with a body (`backend/internal/environment/handler.go`):
+
+* `POST /api/agents` (`CreateEnvironment`, `:372`) reads `name` and `enabled`
+  (default true when not submitted) and creates a record with status `pending`.
+  The service assigns the URL itself — `agent://<slug of the name>` or
+  `agent://<uuid>`, made unique (`service.go` `CreateEnvironment`). The answer is
+  the `Environment` record: **no token, no API key**. The agent's access token is
+  issued during pairing / enrollment (`POST /agents/pair`, `/agents/enroll`,
+  `/enrollment-tokens`, `GET /agents/{id}/deployment`), which this server does
+  not call.
+* `PATCH /api/agents/{id}` (`UpdateEnvironment`, `:444`) applies `name` and — for
+  a remote environment only — `enabled`; for the local environment `0` a submitted
+  `enabled` is dropped without an error. Nothing else in the body is used.
+
+So `create_environment(name, enabled=True)` and
+`update_environment(env_id, name=None, enabled=None)` are the whole write surface.

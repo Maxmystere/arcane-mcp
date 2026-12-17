@@ -152,8 +152,8 @@ in `KNOWN_DRIFT` in `tests/test_spec_routes.py` with the same wording.
 | `build_image` | `POST /images/build` | sends `tag`; schema wants `tags` (array) and requires `contextDir` | 422 — tool is broken | 6 |
 | `create_network` | `POST /networks` | always sends top-level `driver`; schema is `{name, options: {driver, ...}}` | 422 — tool is broken | 6 |
 | `create_container` | `POST /containers` | `env` and `labels` sent as strings; schema wants array / object | 422 when given (review finding 10) | 6 |
-| `create_environment` | `POST /agents` | sends `accessToken` (not a field) and `apiUrl` (read-only) | 422 | 5 |
-| `update_environment` | `PATCH /agents/{id}` | same | 422 when either is given | 5 |
+| `create_environment` | `POST /agents` | sends `accessToken` (not a field) and `apiUrl` (read-only) | 422 | 5 | — **fixed** (`2a45a1c`)
+| `update_environment` | `PATCH /agents/{id}` | same | 422 when either is given | 5 | — **fixed** (`2a45a1c`)
 | `remove_image` | `DELETE /images/{id}` | sends `force` in a JSON body; it is a query param, no body defined | `force` is ignored | 6 |
 | `update_container` | `POST /containers/{id}/update` | sends `{}`; operation has no body (only `?async=`) | harmless noise | 2 |
 | `prune_system` | `POST /system/prune` | sends booleans; schema wants `{mode, until}` objects per category | 422 expected (Go decoder alone would accept booleans) | 4 |
@@ -1536,6 +1536,213 @@ finding (or one module) per commit.
 * Phase 5 (unchanged): `agent_token` is still a tool argument, and
   `create_environment` / `update_environment` take the access token as one.
 
+## Phase 5 — credentials out of tool arguments (+ HERMES item 4)
+
+Commits `545493f..7ad20eb` (after `becec08`), one concern each:
+
+| Commit | What |
+|---|---|
+| `545493f` | `agent_token` removed from every tool and from the whole request path |
+| `b031ab6` | `ARCANE_MCP_DEFAULT_ENV`: the default `env_id` of every tool |
+| `2a45a1c` | `create_environment` / `update_environment` send the fields v3.1.1 has |
+| `29c0f2b` | a credential the call sent is redacted by value (registry password echoed by Arcane) |
+| `cef2b81` | guard: no credential-looking tool parameter; headers from config only |
+| `7ad20eb` | descriptions: one or two sentences on every tool; guard and schema-size ceilings |
+
+### 1. `agent_token` — deleted, no configuration form
+
+The evidence in `docs/api-notes.md` §1.6 was read again in the Go source
+(tag v3.1.1) and holds:
+
+* the manager authenticates the caller first and only then proxies
+  (`backend/internal/middleware/environment.go:115-119`), looks the
+  environment's access token up itself (`:141`) and sets it on the outgoing
+  request (`:234`, `agent.SetAgentToken` → `X-Arcane-Agent-Token` and
+  `X-Api-Key`, `backend/pkg/agent/remenv.go:56-62`); the caller's own
+  `X-Api-Key` / `Authorization` are not forwarded (`remenv.go:30-36`, `skipHeaders`);
+* environment `0` is not proxied at all (`environment.go:103`);
+* on the manager, `X-Arcane-Agent-Token` is itself a login: `managerAuth`
+  tries it *before* the API key and, when it matches an environment, the
+  request runs with that environment's permissions
+  (`backend/internal/auth/handler.go:1001-1006`; the Huma-side middleware
+  accepts it as a login too, `:760-764`, there after the API key).
+
+So the brief's alternative (`ARCANE_AGENT_TOKENS`) is not implemented: nothing
+needs the header, and sending it would replace the API key's identity.
+`api_request` now sends **no** per-request headers; the only header this
+package sets is `X-Api-Key` on the client (`client.get_client`). `Operation`
+(the token store) and executor arguments hold no credential any more.
+
+Removed from: 120 tool signatures (122 with the two environment tools, where
+it was a body field — see 3), `api_request`, `fetch_list`,
+`fetch_events`, `previews.scan`, `resolve_project` / `lookup_project` /
+`resolve_image_id`, `Operation`, `propose_operation`, `workflows`, the prune
+executors. Old tests that proved forwarding now prove the opposite
+(`test_agent_token_is_not_an_argument`,
+`test_a_remote_environment_is_reached_with_the_api_key_alone`,
+`test_a_stored_operation_carries_no_credential`,
+`test_api_request_takes_no_credential_and_no_header`).
+
+### 2. `ARCANE_MCP_DEFAULT_ENV`
+
+* One reader: `client.read_default_env_id()`; its result is the module
+  constant `client.DEFAULT_ENV_ID`, computed at import (after `load_dotenv()`).
+  Every optional `env_id` is `env_id: str = DEFAULT_ENV_ID`, so the schema
+  default is the effective value. Unset **or empty** means `"0"` (an empty
+  value is what `${VAR:-}` in a compose file produces).
+* The value must pass `encode_segment` (it is a path segment of every
+  request); otherwise `DefaultEnvironmentError` is raised at import — the
+  server process ends with
+  `ARCANE_MCP_DEFAULT_ENV='../0' is not a valid environment ID: ...`.
+  Whether the environment *exists* is not checked at startup (that would be a
+  request before the first tool call; an unknown id is the first call's 404).
+* The internal defaults (`resolve_*`, `propose_operation`, `Operation`, the
+  executors' `args.get("env_id", ...)`) use the same constant;
+  `test_no_module_hard_codes_the_local_environment_as_a_default` keeps `"0"`
+  out of the package.
+* `env_id` has **no description** in the schema (decision): it sits on ~120
+  tools, and one sentence would add about 6,000 characters to the full set.
+  `list_environments`' description says what the ids are.
+* `tests/__init__.py` pins the variable to `"0"` for the suite (a developer's
+  `.env` may name another one; the constant is read once). The chain
+  environment → constant → schema is tested on the real entrypoint in a
+  subprocess (`tests/test_default_env.py`), the per-tool behaviour in-process
+  by re-registering every module with a patched constant.
+* Deviation: the brief says "env_id default from server config"; a per-call
+  lookup was not chosen because the schema could not show it.
+
+### 3. Environments
+
+`Environment` (the body of both `POST /api/agents` and `PATCH /api/agents/{id}`)
+has two writable fields, `name` and `enabled`
+(`handler.go:372-`, `:444-`; details in `docs/api-notes.md` §5.13).
+
+* `create_environment(name, enabled=True)` — was `(name, api_url, agent_token)`.
+  Creates a `pending` record; Arcane assigns the `agent://` URL. **The answer
+  holds no token or API key** (it is the `Environment` record), so nothing has
+  to be echoed, marked or specially audited; the result passes the default
+  mask like any other. Connecting the agent (pairing / enrollment tokens /
+  the deployment snippet) is not exposed: those routes hand out credentials
+  and are out of scope for this server.
+* `update_environment(env_id, name=None, enabled=None)` — was
+  `(env_id, name, api_url, agent_token)`. **No longer gated**: the reason for
+  gating (Phase 4 review) was the URL and the token; a rename or an
+  enable / disable is undone by the same tool. It is audited as `direct`.
+  `enabled` on environment `0` is refused locally — Arcane drops it and
+  answers 200, which would read as a success.
+* Both `KNOWN_DRIFT` entries are gone; `docs/tool-classification.md` regenerated.
+
+### 4. Registry password
+
+Phase 4 already covered results, proposals, the confirmation text and the
+audit arguments. Tested again per mode over the wire
+(`test_update_registry_password_in_every_mode`: both result representations,
+`get_operation_status`, `confirm_operation`, audit) — and one real leak found:
+
+* **Bug (fixed, `29c0f2b`)**: redaction is by *name*. A server that quotes a
+  rejected value in a sentence — Huma's validation errors do
+  (`"validation failed: token hunter2 rejected"`) — put the password into the
+  MCP error text, the `HTTP 422 on ...` log line and the audit entry.
+  Now `api_request` remembers the string values a JSON body carries under
+  secret-looking names (`audit.remember_sent_secrets`) and every text the
+  redactor sees until the tool call ends is searched for them
+  (`audit.sent_secrets_scope`, entered by `@tool(mcp)`).
+* Limits: values shorter than 4 characters are not searched for (a 2-letter
+  password would shred every text); only JSON bodies are scanned (the
+  multipart `project` part carries files, which the name-based file redaction
+  handles); a server that returns the value transformed (base64, upper-cased)
+  is not caught.
+* The stored operation of `update_registry` necessarily holds the password in
+  memory until it is confirmed or expires (120 s); it is in no output.
+* Not changed: the registry tools still take an unused `env_id` (registries
+  are global). Removing it is a breaking change without a safety gain; noted
+  for Phase 7/8.
+
+### 5. Guard
+
+`tests/test_credential_arguments.py`. The name check is the audit log's
+`is_secret_key` plus a few names it does not need (`passphrase`, `api_key`,
+`cert`, `session` ...). `ALLOWED` (each with its reason): the registry
+`password` ×2, the confirmation `token` ×2, `reveal_secrets` ×7 (a boolean),
+and `trigger_webhook.token` — **found by the guard**: a stub that takes a
+webhook token and sends nothing. It is listed with the note that Phase 6
+removes the stub; the stale-entry check then forces the entry out.
+Headers: no request function has a `headers` parameter, the package contains
+one `headers=` (AST), and every tool is driven in `none` and `token` mode with
+a marker in its arguments — only httpx's own header names plus `x-api-key`
+appear, with the configured value.
+
+### 6. Descriptions and schema size
+
+All 129 descriptions were walked. Twelve had three or four sentences or
+"NOTE:" paragraphs; they are two sentences now and the argument guidance is
+on the arguments. `create_container` claimed "optionally start": Arcane always
+starts what it creates (`container/service.go` `CreateContainer`, the
+`ContainerStart` after the create), and the description says so.
+`"Asks for confirmation."` counts as one of the two sentences.
+
+Still without a parameter description (`UNDESCRIBED` in
+`tests/test_descriptions.py`, must be empty after Phase 6): the six stubs with
+arguments, the tools whose request Phase 6 rewrites (`build_image`,
+`commit_container`, `create_container`, `create_network`, `pull_image`,
+`search_images`, `tag_image`) and `timeout` of `stop_container` /
+`restart_container`.
+
+Total definition size per tool set — characters of compact JSON of
+`{name, description, inputSchema}`, the measure `tests/hermes_report.schema_sizes`
+uses (title and annotations add about 170 characters per tool on the wire):
+
+| Tool set (to be, Phase 7) | Tools | Before Phase 5 (`becec08`) | After | Ceiling in the test |
+|---|---|---|---|---|
+| `full` (token / elicit mode) | 129 | 77,074 | 69,021 | 71,000 |
+| `readonly` (every `read` row) | 59 | 42,665 | 38,798 | 40,000 |
+| `core` (the brief's list; all 24 exist) | 24 | 19,961 | 18,077 | 19,000 |
+| the 30 Hermes tools | 30 | 25,873 | 23,669 | 24,500 |
+
+On the wire (`tools/list`, with title and annotations) the full set is 90,784
+characters (98,394 before). Removing `agent_token` (and the two environment
+arguments) saved about 8,800 characters in the full set; the new parameter
+descriptions cost about 1,200 net of the shorter `reveal_secrets` text.
+
+### The Hermes deployment — what changed for the 30 tools
+
+* **Requests: unchanged.** Same routes, methods, parameters and bodies. The
+  only difference on the wire: `X-Arcane-Agent-Token` can no longer be sent
+  (it was only sent when the model passed `agent_token`).
+* **Schemas**: `agent_token` is gone from all 30; `env_id` shows the value of
+  `ARCANE_MCP_DEFAULT_ENV`. A call that still passes `agent_token` is refused
+  as an invalid argument (MCP error) before any request.
+* **Descriptions**: `redeploy_project` is one sentence shorter (the
+  `images_pulled=false` remark is gone); the others are unchanged.
+* New optional variable for that deployment: `ARCANE_MCP_DEFAULT_ENV`.
+
+### Deviations and decisions
+
+* Brief 5.2 ("keep [the access token argument] only if necessary"): not
+  necessary — the API has no such field — so it is removed, not marked.
+* `update_environment` lost its confirmation (see 3). `tests/test_classification.py`'s
+  list of gated writes shrank by one.
+* `DEFAULT_ENV_ID` is fixed at import, like `ARCANE_MCP_CONFIRM` is checked at
+  start; changing it needs a restart.
+* The value-based redaction (4) was not in the brief; it is the fix for the
+  leak its item 3 asked to verify.
+
+### Open after Phase 5
+
+* Phase 6: empty `UNDESCRIBED` and remove `("trigger_webhook", "token")` from
+  `ALLOWED` together with the stubs; `KNOWN_DRIFT` still lists the container /
+  image / network tools.
+* The registry tools' unused `env_id`.
+* Not verifiable without a live Arcane: that `POST /api/agents` with
+  `{name, enabled}` passes Huma's validation (the schema marks the read-only
+  fields `id` / `apiUrl` / `status` as required; that read-only fields are not
+  required of a request is the assumption the route guard has made since
+  Phase 1 — never observed on a server);
+  that a remote environment really answers with the manager's API key alone
+  (source reading only: no remote agent was ever called); the exact text of a
+  Huma 422 for a registry body.
+* README / CHANGELOG / SKILL.md beyond the corrected lines still describe 1.0 (Phase 8).
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -1807,3 +2014,34 @@ From the Phase 4 review fixes:
   `safety.CANCELLED`, `compose.one_line`, `budget.argument_errors`;
   `audit.redact_text` also applies the inline patterns; `compose.unified_diff`
   returns `secret_values_changed`.
+
+From Phase 5:
+
+* **`agent_token` is removed** from every tool (120 signatures) and from the
+  Python helpers (`api_request`, `fetch_list`, `fetch_events`,
+  `resolve_project`, `lookup_project`, `resolve_image_id`, `previews.scan`,
+  `propose_operation`, `Operation`). A call that passes it is refused as an
+  invalid argument. Nothing replaces it: Arcane authenticates to remote agents
+  itself; `X-Arcane-Agent-Token` is never sent.
+* **`create_environment(name, enabled=True)`** — `api_url` and `agent_token`
+  are gone (Arcane v3.1.1 accepts neither); the environment is created
+  `pending` and is connected from the Arcane UI.
+* **`update_environment(env_id, name=None, enabled=None)`** — `api_url` and
+  `agent_token` are gone, `enabled` is new; the tool no longer asks for
+  confirmation; `enabled` for environment `0` is an error.
+* **New environment variable `ARCANE_MCP_DEFAULT_ENV`**: the default `env_id`
+  of every tool (default `"0"`). An invalid value stops the server at start.
+* **Tool descriptions** of `create_webhook`, `create_container`,
+  `upload_image`, `exec_in_container`, `get_container_logs`,
+  `get_container_stats`, `redeploy_project`, `update_project_services`,
+  `run_updater`, `restore_volume_backup`, `prune_volumes`, `prune_networks`,
+  `create_volume`, `create_volume_backup`, `check_image_update`,
+  `ignore_vulnerability`, `remove_container` changed; many parameters gained a
+  description; `reveal_secrets`' description is shorter.
+* **Error texts and audit entries**: a credential the call itself sent
+  (registry password) is replaced by `[redacted]` wherever Arcane's answer
+  quotes it.
+* Python API: new `client.DEFAULT_ENV_ID`, `client.LOCAL_ENV_ID`,
+  `client.DEFAULT_ENV_VAR`, `client.read_default_env_id`,
+  `client.DefaultEnvironmentError`, `audit.remember_sent_secrets`,
+  `audit.sent_secrets_scope`; `client._build_headers` is gone.

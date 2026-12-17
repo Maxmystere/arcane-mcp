@@ -197,7 +197,9 @@ confirm_operation, read_audit_log, get_operation_status, classify_tool
 
 ## Usage
 
-All resource tools accept `env_id: str = "0"` to target a specific Arcane environment (local Docker is "0", remote agents use UUIDs). Remote agent operations can pass `agent_token: str | None` for authentication via the `X-Arcane-Agent-Token` header.
+All resource tools accept an optional `env_id` to target a specific Arcane environment (local Docker is `"0"`, remote agents use UUIDs; see `list_environments`). Its default is `ARCANE_MCP_DEFAULT_ENV` (default `"0"`); each tool's schema shows the effective value, and an invalid value stops the server at startup.
+
+No tool takes a credential for Arcane: the server authenticates with `ARCANE_API_KEY` only, and Arcane itself authenticates to remote agents. (`agent_token` was removed in 2.0.)
 
 ## Safety
 
