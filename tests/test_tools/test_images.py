@@ -216,7 +216,6 @@ IMAGE_ID_TOOLS = [
     ("remove_image", "image_id"),
     ("inspect_image", "image_id"),
     ("get_image_history", "image_id"),
-    ("get_image_export", "name"),
     ("get_image_attestations", "name"),
     ("scan_image_vulnerabilities", "image_id"),
     ("get_image_vulnerabilities", "image_id"),

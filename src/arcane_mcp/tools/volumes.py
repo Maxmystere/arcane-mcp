@@ -426,7 +426,7 @@ def register(mcp: FastMCP) -> None:
     ) -> Any:
         """List the backups of one volume, newest first (compact: id, volumeName, createdAt, status, size, type, error).
 
-        An item's id is the `backup_id` of the restore, delete and download tools.
+        An item's id is the `backup_id` of the restore and delete tools.
         """
         return await fetch_list(
             agent_path(env_id, "volumes", name, "backups"),
@@ -500,13 +500,6 @@ def register(mcp: FastMCP) -> None:
             env_id=env_id,
             warning=f"Deletes volume backup {clip(backup_id, 80)} for good; this cannot be undone. The volume is not touched.",
         )
-
-    @tool(mcp)
-    async def download_volume_backup(
-        backup_id: Annotated[str, Field(description="Backup id from list_volume_backups.")], env_id: str = DEFAULT_ENV_ID
-    ) -> Any:
-        """Download a volume backup."""
-        return await api_request("GET", agent_path(env_id, "volumes", "backups", backup_id, "download"))
 
     # ── Volume workspace (read side of the v2 file browser) ────────────────
 

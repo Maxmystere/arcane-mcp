@@ -547,17 +547,6 @@ async def test_delete_volume_backup_confirmed(ops_mcp: Any, httpx_mock: Any) -> 
 
 
 @pytest.mark.asyncio
-async def test_download_volume_backup(mcp: Any, httpx_mock: Any) -> None:
-    """download_volume_backup reads /volumes/backups/{id}/download."""
-    httpx_mock.add_response(
-        url=f"{BASE}/backups/b9/download",
-        method="GET",
-        json={"url": "http://example/backup.tar.gz"},
-    )
-    assert await call_tool(mcp, "download_volume_backup", backup_id="b9") == {"url": "http://example/backup.tar.gz"}
-
-
-@pytest.mark.asyncio
 async def test_browse_volume_uses_workspace(mcp: Any, httpx_mock: Any) -> None:
     """browse_volume reads the v3 workspace tree with a path query."""
     httpx_mock.add_response(
@@ -704,7 +693,6 @@ async def test_restore_volume_backup_encodes_both_segments(ops_mcp: Any, httpx_m
         ("create_volume_backup", {"name": ".."}),
         ("restore_volume_backup", {"volume_name": "v", "backup_id": ".."}),
         ("delete_volume_backup", {"backup_id": ".."}),
-        ("download_volume_backup", {"backup_id": ".."}),
         ("browse_volume", {"name": ".."}),
         ("read_volume_file", {"name": "..", "path": "a.txt"}),
         ("list_volumes", {"env_id": ".."}),

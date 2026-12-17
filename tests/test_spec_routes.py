@@ -70,8 +70,15 @@ NO_REQUEST_TOOLS: dict[str, str] = {
     "read_audit_log": "reads the local audit log file",
 }
 
+#: Tools that read a file download on purpose, and how they keep it out of memory and out of the result.
+FILE_DOWNLOADS: dict[str, str] = {
+    "get_container_logs": "streamed through client.api_download into logs.LineTail, which keeps the last lines only",
+}
+
 #: Tools 1.x registered although they could only answer "not supported" (review finding 13).  Each took
 #: schema space in every request and invited a call that could not work; README lists the capabilities instead.
+#: The last three did send a request, one that could only fail: ``upload_image`` posted no body where
+#: ``uploadId`` is required, and the two downloads read a whole archive into memory and then parsed it as JSON.
 REMOVED_STUBS = (
     "exec_in_container",
     "get_container_stats",
@@ -79,6 +86,9 @@ REMOVED_STUBS = (
     "create_volume_directory",
     "upload_to_volume",
     "delete_volume_file",
+    "upload_image",
+    "get_image_export",
+    "download_volume_backup",
 )
 
 #: ``{tool: {problem code: why it is drift}}`` — requests that do not match the
@@ -230,10 +240,17 @@ def check_request(spec: ArcaneSpec, request: httpx.Request, supplied: set[str]) 
         if query_param.get("required") and query_name not in sent:
             problems.append(f"query-missing:{query_name}")
 
+    # Huma declares no content for a streamed answer.  On a GET that is a file download (an image
+    # archive, a backup, a log) or an event stream: nothing ``api_request`` can parse as JSON.
+    if method == "GET" and not any("json" in kind for kind in spec.response_content_types(method, match.template)):
+        problems.append("response-not-json")
+
     content_type = request.headers.get("content-type", "").split(";")[0].strip()
-    if not request.content:
-        return problems
     body_spec = spec.resolve_ref(match.operation.get("requestBody") or {})
+    if not request.content:
+        if body_spec.get("required"):
+            problems.append("body-required")
+        return problems
     if not body_spec:
         problems.append("body-unexpected")
         return problems
@@ -335,6 +352,8 @@ async def test_tool_routes_exist_in_spec(tool_name: str, full_mcp: FastMCP, http
         for code in check_request(spec, request, supplied):
             problems[code] = f"{request.method} {request.url.path}"
 
+    if tool_name in FILE_DOWNLOADS:
+        assert problems.pop("response-not-json", None), f"{tool_name} reads no file download; remove it from FILE_DOWNLOADS"
     expected = KNOWN_DRIFT.get(tool_name, {})
     unexpected = {code: where for code, where in problems.items() if code not in expected}
     fixed = sorted(set(expected) - set(problems))
@@ -344,7 +363,12 @@ async def test_tool_routes_exist_in_spec(tool_name: str, full_mcp: FastMCP, http
 
 def test_tables_only_name_registered_tools() -> None:
     """A renamed/removed tool must not leave a dead entry behind."""
-    for table_name, table in (("ARG_OVERRIDES", ARG_OVERRIDES), ("NO_REQUEST_TOOLS", NO_REQUEST_TOOLS), ("KNOWN_DRIFT", KNOWN_DRIFT)):
+    for table_name, table in (
+        ("ARG_OVERRIDES", ARG_OVERRIDES),
+        ("NO_REQUEST_TOOLS", NO_REQUEST_TOOLS),
+        ("FILE_DOWNLOADS", FILE_DOWNLOADS),
+        ("KNOWN_DRIFT", KNOWN_DRIFT),
+    ):
         stale = sorted(set(table) - set(TOOL_SCHEMAS))
         assert not stale, f"{table_name} names tools that are not registered: {stale}"
 
@@ -427,6 +451,11 @@ def test_check_request_flags_drift(spec: ArcaneSpec) -> None:
         "body-missing:imageName",
     ]
     assert codes("DELETE", f"{base}/images/abc", json={"force": True}) == ["body-unexpected"]
+    # A body the operation requires, and an answer that is a file rather than JSON.
+    assert codes("POST", f"{base}/images/upload") == ["body-required"]
+    assert codes("GET", f"{base}/images/abc/export") == ["response-not-json"]
+    assert codes("GET", f"{base}/volumes/backups/abc/download") == ["response-not-json"]
+    assert codes("POST", f"{base}/projects/abc/deploy", params={"action": "pull"}) == []  # an action stream, read as NDJSON
 
 
 def test_the_stub_tools_are_gone() -> None:

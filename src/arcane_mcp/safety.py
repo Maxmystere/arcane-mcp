@@ -157,7 +157,6 @@ TOOLS: dict[str, ToolSpec] = {
     "get_image_counts": _read("Count images"),
     "search_images": _read("Search images"),
     "get_image_history": _read("Get image history"),
-    "get_image_export": _read("Export image"),
     "get_image_attestations": _read("Get image attestations"),
     "get_image_vulnerabilities": _read("List image vulnerabilities"),
     "get_vulnerability_summary": _read("Get image vulnerability summary"),
@@ -168,7 +167,6 @@ TOOLS: dict[str, ToolSpec] = {
     "pull_image": _write("Pull image"),
     "build_image": _write("Build image"),
     "tag_image": _write("Tag image", idempotent=True),
-    "upload_image": _write("Upload image"),
     "remove_image": _destructive("Remove image", idempotent=True),
     "prune_images": _destructive("Prune images"),
     # networks
@@ -235,7 +233,6 @@ TOOLS: dict[str, ToolSpec] = {
     "get_volume_sizes": _read("List volume sizes"),
     "get_volume_usage": _read("Get volume usage"),
     "list_volume_backups": _read("List volume backups"),
-    "download_volume_backup": _read("Download volume backup"),
     "browse_volume": _read("Browse volume"),
     "read_volume_file": _read("Read volume file"),
     "create_volume": _write("Create volume"),

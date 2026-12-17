@@ -22,7 +22,7 @@ every tool call. Every destructive tool asks, and so do the few writes that hit 
 once or store a compose file. A tool with a `dry_run` argument only reports while that is true
 (the default). Every change is written to the audit log in every mode.
 
-123 tools: 58 read, 36 write, 29 destructive; 33 ask for confirmation.
+120 tools: 56 read, 35 write, 29 destructive; 33 ask for confirmation.
 
 | tool | title | class | asks | readOnlyHint | destructiveHint | idempotentHint |
 |---|---|---|:-:|:-:|:-:|:-:|
@@ -59,7 +59,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `get_image_counts` | Count images | read | no | yes | no | yes |
 | `search_images` | Search images | read | no | yes | no | yes |
 | `get_image_history` | Get image history | read | no | yes | no | yes |
-| `get_image_export` | Export image | read | no | yes | no | yes |
 | `get_image_attestations` | Get image attestations | read | no | yes | no | yes |
 | `get_image_vulnerabilities` | List image vulnerabilities | read | no | yes | no | yes |
 | `get_vulnerability_summary` | Get image vulnerability summary | read | no | yes | no | yes |
@@ -70,7 +69,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `pull_image` | Pull image | write | no | no | no | no |
 | `build_image` | Build image | write | no | no | no | no |
 | `tag_image` | Tag image | write | no | no | no | yes |
-| `upload_image` | Upload image | write | no | no | no | no |
 | `remove_image` | Remove image | destructive | yes | no | yes | yes |
 | `prune_images` | Prune images | destructive | yes | no | yes | no |
 | `list_networks` | List networks | read | no | yes | no | yes |
@@ -127,7 +125,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `get_volume_sizes` | List volume sizes | read | no | yes | no | yes |
 | `get_volume_usage` | Get volume usage | read | no | yes | no | yes |
 | `list_volume_backups` | List volume backups | read | no | yes | no | yes |
-| `download_volume_backup` | Download volume backup | read | no | yes | no | yes |
 | `browse_volume` | Browse volume | read | no | yes | no | yes |
 | `read_volume_file` | Read volume file | read | no | yes | no | yes |
 | `create_volume` | Create volume | write | no | no | no | no |

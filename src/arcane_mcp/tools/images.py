@@ -386,19 +386,9 @@ def register(mcp: FastMCP) -> None:
         return await api_request("GET", agent_path(env_id, "images", "search"), params=params)
 
     @tool(mcp)
-    async def upload_image(env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Call Arcane's image upload endpoint without a file: this server cannot send the image archive itself."""
-        return await api_request("POST", agent_path(env_id, "images", "upload"))
-
-    @tool(mcp)
     async def get_image_history(image_id: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get the build history for an image."""
         return await api_request("GET", agent_path(env_id, "images", image_id, "history"))
-
-    @tool(mcp)
-    async def get_image_export(name: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Export an image by name (download its tar archive)."""
-        return await api_request("GET", agent_path(env_id, "images", name, "export"))
 
     @tool(mcp)
     async def get_image_attestations(name: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:

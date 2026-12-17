@@ -74,7 +74,7 @@ async def test_token_tools_exist_only_when_a_token_can_be_issued(monkeypatch: py
     assert ("confirm_operation" in names) is present
     assert ("get_operation_status" in names) is present
     assert "read_audit_log" in names  # in every mode
-    assert len(names) == (123 if present else 121)
+    assert len(names) == (120 if present else 118)
 
 
 # ── elicit ─────────────────────────────────────────────────────────────
