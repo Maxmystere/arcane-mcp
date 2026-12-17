@@ -32,7 +32,6 @@ STUB = "stub that only fails; Phase 6 removes the tool"
 REWORK = "the request is known drift (KNOWN_DRIFT); Phase 6 rewrites the tool and its arguments"
 #: ``tool -> (parameters without a description, why)``.  Must shrink to nothing in Phase 6.
 UNDESCRIBED: dict[str, tuple[set[str], str]] = {
-    "get_container_logs": ({"tail"}, STUB),
     "build_image": ({"dockerfile_content", "tag"}, REWORK),
     "create_network": ({"name", "driver"}, REWORK),
     "pull_image": ({"repository", "tag"}, REWORK),

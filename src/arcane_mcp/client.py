@@ -391,6 +391,31 @@ async def api_request(
     return resp.json()
 
 
+async def api_download(path: str, consume: Callable[[bytes], None]) -> int:
+    """``GET`` a file download and hand its body to ``consume`` chunk by chunk; returns the bytes received.
+
+    For the one kind of answer that must never be held as a whole: Arcane
+    serves a container's log as ``application/octet-stream`` of any length
+    (``GET .../containers/{id}/logs/download``).  The body is read as it
+    arrives and nothing is kept here; ``consume`` decides what to remember and
+    may raise to stop the download (the connection is closed).  Paths are
+    checked as in :func:`api_request`; a 4xx / 5xx answer is read (it is
+    Arcane's short problem document) and raised as ``httpx.HTTPStatusError``.
+    Sent once, like every request.
+    """
+    _check_request_path(path)
+    client = require_client()
+    received = 0
+    async with client.stream("GET", path) as resp:
+        if resp.is_error:
+            await resp.aread()  # so that the failure can quote Arcane's text
+        resp.raise_for_status()
+        async for chunk in resp.aiter_bytes():
+            received += len(chunk)
+            consume(chunk)
+    return received
+
+
 _STREAM_TAIL_LINES = 5
 
 

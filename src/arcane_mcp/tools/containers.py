@@ -16,7 +16,12 @@ Secrets: a container's ``config.env`` and labels routinely hold credentials.
 (:func:`arcane_mcp.safety.secret_bearing_result`, ``fetch_list``); ``inspect_container(reveal_secrets=True)``
 returns the values and is written to the audit log.  ``redeploy_container``
 answers with the new container's full details, so it runs as a named executor
-that returns a compact summary instead.
+that returns a compact summary instead.  ``get_container_logs`` returns log
+lines masked the same way (:mod:`arcane_mcp.logs`); it has no ``reveal_secrets``.
+
+Not offered, because Arcane v3.1.1 serves them over websockets only
+(``/api/agents/{id}/ws/containers/{containerId}/stats`` and ``.../terminal``):
+live resource statistics and exec.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, labels_to_dict, nested, pick, short_id, split_command
+from ..logs import DEFAULT_TAIL, fetch_log_tail
 from ..safety import RevealSecrets, preview_wanted, propose_operation, register_executor, secret_bearing_result, tool
 
 _FILTERS_HINT = "Filters: search, status, project, updates, label, standalone."
@@ -159,9 +165,6 @@ def _environment(env: list[str] | dict[str, str] | None) -> list[str]:
                 hint="Nothing was sent. Write each variable as NAME=value.",
             )
     return entries
-
-
-_STUB_HINT = "No request was sent; do not retry this tool. Use SSH to the Docker host instead."
 
 
 def register(mcp: FastMCP) -> None:
@@ -296,9 +299,15 @@ def register(mcp: FastMCP) -> None:
         return await api_request("POST", agent_path(env_id, "containers"), json=payload)
 
     @tool(mcp)
-    async def get_container_logs(container: Container, tail: int = 100, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Not supported yet: Arcane offers container logs only as a file download. Always fails; use SSH to the Docker host."""
-        raise ToolFailure("Logs endpoint not available in Arcane API (only a /logs/download file).", hint=_STUB_HINT)
+    async def get_container_logs(
+        container: Container,
+        tail: Annotated[int, Field(description="How many of the newest lines to return (at most 1000).")] = DEFAULT_TAIL,
+        search: Annotated[str | None, Field(description="Only lines containing this text (case-insensitive, no regex).")] = None,
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Get the newest lines of a container's log (stdout and stderr, oldest first, with timestamps). Secret values are redacted."""
+        result = await fetch_log_tail(agent_path(env_id, "containers", container, "logs", "download"), tail=tail, search=search)
+        return {"container": container, **result}
 
     @tool(mcp)
     async def kill_container(

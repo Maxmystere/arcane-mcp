@@ -68,8 +68,6 @@ NO_REQUEST_TOOLS: dict[str, str] = {
     "confirm_operation": "executes a stored operation; with an unknown token it sends nothing",
     "get_operation_status": "reads the in-memory token store",
     "read_audit_log": "reads the local audit log file",
-    # Stubs that only return 'not supported' (review finding 13).
-    "get_container_logs": "stub: v3.1.1 has GET .../containers/{containerId}/logs/download (whole log, no tail param) — Phase 6",
 }
 
 #: Tools 1.x registered although they could only answer "not supported" (review finding 13).  Each took
@@ -439,3 +437,5 @@ def test_the_stub_tools_are_gone() -> None:
         assert name not in TOOL_SCHEMAS, f"{name} is registered again"
         assert name not in safety.TOOLS, f"{name} has a classification row but no tool"
         assert name not in NO_REQUEST_TOOLS
+    # What is left without a request are the three local helpers: every other tool talks to Arcane.
+    assert set(NO_REQUEST_TOOLS) == {"confirm_operation", "get_operation_status", "read_audit_log"}

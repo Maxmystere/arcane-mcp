@@ -320,17 +320,6 @@ async def test_commit_container_needs_a_repository(mcp: Any, httpx_mock: Any) ->
     assert httpx_mock.get_requests() == []
 
 
-# ── get_container_logs ────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_get_container_logs_reports_unavailable(mcp: Any, httpx_mock: Any) -> None:
-    """get_container_logs explains the API gap without issuing a request."""
-    result = await call_tool_error(mcp, "get_container_logs", container="c1")
-    assert "Use SSH" in result and "do not retry" in result
-    assert httpx_mock.get_requests() == []
-
-
 # ── kill_container ────────────────────────────────────────────────────
 
 
