@@ -12,9 +12,12 @@ import json
 from typing import Any
 
 import pytest
+from fastmcp.exceptions import ToolError
+from pydantic import ValidationError
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.spec_utils import load_spec
 
 
 @pytest.fixture
@@ -74,7 +77,7 @@ async def test_start_container(mcp: Any, httpx_mock: Any) -> None:
 async def test_stop_container(mcp: Any, httpx_mock: Any) -> None:
     """stop_container posts action=stop and sends no body (v3 has no timeout)."""
     httpx_mock.add_response(method="POST", json={"message": "stopped"})
-    result = await call_tool(mcp, "stop_container", container="c1", timeout=30)
+    result = await call_tool(mcp, "stop_container", container="c1")
     assert result == {"message": "stopped"}
 
     request = httpx_mock.get_requests()[0]
@@ -94,6 +97,23 @@ async def test_restart_container(mcp: Any, httpx_mock: Any) -> None:
     assert request.url.path == "/api/agents/0/containers/c1"
     assert request.url.params["action"] == "restart"
     assert request.content == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["stop_container", "restart_container"])
+async def test_stop_and_restart_have_no_timeout_argument(mcp: Any, httpx_mock: Any, tool_name: str) -> None:
+    """Review finding 9: ``timeout`` was accepted and never sent.
+
+    v3.1.1 has nowhere to send it — the operation takes ``action`` and ``signal``
+    only and Arcane stops with Docker's default — so the argument is gone and a
+    call that still passes it is refused instead of being silently ignored.
+    """
+    assert load_spec().query_params("POST", "/api/agents/0/containers/c1") == {"action", "signal"}
+    tool = await mcp.get_tool(tool_name)
+    assert set(tool.parameters["properties"]) == {"container", "env_id"}
+    with pytest.raises((ToolError, ValidationError), match="timeout"):
+        await call_tool(mcp, tool_name, container="c1", timeout=30)
+    assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio

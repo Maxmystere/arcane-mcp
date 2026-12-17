@@ -456,7 +456,7 @@ async def test_ungated_write_is_audited_as_a_direct_operation(mcp: FastMCP, http
     (entry,) = audit_entries()
     assert entry["event"] == "operation_result" and entry["mode"] == "direct"
     assert (entry["action"], entry["env_id"], entry["classification"], entry["success"]) == ("restart_container", "3", "write", True)
-    assert entry["arguments"] == {"container": "web", "timeout": 10} and isinstance(entry["duration_ms"], int)
+    assert entry["arguments"] == {"container": "web"} and isinstance(entry["duration_ms"], int)
     assert entry["request"] == "POST /api/agents/3/containers/web?action=restart"
     assert entry["result"] == {"success": True, "data": {"message": "restarted"}}
 

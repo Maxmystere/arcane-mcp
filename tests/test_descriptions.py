@@ -45,8 +45,6 @@ UNDESCRIBED: dict[str, tuple[set[str], str]] = {
     "pull_image": ({"repository", "tag"}, REWORK),
     "search_images": ({"query"}, REWORK),
     "tag_image": ({"source", "target"}, REWORK),
-    "stop_container": ({"timeout"}, "the argument is not sent (review finding 9); Phase 6 sends or removes it"),
-    "restart_container": ({"timeout"}, "the argument is not sent (review finding 9); Phase 6 sends or removes it"),
 }
 
 

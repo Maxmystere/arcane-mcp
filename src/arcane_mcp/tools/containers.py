@@ -220,12 +220,12 @@ def register(mcp: FastMCP) -> None:
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "start"})
 
     @tool(mcp)
-    async def stop_container(container: Container, timeout: int = 10, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Stop a running container gracefully."""
+    async def stop_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
+        """Stop a running container gracefully (Docker's stop timeout applies, 10 s unless the container sets one)."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "stop"})
 
     @tool(mcp)
-    async def restart_container(container: Container, timeout: int = 10, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def restart_container(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Restart a running container."""
         return await api_request("POST", agent_path(env_id, "containers", container), params={"action": "restart"})
 
