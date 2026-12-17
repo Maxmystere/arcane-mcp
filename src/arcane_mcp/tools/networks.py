@@ -182,10 +182,15 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def create_network(name: str, driver: str = "bridge", env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Create a new network in the given environment."""
-        payload = {"name": name, "driver": driver}
-        return await api_request("POST", agent_path(env_id, "networks"), json=payload)
+    async def create_network(
+        name: Annotated[str, Field(description="Name of the new network.")],
+        driver: Annotated[str, Field(description="Network driver: bridge, overlay, macvlan, ipvlan, host or none.")] = "bridge",
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Create a Docker network; returns its id."""
+        # The body is {name, options: NetworkCreateOptions} (network/handler.go CreateNetwork maps
+        # ``options`` onto Docker's create options); a top-level ``driver`` is an unknown field.
+        return await api_request("POST", agent_path(env_id, "networks"), json={"name": name, "options": {"driver": driver}})
 
     @tool(mcp)
     async def inspect_network(network_id: NetworkRef, env_id: str = DEFAULT_ENV_ID) -> Any:

@@ -93,11 +93,7 @@ REMOVED_STUBS = (
 
 #: ``{tool: {problem code: why it is drift}}`` — requests that do not match the
 #: v3.1.1 spec today.  Problem codes are produced by :func:`check_request`.
-KNOWN_DRIFT: dict[str, dict[str, str]] = {
-    "create_network": {
-        "body-extra:driver": "Network create body is {name, options:{driver, ...}}; 'driver' is not a top-level field",
-    },
-}
+KNOWN_DRIFT: dict[str, dict[str, str]] = {}
 
 
 # ── server + dummy arguments ───────────────────────────────────────────

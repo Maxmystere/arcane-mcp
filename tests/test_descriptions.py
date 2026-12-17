@@ -6,8 +6,8 @@ them (brief Phase 5.6 / HERMES item 4):
 * a description is one or two sentences, at most :data:`MAX_DESCRIPTION`
   characters, without markup or "NOTE:" paragraphs;
 * every parameter except ``env_id`` has a description of at most
-  :data:`MAX_PARAMETER_DESCRIPTION` characters — except the parameters in
-  :data:`UNDESCRIBED`, which belong to tools Phase 6 rewrites;
+  :data:`MAX_PARAMETER_DESCRIPTION` characters (:data:`UNDESCRIBED`, the
+  table of exceptions, is empty);
 * the size of all definitions together has a ceiling per tool set
   (:data:`MAX_SCHEMA`), so growth is a decision.  ``NOTES.md`` records the
   measured values.
@@ -28,11 +28,8 @@ from tests.test_spec_routes import TOOL_SCHEMAS
 MAX_DESCRIPTION = MAX_LIST_DESCRIPTION
 DESCRIPTIONS = build_tool_descriptions()
 
-REWORK = "the request is known drift (KNOWN_DRIFT); Phase 6 rewrites the tool and its arguments"
-#: ``tool -> (parameters without a description, why)``.  Must shrink to nothing in Phase 6.
-UNDESCRIBED: dict[str, tuple[set[str], str]] = {
-    "create_network": ({"name", "driver"}, REWORK),
-}
+#: ``tool -> (parameters without a description, why)``.  Empty since Phase 6: every parameter is described.
+UNDESCRIBED: dict[str, tuple[set[str], str]] = {}
 
 
 def sentences(description: str) -> list[str]:

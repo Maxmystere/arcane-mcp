@@ -16,6 +16,7 @@ from fastmcp import Client
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import audit_entries, build_full_server, call_tool, call_tool_error, register_operations
+from tests.spec_utils import load_spec
 from tests.test_confirmation import User
 
 
@@ -51,14 +52,26 @@ async def test_list_networks_http_error(mcp: Any, httpx_mock: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_create_network(mcp: Any, httpx_mock: Any) -> None:
-    """create_network posts with name and driver."""
+    """create_network posts ``{name, options: {driver}}``: v3.1.1 has no top-level ``driver``."""
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/networks",
         method="POST",
-        json={"id": "net2", "name": "my-net"},
+        json={"success": True, "data": {"id": "net2", "warning": ""}},
     )
     result = await call_tool(mcp, "create_network", name="my-net", driver="overlay")
-    assert result["name"] == "my-net"
+    assert result["data"]["id"] == "net2"
+    assert json.loads(httpx_mock.get_requests()[0].content) == {"name": "my-net", "options": {"driver": "overlay"}}
+
+
+@pytest.mark.asyncio
+async def test_create_network_defaults_to_a_bridge(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="POST", json={"success": True, "data": {"id": "net3"}})
+    await call_tool(mcp, "create_network", name="n")
+    assert json.loads(httpx_mock.get_requests()[0].content) == {"name": "n", "options": {"driver": "bridge"}}
+    spec = load_spec()
+    body = spec.request_body_schema("POST", "/agents/{id}/networks")
+    assert body is not None and "driver" not in body["properties"]
+    assert "driver" in spec.resolve_ref(body["properties"]["options"])["properties"]
 
 
 @pytest.mark.asyncio
