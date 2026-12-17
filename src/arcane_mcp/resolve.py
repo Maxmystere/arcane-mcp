@@ -299,7 +299,8 @@ def check_reference(ref: str) -> None:
             f"{ref!r} is an untracked compose project, not an Arcane project; the project tools cannot act on it.",
             candidates=[],
             hint="Arcane lists compose projects it found on the Docker host but does not manage as 'compose:<name>' "
-            "(isDiscovered). Use the container tools for its containers, or import it as a project in Arcane first.",
+            "(isDiscovered). Use the container tools for its containers, run_updater(scope='project', targets=['compose:<name>']) "
+            "to update its images, or import it as a project in Arcane first.",
         )
 
 

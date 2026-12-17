@@ -10,7 +10,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import updater
-from tests.conftest import PROPOSAL_KEYS, audit_entries, call_tool, call_tool_error, register_operations
+from tests.conftest import PROJECT_ID, PROPOSAL_KEYS, audit_entries, call_tool, call_tool_error, project_lookup, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0/updater"
@@ -215,14 +215,50 @@ async def test_updater_read_http_error_shape(mcp: FastMCP, httpx_mock: Any) -> N
     assert "HTTP 500: boom." in result
 
 
+RUN = {
+    "success": True,
+    "data": {
+        "success": True,
+        "activityId": "act-9",
+        "duration": "41s",
+        "checked": 3,
+        "updated": 1,
+        "skipped": 2,
+        "failed": 0,
+        "items": [
+            {
+                "resourceId": "4f9a" * 16,
+                "resourceName": "radarr",
+                "resourceType": "container",
+                "status": "updated",
+                "updateAvailable": True,
+                "updateApplied": True,
+                "oldImages": {"main": "lscr.io/linuxserver/radarr:5.2.6"},
+                "newImages": {"main": "lscr.io/linuxserver/radarr:5.3.0"},
+                "details": {"env": ["API_KEY=not-for-the-model"], "labels": {"a": "b" * 500}},
+            },
+            {
+                "resourceId": "ab12" * 16,
+                "resourceName": "db",
+                "resourceType": "container",
+                "status": "skipped",
+                "error": "excluded by label",
+            },
+            {"resourceId": "cd34" * 16, "resourceName": "pinned", "resourceType": "container", "status": "up_to_date"},
+        ],
+    },
+}
+
+
 @pytest.mark.asyncio
 async def test_run_updater_requires_confirmation(mcp: FastMCP, httpx_mock: Any) -> None:
     """run_updater only issues a token; the POST is sent, without a body, on confirm_operation.
 
     ``automatic=true`` makes the run honour the containers excluded from updates (the default of the tool).
+    The answer is a short report, not Arcane's ``UpdaterResult`` with every resource's details.
     """
     register_operations(mcp)
-    httpx_mock.add_response(url=f"{BASE}/run?automatic=true", method="POST", json={"updated": 2})
+    httpx_mock.add_response(url=f"{BASE}/run?automatic=true", method="POST", json=RUN)
     proposal = await call_tool(mcp, "run_updater")
     assert set(proposal) == PROPOSAL_KEYS
     assert proposal["target"] == "0"
@@ -231,10 +267,130 @@ async def test_run_updater_requires_confirmation(mcp: FastMCP, httpx_mock: Any) 
     assert httpx_mock.get_requests() == []
 
     result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"])
-    assert result == {"updated": 2}
+    assert result == {
+        "success": True,
+        "checked": 3,
+        "updated": 1,
+        "skipped": 2,
+        "failed": 0,
+        "activityId": "act-9",
+        "duration": "41s",
+        "updated_items": [
+            {
+                "resourceType": "container",
+                "resourceName": "radarr",
+                "resourceId": "4f9a4f9a4f9a",
+                "status": "updated",
+                "from": "lscr.io/linuxserver/radarr:5.2.6",
+                "to": "lscr.io/linuxserver/radarr:5.3.0",
+            }
+        ],
+        "not_updated": [{"resourceType": "container", "resourceName": "db", "resourceId": "ab12ab12ab12", "reason": "excluded by label"}],
+    }
     request = httpx_mock.get_requests()[0]
     assert request.method == "POST"
     assert request.content == b""
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_failures_is_reported_as_not_successful(mcp: FastMCP, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``UpdaterResult.success`` is omitted from the JSON when false; the report decides on the failures."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    items = [
+        {"resourceId": f"{i:064x}", "resourceName": f"c{i}", "resourceType": "container", "status": "failed", "error": "pull: timeout"}
+        for i in range(30)
+    ]
+    httpx_mock.add_response(method="POST", json={"success": True, "data": {"items": items, "checked": 30, "updated": 0, "failed": 30}})
+    result = await call_tool(mcp, "run_updater")
+    assert result["success"] is False and result["failed"] == 30
+    assert len(result["failed_items"]) == updater.MAX_RUN_ITEMS and result["failed_items_omitted"] == 10
+    assert result["failed_items"][0] == {
+        "resourceType": "container",
+        "resourceName": "c0",
+        "resourceId": "0" * 12,
+        "error": "pull: timeout",
+    }
+    (entry,) = audit_entries("operation_result")
+    assert entry["action"] == "run_updater" and entry["mode"] == "none"
+
+
+# ── run_updater: one project, container or image (UpdaterOptions.resourceIds) ──
+
+CONTAINERS = "http://localhost:3552/api/agents/0/containers"
+PROJECTS = "http://localhost:3552/api/agents/0/projects"
+
+
+def test_type_and_resource_ids_are_in_the_spec() -> None:
+    options = load_spec().document["components"]["schemas"]["UpdaterOptions"]["properties"]
+    assert options["type"]["type"] == "string" and options["resourceIds"]["items"] == {"type": "string"}
+    assert set(options) == {"$schema", "dryRun", "forceUpdate", "resourceIds", "type"}
+
+
+@pytest.mark.asyncio
+async def test_run_updater_can_update_an_untracked_compose_project(mcp: FastMCP, httpx_mock: Any) -> None:
+    """NOTES open issue: a ``compose:<name>`` project has no project ID, so no project tool can update it; the updater can."""
+    register_operations(mcp)
+    httpx_mock.add_response(url=f"{BASE}/run?automatic=true", method="POST", json=RUN)
+    proposal = await call_tool(mcp, "run_updater", scope="project", targets=["compose:legacy-stack"])
+    assert proposal["target"] == "project: compose:legacy-stack"
+    assert proposal["scope"] == "project" and proposal["targets"] == ["compose:legacy-stack"]
+    assert "the project(s) compose:legacy-stack: every matching container" in proposal["warning"]
+    assert httpx_mock.get_requests() == []  # a compose: reference is passed on as it is: nothing to look up
+
+    result = await call_tool(mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert result["success"] is True and result["updated"] == 1
+    (request,) = httpx_mock.get_requests()
+    assert json.loads(request.content) == {"type": "project", "resourceIds": ["compose:legacy-stack"]}
+
+
+@pytest.mark.asyncio
+async def test_run_updater_resolves_project_names_and_container_references(mcp: FastMCP, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=f"{PROJECTS}?name=radarr&archived=all&start=0&limit=100", json=project_lookup("radarr"))
+    proposal = await call_tool(mcp, "run_updater", scope="project", targets=["radarr", "compose:other", " radarr "])
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None and entry.executor_args["body"] == {"type": "project", "resourceIds": [PROJECT_ID, "compose:other"]}
+
+    full = "4f9a" * 16
+    httpx_mock.add_response(url=f"{CONTAINERS}/radarr", json={"success": True, "data": {"id": full, "name": "radarr"}})
+    proposal = await call_tool(mcp, "run_updater", scope="container", targets=["radarr"])
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None and entry.executor_args["body"] == {"type": "container", "resourceIds": [full]}
+    assert all(request.method == "GET" for request in httpx_mock.get_requests())
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_dry_run_sends_the_scope_with_dry_run(mcp: FastMCP, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=f"{BASE}/run?automatic=true", method="POST", json=DRY_RUN)
+    result = await call_tool(mcp, "run_updater", dry_run=True, scope="image", targets=["lscr.io/linuxserver/radarr:latest"])
+    assert result["dry_run"] is True
+    (request,) = httpx_mock.get_requests()
+    assert json.loads(request.content) == {"dryRun": True, "type": "image", "resourceIds": ["lscr.io/linuxserver/radarr:latest"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"scope": "project"}, "scope and targets belong together"),
+        ({"targets": ["radarr"]}, "scope and targets belong together"),
+        ({"scope": "project", "targets": []}, "scope and targets belong together"),
+        ({"scope": "project", "targets": ["compose: "]}, "names no compose project"),
+        ({"scope": "image", "targets": ["nginx latest"]}, "is not an image reference"),
+        ({"scope": "image", "targets": [f"img{n}" for n in range(21)]}, "At most 20 targets"),
+        ({"scope": "container", "targets": [".."]}, "Invalid path segment"),
+    ],
+)
+async def test_run_updater_refuses_a_scope_it_cannot_send(mcp: FastMCP, httpx_mock: Any, arguments: dict[str, Any], message: str) -> None:
+    text = await call_tool_error(mcp, "run_updater", **arguments)
+    assert message in text
+    assert httpx_mock.get_requests() == [] and len(get_token_store()) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_container_or_project_is_not_proposed(mcp: FastMCP, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=f"{CONTAINERS}/ghost", status_code=404, json={"detail": "container not found"})
+    assert "HTTP 404" in await call_tool_error(mcp, "run_updater", scope="container", targets=["ghost"])
+    assert len(get_token_store()) == 0
 
 
 # ── path safety (review finding 4) ────────────────────────────────────
@@ -270,13 +426,13 @@ async def test_get_updater_status_encodes_hostile_env_id(mcp: FastMCP, httpx_moc
 
 @pytest.mark.asyncio
 async def test_run_updater_replays_the_encoded_path(mcp: FastMCP, httpx_mock: Any) -> None:
-    """The confirmed request goes to the encoded path stored in the token."""
+    """The confirmed request goes to the encoded path: the executor builds it from the stored env_id with agent_path."""
     register_operations(mcp)
     httpx_mock.add_response(method="POST", status_code=404, json={"detail": "environment not found"})
     proposal = await call_tool(mcp, "run_updater", env_id="up/x")
     entry = get_token_store().peek(proposal["confirmation_token"])
     assert entry is not None
-    assert entry.endpoint == "/api/agents/up%2Fx/updater/run"
+    assert entry.executor == "run_updater" and entry.executor_args["env_id"] == "up/x"
 
     result = await call_tool_error(mcp, "confirm_operation", token=proposal["confirmation_token"])
     assert "HTTP 404" in result
@@ -407,12 +563,12 @@ async def test_run_updater_honours_exclusions_unless_asked_not_to(mcp: FastMCP, 
     """Without ``automatic=true`` Arcane's manual run also updates containers excluded from updates (updater/handler.go:55)."""
     default = await call_tool(mcp, "run_updater")
     entry = get_token_store().peek(default["confirmation_token"])
-    assert entry is not None and entry.params == {"automatic": "true"} and entry.body is None
+    assert entry is not None and entry.executor_args == {"env_id": "0", "params": {"automatic": "true"}, "body": None}
     assert "INCLUDING" not in default["warning"] and "dry_run=true" in default["warning"]
 
     everything = await call_tool(mcp, "run_updater", include_excluded=True)
     entry = get_token_store().peek(everything["confirmation_token"])
-    assert entry is not None and entry.params is None
+    assert entry is not None and entry.executor_args["params"] is None
     assert "INCLUDING those excluded from auto-update" in everything["warning"]
     assert httpx_mock.get_requests() == []
 
