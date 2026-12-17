@@ -275,9 +275,7 @@ ALL_CONTAINER_REF_TOOLS = [
     "kill_container",
     "redeploy_container",
     "update_container",
-    "exec_in_container",
     "get_container_logs",
-    "get_container_stats",
 ]
 
 

@@ -591,23 +591,6 @@ async def test_read_volume_file_uses_workspace_file(mcp: Any, httpx_mock: Any) -
     assert request.url.params["relativePath"] == "notes.txt"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool", "kwargs"),
-    [
-        ("create_volume_directory", {"name": "data-vol", "path": "newdir"}),
-        ("upload_to_volume", {"name": "data-vol", "path": "notes.txt", "content": "hi"}),
-        ("delete_volume_file", {"name": "data-vol", "path": "notes.txt"}),
-    ],
-)
-async def test_workspace_writes_unsupported_send_no_request(mcp: Any, httpx_mock: Any, tool: str, kwargs: dict[str, Any]) -> None:
-    """The v3 workspace-manifest writes fail with 'not supported' without HTTP."""
-    result = await call_tool_error(mcp, tool, **kwargs)
-    assert result.startswith(f"{tool} failed: {tool} is not supported (volume:data-vol:")
-    assert "manifest" in result and "No request was sent; do not retry" in result
-    assert httpx_mock.get_requests() == []
-
-
 # ── path safety (review finding 4) ──
 
 

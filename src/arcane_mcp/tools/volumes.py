@@ -13,9 +13,9 @@ Every route here was checked against the v3.1 ``/api/openapi.json`` spec:
 * the v2 file browser (``/volumes/{name}/browse*``) is gone. Reads live on the
   workspace API (``GET /volumes/{name}/workspace`` and
   ``.../workspace/file``); writes need a workspace manifest
-  (``PATCH /volumes/{name}/workspace``) that this server does not implement yet,
-  so ``create_volume_directory`` / ``upload_to_volume`` / ``delete_volume_file``
-  answer with an explicit "not supported" notice and send no request.
+  (``PATCH /volumes/{name}/workspace``, multipart) that this server does not
+  implement, so there is no tool that creates, uploads or deletes a file in a
+  volume (the three stubs that only said so are gone).
 
 What the destructive requests do (Arcane v3.1.1, ``backend/internal/volume``):
 
@@ -39,7 +39,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, labels_to_dict, nested, pick, short_id
 from ..previews import (
     ESTIMATE_NOTE,
@@ -70,14 +70,6 @@ _CONTAINER_LOOKUP = 100
 _NAMED_KEPT = (
     "{kept} unused named volume(s) stay: Arcane's volume prune only takes anonymous volumes "
     "(Docker older than 23.0 has no such distinction and prunes those too). remove_volume removes one by name."
-)
-
-_WORKSPACE_WRITE_REASON = (
-    "Arcane v3 removed the volume file-browser write routes. Creating, uploading and "
-    "deleting files inside a volume now requires a workspace manifest: a "
-    "PATCH /volumes/{volumeName}/workspace request with a JSON `manifest` part (and, for "
-    "uploads, multipart `files` parts referenced by the manifest). This server does not "
-    "implement that manifest yet."
 )
 
 
@@ -255,14 +247,6 @@ def _backup_summary(item: dict[str, Any]) -> dict[str, Any]:
     if error:
         out["error"] = error
     return out
-
-
-def _unsupported_workspace_write(action: str, target: str, alternative: str) -> ToolFailure:
-    """Uniform 'not supported on v3' failure. Sends no HTTP request and creates no proposal."""
-    return ToolFailure(
-        f"{action} is not supported ({target}). {_WORKSPACE_WRITE_REASON}",
-        hint=f"No request was sent; do not retry this tool. {alternative}",
-    )
 
 
 VolumeName = Annotated[str, Field(description="Volume name, as list_volumes shows it.")]
@@ -553,52 +537,3 @@ def register(mcp: FastMCP) -> None:
             params={"relativePath": path},
         )
         return secret_bearing_result(result, reveal=reveal_secrets, action="read_volume_file", target=f"volume:{name}", env_id=env_id)
-
-    @tool(mcp)
-    async def create_volume_directory(
-        name: str,
-        path: str,
-        env_id: str = DEFAULT_ENV_ID,
-    ) -> Any:
-        """Not supported on Arcane v3: directory creation needs a workspace manifest."""
-        raise _unsupported_workspace_write(
-            action="create_volume_directory",
-            target=f"volume:{name}:{path}",
-            alternative=(
-                "Directories appear implicitly when a file is written into them. "
-                "A future release will send PATCH /volumes/{volumeName}/workspace with a manifest."
-            ),
-        )
-
-    @tool(mcp)
-    async def upload_to_volume(
-        name: str,
-        path: str,
-        content: str,
-        env_id: str = DEFAULT_ENV_ID,
-    ) -> Any:
-        """Not supported on Arcane v3: uploads need a workspace manifest plus file parts."""
-        raise _unsupported_workspace_write(
-            action="upload_to_volume",
-            target=f"volume:{name}:{path}",
-            alternative=(
-                "A future release will send PATCH /volumes/{volumeName}/workspace with a "
-                "manifest entry and a multipart file part. Use the Arcane UI in the meantime."
-            ),
-        )
-
-    @tool(mcp)
-    async def delete_volume_file(
-        name: str,
-        path: str,
-        env_id: str = DEFAULT_ENV_ID,
-    ) -> Any:
-        """Not supported on Arcane v3: file deletion needs a workspace manifest entry."""
-        raise _unsupported_workspace_write(
-            action="delete_volume_file",
-            target=f"volume:{name}:{path}",
-            alternative=(
-                "A future release will send PATCH /volumes/{volumeName}/workspace with a "
-                "delete entry in the manifest. Use the Arcane UI in the meantime."
-            ),
-        )

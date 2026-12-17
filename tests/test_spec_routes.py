@@ -69,14 +69,19 @@ NO_REQUEST_TOOLS: dict[str, str] = {
     "get_operation_status": "reads the in-memory token store",
     "read_audit_log": "reads the local audit log file",
     # Stubs that only return 'not supported' (review finding 13).
-    "exec_in_container": "stub: exec is websocket-only in Arcane (/agents/{id}/ws/containers/{containerId}/terminal, not in the spec)",
     "get_container_logs": "stub: v3.1.1 has GET .../containers/{containerId}/logs/download (whole log, no tail param) — Phase 6",
-    "get_container_stats": "stub: stats are websocket-only in Arcane (/agents/{id}/ws/containers/{containerId}/stats, not in the spec)",
-    "trigger_webhook": "stub: /webhooks/trigger/{token} was removed in Arcane v3",
-    "create_volume_directory": "stub: v3 replaced the volume browser with PATCH .../volumes/{volumeName}/workspace",
-    "delete_volume_file": "stub: v3 replaced the volume browser with PATCH .../volumes/{volumeName}/workspace",
-    "upload_to_volume": "stub: v3 replaced the volume browser with PATCH .../volumes/{volumeName}/workspace",
 }
+
+#: Tools 1.x registered although they could only answer "not supported" (review finding 13).  Each took
+#: schema space in every request and invited a call that could not work; README lists the capabilities instead.
+REMOVED_STUBS = (
+    "exec_in_container",
+    "get_container_stats",
+    "trigger_webhook",
+    "create_volume_directory",
+    "upload_to_volume",
+    "delete_volume_file",
+)
 
 #: ``{tool: {problem code: why it is drift}}`` — requests that do not match the
 #: v3.1.1 spec today.  Problem codes are produced by :func:`check_request`.
@@ -424,3 +429,13 @@ def test_check_request_flags_drift(spec: ArcaneSpec) -> None:
         "body-missing:imageName",
     ]
     assert codes("DELETE", f"{base}/images/abc", json={"force": True}) == ["body-unexpected"]
+
+
+def test_the_stub_tools_are_gone() -> None:
+    """Review finding 13: a tool that can only fail is not registered and has no row in the classification table."""
+    from arcane_mcp import safety
+
+    for name in REMOVED_STUBS:
+        assert name not in TOOL_SCHEMAS, f"{name} is registered again"
+        assert name not in safety.TOOLS, f"{name} has a classification row but no tool"
+        assert name not in NO_REQUEST_TOOLS

@@ -296,19 +296,9 @@ def register(mcp: FastMCP) -> None:
         return await api_request("POST", agent_path(env_id, "containers"), json=payload)
 
     @tool(mcp)
-    async def exec_in_container(container: Container, command: str, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Not supported: Arcane's API has no exec endpoint (websocket only). Always fails; use SSH to the Docker host."""
-        raise ToolFailure("Arcane API does not expose a container exec endpoint.", hint=_STUB_HINT)
-
-    @tool(mcp)
     async def get_container_logs(container: Container, tail: int = 100, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Not supported yet: Arcane offers container logs only as a file download. Always fails; use SSH to the Docker host."""
         raise ToolFailure("Logs endpoint not available in Arcane API (only a /logs/download file).", hint=_STUB_HINT)
-
-    @tool(mcp)
-    async def get_container_stats(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Not supported: Arcane's API has no stats endpoint (websocket only). Always fails; use SSH to the Docker host."""
-        raise ToolFailure("Stats endpoint not available in Arcane API.", hint=_STUB_HINT)
 
     @tool(mcp)
     async def kill_container(

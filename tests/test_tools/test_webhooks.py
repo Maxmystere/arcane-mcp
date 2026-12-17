@@ -24,15 +24,6 @@ def request_body(request: Any) -> Any:
     return json.loads(request.content)
 
 
-@pytest.mark.asyncio
-async def test_trigger_webhook_removed_in_v3(mcp: Any, httpx_mock: Any) -> None:
-    """trigger_webhook is a notice in v3: it must not issue any request."""
-    result = await call_tool_error(mcp, "trigger_webhook", token="tok_abc", action="deploy")
-    assert "removed in Arcane v3" in result and "do not retry" in result
-    assert "tok_abc" not in result  # the hook token is a credential: never echoed
-    assert httpx_mock.get_requests() == []
-
-
 def full_webhook(index: int, **overrides: Any) -> dict[str, Any]:
     record: dict[str, Any] = {
         "id": f"0e0e0e0e-0000-4000-8000-{index:012d}",

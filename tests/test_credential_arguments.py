@@ -44,8 +44,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("confirm_operation", "token"): "the confirmation token this server issued in the proposal (120 s, one use); "
     "identifies a stored operation, is no Arcane credential and is never written to the audit log",
     ("get_operation_status", "token"): "as confirm_operation.token",
-    ("trigger_webhook", "token"): "a stub that sends nothing and does not echo the value (Arcane v3 triggers webhooks on a "
-    "token-authenticated route this server does not call); Phase 6 removes the stub and this entry with it",
     **{
         (tool_name, "reveal_secrets"): REVEAL
         for tool_name in (

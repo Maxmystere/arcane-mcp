@@ -22,7 +22,7 @@ every tool call. Every destructive tool asks, and so do the few writes that hit 
 once or store a compose file. A tool with a `dry_run` argument only reports while that is true
 (the default). Every change is written to the audit log in every mode.
 
-129 tools: 59 read, 40 write, 30 destructive; 34 ask for confirmation.
+123 tools: 58 read, 36 write, 29 destructive; 33 ask for confirmation.
 
 | tool | title | class | asks | readOnlyHint | destructiveHint | idempotentHint |
 |---|---|---|:-:|:-:|:-:|:-:|
@@ -37,7 +37,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `inspect_container` | Inspect container | read | no | yes | no | yes |
 | `get_container_counts` | Count containers | read | no | yes | no | yes |
 | `get_container_logs` | Get container logs | read | no | yes | no | yes |
-| `get_container_stats` | Get container stats | read | no | yes | no | yes |
 | `create_container` | Create container | write | no | no | no | no |
 | `start_container` | Start container | write | no | no | no | yes |
 | `stop_container` | Stop container | write | no | no | no | yes |
@@ -46,7 +45,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `unpause_container` | Unpause container | write | no | no | no | yes |
 | `commit_container` | Commit container to image | write | no | no | no | no |
 | `set_container_auto_update` | Set container auto-update | write | no | no | no | yes |
-| `exec_in_container` | Exec in container | write | no | no | no | no |
 | `kill_container` | Kill container | destructive | yes | no | yes | no |
 | `remove_container` | Remove container | destructive | yes | no | yes | yes |
 | `redeploy_container` | Redeploy container | destructive | yes | no | yes | no |
@@ -134,9 +132,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `read_volume_file` | Read volume file | read | no | yes | no | yes |
 | `create_volume` | Create volume | write | no | no | no | no |
 | `create_volume_backup` | Create volume backup | write | no | no | no | no |
-| `create_volume_directory` | Create volume directory | write | no | no | no | no |
-| `upload_to_volume` | Upload to volume | write | no | no | no | no |
-| `delete_volume_file` | Delete volume file | destructive | yes | no | yes | yes |
 | `delete_volume_backup` | Delete volume backup | destructive | yes | no | yes | yes |
 | `restore_volume_backup` | Restore volume backup | destructive | yes | no | yes | no |
 | `remove_volume` | Remove volume | destructive | yes | no | yes | yes |
@@ -150,7 +145,6 @@ once or store a compose file. A tool with a `dry_run` argument only reports whil
 | `list_webhooks` | List webhooks | read | no | yes | no | yes |
 | `create_webhook` | Create webhook | write | no | no | no | no |
 | `update_webhook` | Update webhook | write | no | no | no | yes |
-| `trigger_webhook` | Trigger webhook | write | no | no | no | no |
 | `delete_webhook` | Delete webhook | destructive | yes | no | yes | yes |
 | `read_audit_log` | Read audit log | read | no | yes | no | yes |
 | `get_operation_status` | Check confirmation token | read | no | yes | no | yes |

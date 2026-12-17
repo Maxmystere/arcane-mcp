@@ -32,12 +32,7 @@ STUB = "stub that only fails; Phase 6 removes the tool"
 REWORK = "the request is known drift (KNOWN_DRIFT); Phase 6 rewrites the tool and its arguments"
 #: ``tool -> (parameters without a description, why)``.  Must shrink to nothing in Phase 6.
 UNDESCRIBED: dict[str, tuple[set[str], str]] = {
-    "create_volume_directory": ({"name", "path"}, STUB),
-    "delete_volume_file": ({"name", "path"}, STUB),
-    "upload_to_volume": ({"name", "path", "content"}, STUB),
-    "exec_in_container": ({"command"}, STUB),
     "get_container_logs": ({"tail"}, STUB),
-    "trigger_webhook": ({"token", "action"}, STUB),
     "build_image": ({"dockerfile_content", "tag"}, REWORK),
     "create_network": ({"name", "driver"}, REWORK),
     "pull_image": ({"repository", "tag"}, REWORK),
@@ -127,7 +122,7 @@ def test_total_schema_size_per_tool_set() -> None:
     sizes = schema_sizes(build_full_server())
     measured = {name: sum(sizes[tool] for tool in tools) for name, tools in tool_sets().items()}
     counts = {name: len(tools) for name, tools in tool_sets().items()}
-    assert counts == {"full": 129, "readonly": 59, "core": 24, "hermes": 30}, counts
+    assert counts == {"full": 123, "readonly": 58, "core": 24, "hermes": 30}, counts
     for name, total in measured.items():
         assert total <= MAX_SCHEMA[name], f"{name}: {total} chars (ceiling {MAX_SCHEMA[name]}); all: {measured}"
         assert total >= MAX_SCHEMA[name] * 0.9, f"{name}: {total} chars - lower the ceiling ({MAX_SCHEMA[name]}) to keep it meaningful"

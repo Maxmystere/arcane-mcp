@@ -1,9 +1,13 @@
 """Webhook CRUD tools.
 
-v3 removed the inbound ``/api/webhooks/trigger/{token}`` endpoint entirely (only
-``/agents/{id}/webhooks`` CRUD remains in the spec), so :func:`trigger_webhook`
-returns an explanatory notice and issues no request. ``PATCH /webhooks/{id}`` is
-the update verb; the created token is returned once, at creation time.
+There is no tool that triggers a hook.  ``POST /api/webhooks/trigger/{token}``
+still exists in v3.1.1 as a hidden route outside the published spec
+(``backend/internal/webhook/module.go``, ``Hidden: true``) and is authenticated
+by the hook's token alone — a tool for it would take that credential as a
+model-supplied argument.  What a hook does is available directly
+(``redeploy_project``, ``update_container``, ``run_updater``).
+``PATCH /webhooks/{id}`` is the update verb; the created token is returned
+once, at creation time.
 
 ``GET /agents/{id}/webhooks`` takes no query parameters and is not paginated
 (``ListWebhooks`` in ``backend/internal/webhook/handler.go`` returns every row),
@@ -30,7 +34,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..audit import is_secret_key
-from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
+from ..client import DEFAULT_ENV_ID, agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Start, clip, fetch_list, nested, pick
 from ..safety import preview_wanted, propose_operation, tool, unmasked
 
@@ -79,15 +83,6 @@ def _describe(hook: dict[str, Any]) -> str:
 
 
 def register(mcp: FastMCP) -> None:
-    @tool(mcp)
-    async def trigger_webhook(token: str, action: str) -> Any:
-        """Trigger an Arcane inbound webhook by token (removed in Arcane v3)."""
-        raise ToolFailure(
-            "Webhook trigger endpoints were removed in Arcane v3.0.0; this tool cannot trigger anything.",
-            hint="No request was sent; do not retry. create_webhook returns a hook's token once (its trigger URL is served by "
-            "the Arcane UI, not this API); update_webhook(webhook_id, enabled=...) pauses or resumes a hook.",
-        )
-
     @tool(mcp)
     async def list_webhooks(
         env_id: str = DEFAULT_ENV_ID,
