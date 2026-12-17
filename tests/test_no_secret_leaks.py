@@ -7,7 +7,7 @@ Two sources of secrets, both planted here with recognisable values:
   secret-looking field, every ``env`` list, every label map and every compose /
   ``.env`` / file text carries a planted credential.
 * **Tool arguments.**  Every argument whose name looks like a credential
-  (``password``, ``agent_token``, ``access_token`` ...) is a planted value, and
+  (``password``, ``token`` ...) is a planted value, and
   compose content and container env arguments contain one.
 
 Every registered tool is then driven with its default view (``reveal_secrets``
