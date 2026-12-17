@@ -153,7 +153,9 @@ def test_the_api_key_is_attached_in_one_place() -> None:
 
     source = {path.name: path.read_text(encoding="utf-8") for path in SRC.rglob("*.py")}
     assert [name for name, text in source.items() if "X-Api-Key" in text.replace('"X-Api-Key",', "")] == ["client.py"]
-    assert [name for name, text in source.items() if 'environ.get("ARCANE_API_KEY")' in text] == ["client.py"]
+    # The key is read through secretfile.read_secret (ARCANE_API_KEY or ARCANE_API_KEY_FILE), named in client.py only.
+    assert [name for name, text in source.items() if '"ARCANE_API_KEY' in text] == ["client.py"]
+    assert not [name for name, text in source.items() if 'environ.get("ARCANE_API_KEY")' in text]
     assert not [name for name, text in source.items() if "X-Arcane-Agent-Token" in text or "AGENT_TOKEN" in text]
 
 

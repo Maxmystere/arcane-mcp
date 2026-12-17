@@ -38,6 +38,10 @@ Two environment variables, and that is the whole config:
 | `ARCANE_BASE_URL` | Your Arcane instance, e.g. `https://arcane.example.com:3552` |
 | `ARCANE_API_KEY` | API key from Arcane → Settings → API Keys |
 
+`ARCANE_API_KEY_FILE` may name a file that holds the key instead (a Docker / Kubernetes secret;
+surrounding whitespace is stripped). Set one of the two, not both: the server refuses to start when
+both are set or the file cannot be read. The file is read once, when the first request is sent.
+
 Optional: `ARCANE_MCP_TOOLSET` and the variables around it choose which tools the server offers
 (default: the 26 `core` tools) — see [Tool sets](#tool-sets).
 

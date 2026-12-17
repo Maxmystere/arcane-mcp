@@ -8,7 +8,9 @@ from fastmcp import FastMCP
 
 from arcane_mcp import toolsets
 from arcane_mcp.budget import install_response_budget
+from arcane_mcp.client import check_api_key_config
 from arcane_mcp.safety import ConfigurationError, confirm_mode, registered_tools, serve_only
+from arcane_mcp.secretfile import SecretError
 from arcane_mcp.tools import (
     activities,
     containers,
@@ -58,6 +60,10 @@ def build_server() -> FastMCP:
     lists raises, so a typo cannot silently select a weaker mode or more tools.
     """
     mode = confirm_mode()
+    try:
+        check_api_key_config()  # a key file that is named but unreadable, or a key given twice
+    except SecretError as exc:
+        raise ConfigurationError(str(exc)) from None
     selection = toolsets.resolve(mode=mode)
 
     server = FastMCP(SERVER_NAME)

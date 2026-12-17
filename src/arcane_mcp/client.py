@@ -32,6 +32,7 @@ from fastmcp.exceptions import ToolError
 
 from .audit import redact_inline, redact_text, remember_sent_secrets
 from .budget import fit_error_text, fit_to_budget
+from .secretfile import SecretError, read_secret
 
 logger = logging.getLogger(__name__)
 
@@ -41,15 +42,35 @@ _P = ParamSpec("_P")
 
 _client: httpx.AsyncClient | None = None
 
+#: The API key: this variable holds it, or ``ARCANE_API_KEY_FILE`` names a file that does.
+API_KEY_VAR = "ARCANE_API_KEY"
+
+
+class NotConfiguredError(RuntimeError):
+    """``ARCANE_BASE_URL`` / ``ARCANE_API_KEY`` (or ``ARCANE_API_KEY_FILE``) are missing or unusable; no request can be sent."""
+
+
+def check_api_key_config() -> None:
+    """Raise :class:`SecretError` for an API key configuration that can never work (``arcane_mcp.server`` calls it at start).
+
+    A missing key is not an error here — that is reported by the first tool
+    call, as before — but a key file that is named and cannot be read, or a key
+    given twice, stops the server instead of failing every call later.
+    """
+    read_secret(API_KEY_VAR)
+
 
 def get_client() -> httpx.AsyncClient | None:
     """Return a lazily-created AsyncClient for Arcane API, or None if not configured."""
     global _client
     if _client is None:
         base = os.environ.get("ARCANE_BASE_URL")
-        key = os.environ.get("ARCANE_API_KEY")
+        try:
+            key = read_secret(API_KEY_VAR)  # ARCANE_API_KEY, or the file ARCANE_API_KEY_FILE names
+        except SecretError as exc:
+            raise NotConfiguredError(f"The Arcane client is not configured: {exc}") from None
         if not base or not key:
-            logger.warning("Arcane client not configured: ARCANE_BASE_URL or ARCANE_API_KEY missing")
+            logger.warning("Arcane client not configured: ARCANE_BASE_URL or ARCANE_API_KEY / ARCANE_API_KEY_FILE missing")
             return None
         # httpx defaults to 5 s for every phase, which is fine for a LAN and
         # lethal over the internet: a docker pull or image build that goes quiet
@@ -63,10 +84,6 @@ def get_client() -> httpx.AsyncClient | None:
         )
         logger.info("Arcane client created for %s", base)
     return _client
-
-
-class NotConfiguredError(RuntimeError):
-    """``ARCANE_BASE_URL`` / ``ARCANE_API_KEY`` are missing; no request can be sent."""
 
 
 def require_client() -> httpx.AsyncClient:
