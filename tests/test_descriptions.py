@@ -7,7 +7,7 @@ them (brief Phase 5.6 / HERMES item 4):
   characters, without markup or "NOTE:" paragraphs;
 * every parameter except ``env_id`` has a description of at most
   :data:`MAX_PARAMETER_DESCRIPTION` characters — except the parameters in
-  :data:`UNDESCRIBED`, which belong to tools Phase 6 removes or rewrites;
+  :data:`UNDESCRIBED`, which belong to tools Phase 6 rewrites;
 * the size of all definitions together has a ceiling per tool set
   (:data:`MAX_SCHEMA`), so growth is a decision.  ``NOTES.md`` records the
   measured values.
@@ -28,7 +28,6 @@ from tests.test_spec_routes import TOOL_SCHEMAS
 MAX_DESCRIPTION = MAX_LIST_DESCRIPTION
 DESCRIPTIONS = build_tool_descriptions()
 
-STUB = "stub that only fails; Phase 6 removes the tool"
 REWORK = "the request is known drift (KNOWN_DRIFT); Phase 6 rewrites the tool and its arguments"
 #: ``tool -> (parameters without a description, why)``.  Must shrink to nothing in Phase 6.
 UNDESCRIBED: dict[str, tuple[set[str], str]] = {
@@ -113,8 +112,9 @@ def tool_sets() -> dict[str, list[str]]:
 
 
 #: Ceiling per tool set: characters of compact JSON of ``{name, description, inputSchema}`` of all its tools.
-#: Measured after Phase 5 (before: with ``agent_token`` on 120 tools): see NOTES.md.
-MAX_SCHEMA = {"full": 71_000, "readonly": 40_000, "core": 19_000, "hermes": 24_500}
+#: Measured after Phase 5 (before: with ``agent_token`` on 120 tools) and again after Phase 6 part A (six stubs
+#: removed, ``get_container_logs`` real): see NOTES.md.
+MAX_SCHEMA = {"full": 69_000, "readonly": 40_000, "core": 19_000, "hermes": 24_500}
 
 
 def test_total_schema_size_per_tool_set() -> None:
