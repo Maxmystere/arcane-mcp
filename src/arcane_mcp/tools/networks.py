@@ -146,6 +146,9 @@ def _network_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+NetworkRef = Annotated[str, Field(description="Network name or ID (full or short).")]
+
+
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def list_networks(
@@ -185,7 +188,7 @@ def register(mcp: FastMCP) -> None:
         return await api_request("POST", agent_path(env_id, "networks"), json=payload)
 
     @tool(mcp)
-    async def inspect_network(network_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def inspect_network(network_id: NetworkRef, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Inspect a specific network."""
         return await api_request("GET", agent_path(env_id, "networks", network_id))
 
@@ -214,7 +217,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def connect_container_to_network(
-        network_id: str,
+        network_id: NetworkRef,
         container: Annotated[str, Field(description="Container name or ID (full or short).")],
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
@@ -224,7 +227,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def disconnect_container_from_network(
-        network_id: str,
+        network_id: NetworkRef,
         container: Annotated[str, Field(description="Container name or ID (full or short).")],
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
@@ -239,10 +242,7 @@ def register(mcp: FastMCP) -> None:
             bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
         ] = True,
     ) -> Any:
-        """Remove networks no container uses; by default a dry run that lists them. Docker's built-in networks always stay.
-
-        The executed prune returns deleted_count and the names.
-        """
+        """Remove networks no container uses; by default a dry run that lists them. Docker's built-in networks always stay."""
         agent_path(env_id, "networks", "prune")  # a bad env_id is refused here, before anything is fetched or proposed
         if dry_run:
             preview = await _prune_preview(env_id)

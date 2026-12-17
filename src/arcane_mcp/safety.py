@@ -1107,8 +1107,8 @@ REDACTED_NOTE = (
 RevealSecrets = Annotated[
     bool,
     Field(
-        description="true: return secret-looking values (names containing token, password, secret, key, credential ...) "
-        "instead of [redacted]. Only when the user needs them; the call is written to the audit log."
+        description="true: return secret-looking values instead of [redacted]. Only when the user needs them; "
+        "the call is written to the audit log."
     ),
 ]
 

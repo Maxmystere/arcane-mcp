@@ -94,13 +94,13 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def ignore_vulnerability(
-        image_id: str,
-        vulnerability_id: str,
-        pkg_name: str,
-        reason: str = "",
+        image_id: Annotated[str, Field(description="imageId of the finding, as list_all_vulnerabilities shows it.")],
+        vulnerability_id: Annotated[str, Field(description='The finding\'s id, e.g. "CVE-2024-1234".')],
+        pkg_name: Annotated[str, Field(description="pkgName of the finding.")],
+        reason: Annotated[str, Field(description="Why it is ignored; stored with the record.")] = "",
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
-        """Ignore one vulnerability of one image; image_id, vulnerability_id and pkg_name as list_all_vulnerabilities shows them."""
+        """Ignore one vulnerability of one image: it no longer counts in summaries and lists."""
         # v3 keys an ignore record on (imageId, vulnerabilityId, pkgName) and
         # matches the complete sha256 ID, so a short ID or repo:tag is looked
         # up first; an unknown image is an error and nothing is stored.

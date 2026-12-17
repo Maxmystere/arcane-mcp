@@ -108,7 +108,7 @@ def register(mcp: FastMCP) -> None:
     async def create_registry(
         name: Annotated[str, Field(description="Display name; stored as the registry's description.")],
         url: Annotated[str, Field(description='Registry host, e.g. "ghcr.io" or "registry.example.com:5000".')],
-        username: str = "",
+        username: Annotated[str, Field(description="Login name; empty for an anonymous registry.")] = "",
         password: Password = "",
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
@@ -132,8 +132,8 @@ def register(mcp: FastMCP) -> None:
     async def update_registry(
         registry_id: RegistryId,
         name: Annotated[str | None, Field(description="New display name (the registry's description).")] = None,
-        url: str | None = None,
-        username: str | None = None,
+        url: Annotated[str | None, Field(description="New registry host; the stored login is then sent to that host.")] = None,
+        username: Annotated[str | None, Field(description="New login name.")] = None,
         password: Annotated[
             str | None, Field(description="New password or access token. It is stored by Arcane and never returned or logged.")
         ] = None,

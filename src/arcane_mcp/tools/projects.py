@@ -306,9 +306,9 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def redeploy_project(project: Project, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Redeploy a Compose project: pull images, rebuild, recreate its containers. Asks for confirmation.
+        """Redeploy a Compose project (pull images, rebuild, recreate its containers) and return a short summary.
 
-        Returns a short summary (success, activityId, last log lines); images_pulled=false means Arcane used local images.
+        Asks for confirmation.
         """
         ref = await resolve_project(project, env_id, fresh=True, verify=True)
         return await propose_operation(
@@ -512,9 +512,9 @@ def register(mcp: FastMCP) -> None:
         env_id: str = DEFAULT_ENV_ID,
         services: Annotated[list[str] | None, Field(description="Service names to update; omit for every service.")] = None,
     ) -> Any:
-        """Apply available image updates: may REWRITE image tags in the compose file, then pulls and recreates the services.
+        """Apply available image updates, new tags included: may REWRITE image tags in the compose file, then pulls and recreates.
 
-        Asks for confirmation. Arcane's own "update" action (covers new-tag updates); update_project_images only re-pulls the current tags.
+        Asks for confirmation.
         """
         ref = await resolve_project(project, env_id, fresh=True)
         # This GET is also what verifies a UUID: an unknown project fails here, before anything is proposed.

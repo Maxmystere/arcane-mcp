@@ -88,6 +88,7 @@ def _message_line(message: Any) -> Any:
 
 
 # Event filters, shared by list_events and get_environment_events.
+ActivityId = Annotated[str, Field(description="Activity id: from list_activities, or the activityId an action returned.")]
 EventSearch = Annotated[str | None, Field(description="Substring of the title, description, resource or user name.")]
 EventSeverity = Annotated[str | None, Field(description='info, warning, error or success; comma-separated, e.g. "error,warning".')]
 EventType = Annotated[
@@ -147,7 +148,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def get_activity(
-        activity_id: str,
+        activity_id: ActivityId,
         env_id: str = DEFAULT_ENV_ID,
         tail: Annotated[int, Field(description="How many of the latest log messages to return (max 500).")] = 50,
         detail: Detail = False,
@@ -175,7 +176,7 @@ def register(mcp: FastMCP) -> None:
         return result
 
     @tool(mcp)
-    async def cancel_activity(activity_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def cancel_activity(activity_id: ActivityId, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Cancel a running background activity."""
         return await api_request(
             "POST",

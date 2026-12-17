@@ -279,6 +279,9 @@ def _unsupported_workspace_write(action: str, target: str, alternative: str) -> 
     )
 
 
+VolumeName = Annotated[str, Field(description="Volume name, as list_volumes shows it.")]
+
+
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def list_volumes(
@@ -319,12 +322,12 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def create_volume(
-        name: str,
-        driver: str = "local",
-        labels: str | None = None,
+        name: Annotated[str, Field(description="Name of the new volume.")],
+        driver: Annotated[str, Field(description="Volume driver.")] = "local",
+        labels: Annotated[str | None, Field(description='Comma-separated key=value list, e.g. "app=web,tier=db".')] = None,
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
-        """Create a new volume. ``labels`` is a comma-separated ``key=value`` list."""
+        """Create a new, empty volume."""
         body: dict[str, Any] = {"name": name, "driver": driver}
         parsed_labels = _labels_to_dict(labels)
         if parsed_labels:
@@ -332,7 +335,7 @@ def register(mcp: FastMCP) -> None:
         return await api_request("POST", agent_path(env_id, "volumes"), json=body)
 
     @tool(mcp)
-    async def inspect_volume(name: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def inspect_volume(name: VolumeName, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Inspect a volume by name."""
         return await api_request("GET", agent_path(env_id, "volumes", name))
 
@@ -372,7 +375,7 @@ def register(mcp: FastMCP) -> None:
     ) -> Any:
         """Remove unused anonymous volumes; by default a dry run that lists them and the space they hold.
 
-        Unused named volumes are never pruned (remove_volume does that). The executed prune returns deleted_count and space_reclaimed.
+        Unused named volumes are never pruned (remove_volume does that).
         """
         agent_path(env_id, "volumes", "prune")  # a bad env_id is refused here, before anything is fetched or proposed
         if dry_run:
@@ -428,7 +431,7 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def get_volume_usage(name: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def get_volume_usage(name: VolumeName, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get disk usage for a specific volume."""
         return await api_request("GET", agent_path(env_id, "volumes", name, "usage"))
 
@@ -468,8 +471,8 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def create_volume_backup(name: str, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Create a new backup of a volume. Streams progress; returns the collected log."""
+    async def create_volume_backup(name: VolumeName, env_id: str = DEFAULT_ENV_ID) -> Any:
+        """Create a new backup of a volume and return the collected progress log."""
         return await api_request("POST", agent_path(env_id, "volumes", name, "backups"), stream=True)
 
     @tool(mcp)
@@ -478,9 +481,9 @@ def register(mcp: FastMCP) -> None:
         backup_id: Annotated[str, Field(description="Backup id from list_volume_backups.")],
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
-        """Replace a volume's current contents with one of its backups. Asks for confirmation.
+        """Replace a volume's contents with one of its backups; containers using it are stopped for the restore and started again.
 
-        Arcane stops the containers that use the volume for the restore and starts them again.
+        Asks for confirmation.
         """
         endpoint = agent_path(env_id, "volumes", volume_name, "backups", backup_id)
         shown = clip(volume_name, 80)
@@ -529,7 +532,9 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def download_volume_backup(backup_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def download_volume_backup(
+        backup_id: Annotated[str, Field(description="Backup id from list_volume_backups.")], env_id: str = DEFAULT_ENV_ID
+    ) -> Any:
         """Download a volume backup."""
         return await api_request("GET", agent_path(env_id, "volumes", "backups", backup_id, "download"))
 
@@ -537,8 +542,8 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def browse_volume(
-        name: str,
-        path: str = "/",
+        name: VolumeName,
+        path: Annotated[str, Field(description="Directory inside the volume.")] = "/",
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """List files and directories at a path inside a volume (v3 workspace tree)."""
@@ -550,8 +555,8 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def read_volume_file(
-        name: str,
-        path: str,
+        name: VolumeName,
+        path: Annotated[str, Field(description="File path inside the volume, as browse_volume shows it.")],
         env_id: str = DEFAULT_ENV_ID,
         reveal_secrets: RevealSecrets = False,
     ) -> Any:

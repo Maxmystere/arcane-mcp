@@ -148,9 +148,9 @@ def register(mcp: FastMCP) -> None:
             ),
         ] = False,
     ) -> Any:
-        """Run Arcane's updater now: pull newer images and recreate every container with a pending update. Asks for confirmation.
+        """Run Arcane's updater now: pull newer images and recreate every container with a pending update.
 
-        dry_run=true returns the list of what would be updated instead.
+        Asks for confirmation.
         """
         path = agent_path(env_id, "updater", "run")
         # updater/handler.go RunUpdater: IgnoreSettingsExclusions = !automatic.  Without the

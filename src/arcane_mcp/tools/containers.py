@@ -232,10 +232,10 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def remove_container(
         container: Container,
-        force: bool = False,
+        force: Annotated[bool, Field(description="true: also remove a running container (it is killed first).")] = False,
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
-        """Remove a container; force=true also removes a running one. Asks for confirmation."""
+        """Remove a container. Asks for confirmation."""
         endpoint = agent_path(env_id, "containers", container)
         label, extra = await _shown(container, env_id)
         warning = f"Destructive: removes container {label}; everything written inside it outside its volumes is lost."
@@ -257,15 +257,11 @@ def register(mcp: FastMCP) -> None:
         image: str,
         name: str,
         env_id: str = DEFAULT_ENV_ID,
-        command: str | None = None,
+        command: Annotated[str | None, Field(description="Command line; split on whitespace ('sleep 60' becomes ['sleep', '60']).")] = None,
         env: str | None = None,
         labels: str | None = None,
     ) -> Any:
-        """Create and optionally start a container.
-
-        `command` is a string that is split into an array (``'sleep 60'`` becomes
-        ``['sleep', '60']``). For the raw array form use the JSON format for env/labels.
-        """
+        """Create a container from an image and start it (Arcane starts every container it creates)."""
         payload: dict[str, Any] = {"image": image, "name": name}
         if command:
             payload["cmd"] = command.split()
@@ -277,35 +273,23 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def exec_in_container(container: Container, command: str, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Execute a command inside a running container.
-
-        NOTE: The Arcane API does not expose a container exec endpoint.
-        Use SSH to the Docker host as a workaround.
-        """
+        """Not supported: Arcane's API has no exec endpoint (websocket only). Always fails; use SSH to the Docker host."""
         raise ToolFailure("Arcane API does not expose a container exec endpoint.", hint=_STUB_HINT)
 
     @tool(mcp)
     async def get_container_logs(container: Container, tail: int = 100, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Fetch logs from a container.
-
-        NOTE: The Arcane API only offers a log file download
-        (`/logs/download`), not a JSON log endpoint. Use SSH to the Docker host.
-        """
+        """Not supported yet: Arcane offers container logs only as a file download. Always fails; use SSH to the Docker host."""
         raise ToolFailure("Logs endpoint not available in Arcane API (only a /logs/download file).", hint=_STUB_HINT)
 
     @tool(mcp)
     async def get_container_stats(container: Container, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Get live resource usage stats for a container.
-
-        NOTE: The Arcane API does not expose a stats endpoint.
-        Use SSH to the Docker host as a workaround.
-        """
+        """Not supported: Arcane's API has no stats endpoint (websocket only). Always fails; use SSH to the Docker host."""
         raise ToolFailure("Stats endpoint not available in Arcane API.", hint=_STUB_HINT)
 
     @tool(mcp)
     async def kill_container(
         container: Container,
-        signal: str | None = None,
+        signal: Annotated[str | None, Field(description='Signal to send, e.g. "SIGTERM"; default SIGKILL.')] = None,
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Force-kill a running container (SIGKILL). Asks for confirmation."""
@@ -383,7 +367,11 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def set_container_auto_update(container: Container, enabled: bool, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def set_container_auto_update(
+        container: Container,
+        enabled: Annotated[bool, Field(description="false: Arcane's updater skips this container.")],
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
         """Enable or disable automatic updates for a container."""
         payload = {"enabled": enabled}
         return await api_request("PUT", agent_path(env_id, "containers", container, "autoupdate"), json=payload)

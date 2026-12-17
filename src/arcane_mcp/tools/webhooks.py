@@ -110,19 +110,15 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def create_webhook(
-        name: str,
-        target_type: str,
-        action_type: str,
-        target_id: str = "",
+        name: Annotated[str, Field(description="Display name of the webhook.")],
+        target_type: Annotated[str, Field(description="container, project, updater or gitops.")],
+        action_type: Annotated[str, Field(description="update, start, stop, restart, redeploy, up, down, run or sync.")],
+        target_id: Annotated[str, Field(description="ID of the container, project or sync it acts on; empty for updater.")] = "",
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Create a webhook that triggers a container, project or updater action.
 
-        ``target_type`` is ``container``, ``project``, ``updater`` or ``gitops``;
-        ``action_type`` is one of ``update``, ``start``, ``stop``, ``restart``,
-        ``redeploy``, ``up``, ``down``, ``run``, ``sync``. ``target_id`` may be
-        empty for ``updater`` webhooks. The result carries the webhook token —
-        a credential that is returned this once and never again.
+        The result carries the webhook token: a credential that is returned this once and never again.
         """
         body: dict[str, Any] = {
             "name": name,
@@ -135,8 +131,8 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def update_webhook(
-        webhook_id: str,
-        enabled: bool,
+        webhook_id: Annotated[str, Field(description="Webhook id from list_webhooks.")],
+        enabled: Annotated[bool, Field(description="false: the webhook URL stops working until it is enabled again.")],
         env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Enable or disable a webhook."""

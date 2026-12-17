@@ -315,7 +315,7 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def inspect_image(image_id: str, env_id: str = DEFAULT_ENV_ID, reveal_secrets: RevealSecrets = False) -> Any:
+    async def inspect_image(image_id: ImageRef, env_id: str = DEFAULT_ENV_ID, reveal_secrets: RevealSecrets = False) -> Any:
         """Inspect one image: tags, size, layers and config (cmd, env, labels). Secret-looking env values are redacted."""
         result = await api_request("GET", agent_path(env_id, "images", image_id))
         return secret_bearing_result(result, reveal=reveal_secrets, action="inspect_image", target=image_id, env_id=env_id)
@@ -387,31 +387,26 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def upload_image(env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Upload an image to the environment.
-
-        Note: This tool calls the upload endpoint but does NOT handle
-        multipart file uploads. Use a direct API client (curl, Postman)
-        with a multipart/form-data request for actual file uploads.
-        """
+        """Call Arcane's image upload endpoint without a file: this server cannot send the image archive itself."""
         return await api_request("POST", agent_path(env_id, "images", "upload"))
 
     @tool(mcp)
-    async def get_image_history(image_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def get_image_history(image_id: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get the build history for an image."""
         return await api_request("GET", agent_path(env_id, "images", image_id, "history"))
 
     @tool(mcp)
-    async def get_image_export(name: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def get_image_export(name: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Export an image by name (download its tar archive)."""
         return await api_request("GET", agent_path(env_id, "images", name, "export"))
 
     @tool(mcp)
-    async def get_image_attestations(name: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def get_image_attestations(name: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Get attestations for an image."""
         return await api_request("GET", agent_path(env_id, "images", name, "attestations"))
 
     @tool(mcp)
-    async def scan_image_vulnerabilities(image_id: str, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def scan_image_vulnerabilities(image_id: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:
         """Trigger a vulnerability scan on an image."""
         return await api_request(
             "POST",
@@ -466,8 +461,10 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def check_image_update(reference: str, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Check the registry for a newer version of one image (reference: repo:tag)."""
+    async def check_image_update(
+        reference: Annotated[str, Field(description='Image reference as repo:tag, e.g. "nginx:1.27".')], env_id: str = DEFAULT_ENV_ID
+    ) -> Any:
+        """Check the registry for a newer version of one image."""
         # v3 moved the image-update routes under /images/updates and renamed the
         # reference query parameter to `imageRef`.
         params = {"imageRef": reference}

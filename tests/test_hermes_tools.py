@@ -39,9 +39,9 @@ from tests.test_list_tools import LIST_TOOLS, MAX_LIST_DESCRIPTION
 from tests.test_spec_routes import TOOL_SCHEMAS
 
 #: Upper bound for the 30 tool definitions together (characters of compact
-#: JSON).  Measured: 25,873.  It is sent with every request, so growth has to
-#: be a decision, not an accident.
-MAX_TOTAL_SCHEMA = 27_000
+#: JSON).  Measured: 23,669 (25,873 while every tool still took ``agent_token``).
+#: It is sent with every request, so growth has to be a decision, not an accident.
+MAX_TOTAL_SCHEMA = 24_500
 #: No single definition may dominate: the largest is list_containers (10 filters).
 MAX_TOOL_SCHEMA = 2_400
 
