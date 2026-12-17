@@ -529,7 +529,7 @@ async def test_update_project_name_only(ops_mcp: Any, httpx_mock: Any) -> None:
 async def test_update_project_empty_payload(mcp: Any, httpx_mock: Any) -> None:
     """update_project returns warning with no update fields."""
     result = await call_tool_error(mcp, "update_project", project=P1)
-    assert result == "update_project failed: Nothing to update: pass compose_content and/or project_name."
+    assert result == "update_project failed: Nothing to update: pass compose_content, env_content and/or project_name."
     assert httpx_mock.get_requests() == []
 
 

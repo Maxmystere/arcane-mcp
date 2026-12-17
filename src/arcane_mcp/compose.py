@@ -837,3 +837,72 @@ def changes_text(diff: Mapping[str, Any]) -> str:
             return str(diff["note"])
         return "no service changes; formatting or comments only" if diff.get("diff") else "none"
     return _joined(parts)
+
+
+# ── .env files ──
+
+_ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=(.*)$")
+
+
+def env_variables(text: str) -> dict[str, str]:
+    """``{NAME: raw value}`` of a ``.env`` file: ``NAME=value`` lines, ``export`` allowed; comments and blanks skipped.
+
+    The last assignment of a name wins, as it does for compose.  Values are
+    only compared by the caller, never shown.
+    """
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = _ENV_LINE.match(line)
+        if match:
+            found[match.group(1)] = match.group(2).strip()
+    return found
+
+
+def env_diff(old_text: str | None, new_text: str) -> dict[str, Any]:
+    """What changes when a project's ``.env`` file ``old_text`` is replaced by ``new_text``.
+
+    ``{"identical", "added": [names], "removed": [names], "changed": [names],
+    "diff", "diff_lines", "diff_omitted", "secret_values_changed", "note"}`` —
+    empty parts are left out.  Only variable *names* are listed; the text diff
+    is :func:`unified_diff`, i.e. computed on the redacted files.
+    """
+    out: dict[str, Any] = {}
+    if old_text is None:
+        out["note"] = "The current .env file could not be read, so no comparison is shown."
+        return out
+    out["identical"] = old_text == new_text
+    before, after = env_variables(old_text), env_variables(new_text)
+    for key, names in (
+        ("added", [name for name in after if name not in before]),
+        ("removed", [name for name in before if name not in after]),
+        ("changed", [name for name in after if name in before and before[name] != after[name]]),
+    ):
+        if names:
+            out[key] = _bounded([_text(name) for name in sorted(names)])
+    text = unified_diff(old_text, new_text)
+    if text["diff"]:
+        out["diff"] = text["diff"]
+        out["diff_lines"] = text["lines"]
+        if text.get("omitted"):
+            out["diff_omitted"] = text["omitted"]
+    if text.get("secret_values_changed"):
+        out["secret_values_changed"] = True
+    return out
+
+
+def env_changes_text(diff: Mapping[str, Any]) -> str:
+    """:func:`env_diff` as one bounded line for the confirmation a human reads (names only)."""
+    if diff.get("identical"):
+        return "none: the new .env file is identical to the current one"
+    parts = [
+        f"{verb} {', '.join(diff[key])}"
+        for key, verb in (("added", "adds"), ("removed", "REMOVES"), ("changed", "changes"))
+        if diff.get(key)
+    ]
+    if not parts:
+        if diff.get("note"):
+            return str(diff["note"])
+        return "no variable changes; comments or order only" if diff.get("diff") else "none"
+    return _joined(parts)

@@ -664,7 +664,7 @@ _MAX_WARNING_CHARS = 600
 #: Extras that are the server's own verdict on the operation: shown first, each on its line, never displaced.
 _VERDICT_KEYS = ("risk_level", "risks", "changes", "would_remove", "reclaimable", "count")
 #: Extras whose line structure is their content (a unified diff).
-_MULTILINE_KEYS = frozenset({"diff"})
+_MULTILINE_KEYS = frozenset({"diff", "env_diff"})
 
 
 def _one_line(value: Any, limit: int) -> str:

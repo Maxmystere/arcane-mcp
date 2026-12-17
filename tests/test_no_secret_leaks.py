@@ -71,6 +71,8 @@ FILE_TEXT = (
 #: Fields that hold prose (a log line, a message): a secret can sit inside the sentence.
 PROSE_KEYS = {"message", "messages", "description", "error", "log", "logs", "output"}
 COMPOSE_ARGUMENT = f"services:\n  app:\n    image: nginx\n    environment:\n      - DB_PASSWORD={COMPOSE_SECRET}\n"
+#: A new ``.env`` file: secret names, a URL login and a quoted value of several lines.
+ENV_ARGUMENT = f'TZ=UTC\nDB_PASSWORD={COMPOSE_SECRET}\nDATABASE_URL=postgres://app:{COMPOSE_SECRET}@db/app\nTLS_KEY="{COMPOSE_SECRET}\n{COMPOSE_SECRET}"\n'
 ENV_KEYS = {"env", "Env"}
 LABEL_MAPS = {"labels", "Labels"}
 
@@ -157,6 +159,8 @@ def arguments(tool_name: str, *, detail: bool) -> dict[str, Any]:
             args[name] = ARGUMENT_SECRET
         elif name == "compose_content":
             args[name] = COMPOSE_ARGUMENT
+        elif name == "env_content":
+            args[name] = ENV_ARGUMENT
         elif name in ("env", "labels") and "string" in kinds:
             args[name] = f"API_TOKEN={ARGUMENT_SECRET}"
         elif name == "env" and "array" in kinds:

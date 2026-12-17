@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from arcane_mcp import compose
 from arcane_mcp.client import ToolFailure
 from arcane_mcp.compose import MAX_DIFF_LINES, MAX_TEXT_CHARS, changes_text, compose_diff, compose_plan, risks_text, unified_diff
 
@@ -432,3 +433,31 @@ def test_an_unreadable_current_file_still_gives_the_text_diff() -> None:
 def test_the_new_file_must_be_valid_for_a_diff() -> None:
     with pytest.raises(ToolFailure, match="not valid YAML"):
         compose_diff(STACK, "services: [broken\n")
+
+
+# ── .env files ─────────────────────────────────────────────────────────
+
+
+def test_env_variables_reads_assignments_only() -> None:
+    text = '# comment\n\nTZ=UTC\nexport PUID = 1000\n  QUOTED="a b"  \nnot an assignment\n#OFF=1\nTZ=Europe/Paris\nEMPTY=\n'
+    assert compose.env_variables(text) == {"TZ": "Europe/Paris", "PUID": "1000", "QUOTED": '"a b"', "EMPTY": ""}
+
+
+def test_env_diff_names_variables_and_never_shows_a_secret_value() -> None:
+    old = "TZ=UTC\nDB_PASSWORD=hunter2\nOLD=1\n"
+    new = "TZ=UTC\nDB_PASSWORD=correct-horse\nNEW=2\n"
+    diff = compose.env_diff(old, new)
+    assert diff["added"] == ["NEW"] and diff["removed"] == ["OLD"] and diff["changed"] == ["DB_PASSWORD"]
+    assert diff["identical"] is False and diff["secret_values_changed"] is True
+    assert "-OLD=1" in diff["diff"] and "+NEW=2" in diff["diff"]
+    assert "hunter2" not in str(diff) and "correct-horse" not in str(diff)
+    assert compose.env_changes_text(diff) == "adds NEW; REMOVES OLD; changes DB_PASSWORD"
+
+
+def test_env_diff_edge_cases() -> None:
+    assert compose.env_changes_text(compose.env_diff("A=1\n", "A=1\n")) == "none: the new .env file is identical to the current one"
+    assert compose.env_changes_text(compose.env_diff("A=1\nB=2\n", "# sorted\nB=2\nA=1\n")) == "no variable changes; comments or order only"
+    unreadable = compose.env_diff(None, "A=1\n")
+    assert unreadable == {"note": "The current .env file could not be read, so no comparison is shown."}
+    many = compose.env_diff("", "".join(f"VAR_{n:03d}=x\n" for n in range(200)))
+    assert len(compose.env_changes_text(many)) <= MAX_TEXT_CHARS and "more" in compose.env_changes_text(many)

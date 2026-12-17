@@ -17,7 +17,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
-from ..compose import changes_text, compose_diff, compose_plan, risks_text
+from ..compose import changes_text, compose_diff, compose_plan, env_changes_text, env_diff, risks_text
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested
 from ..resolve import (
     MAX_CANDIDATES,
@@ -359,16 +359,20 @@ def register(mcp: FastMCP) -> None:
         compose_content: Annotated[
             str | None, Field(description="The complete new compose file (YAML); it replaces the current one.")
         ] = None,
+        env_content: Annotated[
+            str | None, Field(description="The complete new .env file (NAME=value lines); it replaces the current one.")
+        ] = None,
         project_name: Annotated[str | None, Field(description="New project name (Arcane only renames a stopped project).")] = None,
     ) -> Any:
-        """Replace a project's compose file and/or rename it; running containers change only at the next project_up or redeploy_project.
+        """Replace a project's compose file and/or .env file, or rename it; containers change only at the next project_up.
 
-        Asks for confirmation with the risky settings and a diff against the current compose file; invalid YAML is refused.
+        Asks for confirmation with the risky settings and a diff against the current files; invalid YAML is refused.
         """
-        if compose_content is None and project_name is None:
-            raise ValueError("Nothing to update: pass compose_content and/or project_name.")
+        if compose_content is None and env_content is None and project_name is None:
+            raise ValueError("Nothing to update: pass compose_content, env_content and/or project_name.")
         # Checked and parsed before any request: a bad file raises here, so nothing is proposed, asked or sent.
         refuse_masked_content(compose_content, "compose file")
+        refuse_masked_content(env_content, ".env file")
         if project_name is not None:
             _checked_name(project_name)
         plan = compose_plan(compose_content) if compose_content is not None else None
@@ -376,20 +380,46 @@ def register(mcp: FastMCP) -> None:
         payload: dict[str, Any] = {}
         extra: dict[str, Any] = dict(_named(ref.name))
         parts: list[str] = []
+        files: list[str] = []
+        changes: list[str] = []
         if project_name is not None:
             payload["name"] = project_name
             extra["rename"] = {"from": ref.name, "to": project_name}
             parts.append(f"renames it to '{project_name}'")
+        current: dict[str, Any] | None = None
+        if compose_content is not None or env_content is not None:
+            # One read for both comparisons: the compose view carries composeContent and envContent
+            # (project/handler.go GetProjectCompose: IncludeComposeContent, IncludeEnvState).
+            body, failure = await try_api_request("GET", agent_path(env_id, "projects", ref.id, "compose"))
+            current = _record(body) if failure is None else None
         if compose_content is not None and plan is not None:
             payload["composeContent"] = compose_content
-            body, failure = await try_api_request("GET", agent_path(env_id, "projects", ref.id, "compose"))
-            current = _record(body).get("composeContent") if failure is None else None
-            diff = compose_diff(current if isinstance(current, str) else None, compose_content)
-            extra.update({"risk_level": plan["risk_level"], "risks": risks_text(plan), "changes": changes_text(diff)})
+            was = current.get("composeContent") if current is not None else None
+            diff = compose_diff(was if isinstance(was, str) else None, compose_content)
+            changes.append(changes_text(diff))
+            extra.update({"risk_level": plan["risk_level"], "risks": risks_text(plan)})
             extra["plan"] = {"changes": {key: value for key, value in diff.items() if key != "diff"}, **plan}
             if diff.get("diff"):
                 extra["diff"] = diff["diff"]
-            parts.insert(0, "OVERWRITES its compose file (the current file is not kept)")
+            files.append("compose file")
+        if env_content is not None:
+            # PATCH applies only the submitted fields (handler.go UpdateProject: SubmittedFields), so
+            # envContent alone leaves the compose file as it is, and the other way round.
+            payload["envContent"] = env_content
+            # No .env file is an empty one: the field is omitted from the answer then.
+            env_was = (current.get("envContent") or "") if current is not None else None
+            env_changes = env_diff(env_was if isinstance(env_was, str) else None, env_content)
+            changes.append(".env: " + env_changes_text(env_changes))
+            extra["env"] = {key: value for key, value in env_changes.items() if key != "diff"}
+            if env_changes.get("diff"):
+                extra["env_diff"] = env_changes["diff"]
+            files.append(".env file")
+        if changes:
+            extra["changes"] = "; ".join(changes)
+        if files:
+            parts.insert(
+                0, f"OVERWRITES its {' and its '.join(files)} (the current {'files are' if len(files) > 1 else 'file is'} not kept)"
+            )
         # project/service.go UpdateProject only writes the files; nothing is restarted.
         return await propose_operation(
             action="update_project",
@@ -399,7 +429,7 @@ def register(mcp: FastMCP) -> None:
             body=payload,
             env_id=env_id,
             warning=f"Updates project {_label(ref)}: {' and '.join(parts)}. "
-            "Running containers are not touched until the project is redeployed (project_up applies the file too)."
+            "Running containers are not touched until the project is redeployed (project_up applies the files too)."
             + (_risk_sentence(plan) if plan is not None else ""),
             extra=extra,
         )

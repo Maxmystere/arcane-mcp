@@ -452,6 +452,102 @@ async def test_update_project_shows_the_diff_against_the_current_compose_file(mc
     assert entry is not None and entry.method == "PATCH" and entry.body == {"composeContent": NEW}
 
 
+OLD_ENV = "# radarr\nTZ=UTC\nPUID=1000\nAPI_KEY=old-key-4711\nLEGACY=1\n"
+NEW_ENV = "# radarr\nTZ=Europe/Paris\nPUID=1000\nAPI_KEY=new-key-0815\nexport UMASK=002\n"
+
+
+@pytest.mark.asyncio
+async def test_update_project_replaces_the_env_file_and_shows_what_changes_without_secret_values(mcp: Any, httpx_mock: Any) -> None:
+    """``envContent`` is a field of the PATCH body; the proposal names the variables and shows a redacted diff."""
+    ops = register_operations(mcp)
+    by_name(httpx_mock)
+    current = {"id": P1, "composeContent": OLD, "envContent": OLD_ENV}
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", json={"success": True, "data": current})
+    httpx_mock.add_response(method="PATCH", json={"success": True, "data": {"id": P1, "name": "radarr"}})
+
+    proposal = await call_tool(ops, "update_project", project="radarr", env_content=NEW_ENV)
+    assert proposal["changes"] == ".env: adds UMASK; REMOVES LEGACY; changes API_KEY, TZ"
+    assert proposal["env"] == {
+        "identical": False,
+        "added": ["UMASK"],
+        "removed": ["LEGACY"],
+        "changed": ["API_KEY", "TZ"],
+        "diff_lines": proposal["env"]["diff_lines"],
+        "secret_values_changed": True,  # API_KEY: its line is in the diff as "[redacted]" on both sides, i.e. not at all
+    }
+    assert "-TZ=UTC" in proposal["env_diff"] and "+TZ=Europe/Paris" in proposal["env_diff"] and "+export UMASK=002" in proposal["env_diff"]
+    assert "old-key-4711" not in json.dumps(proposal) and "new-key-0815" not in json.dumps(proposal)
+    assert f"Updates project 'radarr' ({P1}): OVERWRITES its .env file (the current file is not kept)" in proposal["warning"]
+    assert "risk_level" not in proposal and "plan" not in proposal  # no compose file was sent, so none was judged
+    assert writes(httpx_mock) == []
+
+    await call_tool(ops, "confirm_operation", token=proposal["confirmation_token"])
+    (patch,) = [request for request in httpx_mock.get_requests() if request.method == "PATCH"]
+    assert json.loads(patch.content) == {"envContent": NEW_ENV}  # only the submitted field: the compose file is left alone
+    schema = load_spec().request_body_schema("PATCH", "/agents/{id}/projects/{projectId}")
+    assert schema is not None and not schema["properties"]["envContent"].get("readOnly")
+    assert "old-key-4711" not in json.dumps(audit_entries()) and "new-key-0815" not in json.dumps(audit_entries())
+
+
+@pytest.mark.asyncio
+async def test_update_project_with_both_files_reads_once_and_reports_both(mcp: Any, httpx_mock: Any) -> None:
+    by_name(httpx_mock)
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", json={"success": True, "data": {"id": P1, "composeContent": OLD}})
+    proposal = await call_tool(mcp, "update_project", project="radarr", compose_content=NEW, env_content="TZ=UTC\n")
+    # No envContent in the answer: the project has no .env file, so everything is new.
+    assert proposal["changes"] == "adds cache; REMOVES db; changes web (image nginx:1.25 -> nginx:1.27); .env: adds TZ"
+    assert "OVERWRITES its compose file and its .env file (the current files are not kept)" in proposal["warning"]
+    assert "diff" in proposal and proposal["env_diff"].endswith("+TZ=UTC")
+    assert [r.url.path for r in httpx_mock.get_requests()].count(f"/api/agents/0/projects/{P1}/compose") == 1
+    entry = get_token_store().peek(proposal["confirmation_token"])
+    assert entry is not None and entry.body == {"composeContent": NEW, "envContent": "TZ=UTC\n"}
+
+
+@pytest.mark.asyncio
+async def test_a_changed_secret_in_the_env_file_is_reported_but_not_shown(mcp: Any, httpx_mock: Any) -> None:
+    by_name(httpx_mock)
+    current = {"id": P1, "envContent": "DB_PASSWORD=hunter2\nTZ=UTC\n"}
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", json={"success": True, "data": current})
+    proposal = await call_tool(mcp, "update_project", project="radarr", env_content="DB_PASSWORD=correct-horse\nTZ=UTC\n")
+    assert proposal["changes"] == ".env: changes DB_PASSWORD"
+    assert proposal["env"]["secret_values_changed"] is True and "env_diff" not in proposal
+    assert "hunter2" not in json.dumps(proposal) and "correct-horse" not in json.dumps(proposal)
+
+
+@pytest.mark.asyncio
+async def test_the_user_sees_the_env_changes_before_the_file_is_replaced(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, "elicit")
+    by_name(httpx_mock)
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", json={"success": True, "data": {"id": P1, "envContent": OLD_ENV}})
+    user = User("no")
+    async with Client(build_full_server(), elicitation_handler=user) as session:
+        result = await session.call_tool("update_project", {"project": "radarr", "env_content": NEW_ENV}, raise_on_error=False)
+    assert result.data["status"] == "declined" and writes(httpx_mock) == []
+    (message,) = user.messages
+    assert "changes: .env: adds UMASK; REMOVES LEGACY; changes API_KEY, TZ" in message
+    assert "env_diff: --- current" in message and "\n-TZ=UTC\n+TZ=Europe/Paris" in message  # the diff keeps its lines
+    assert "old-key-4711" not in message and "new-key-0815" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["token", "none"])
+async def test_update_project_refuses_a_masked_env_file(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """A .env read without reveal_secrets holds ``[redacted]``; saving that copy would overwrite every secret with the placeholder."""
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, mode)
+    text = await call_tool_error(mcp, "update_project", project="radarr", env_content="TZ=UTC\nAPI_KEY=[redacted]\n")
+    assert "The .env file contains the placeholder [redacted]" in text and "reveal_secrets=true" in text
+    assert httpx_mock.get_requests() == [] and len(get_token_store()) == 0 and audit_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_update_project_env_still_proposes_when_the_current_file_cannot_be_read(mcp: Any, httpx_mock: Any) -> None:
+    by_name(httpx_mock)
+    httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", status_code=500, text="boom")
+    proposal = await call_tool(mcp, "update_project", project="radarr", env_content=NEW_ENV)
+    assert proposal["changes"] == ".env: The current .env file could not be read, so no comparison is shown."
+    assert "env_diff" not in proposal
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["token", "none"])
 async def test_update_project_refuses_invalid_yaml_before_any_request(
