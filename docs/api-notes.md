@@ -106,8 +106,8 @@ the agent hit.
 `ContainerStop(ctx, id, client.ContainerStopOptions{})` and
 `ContainerRestart(ctx, id, client.ContainerRestartOptions{})` with empty options
 (`backend/internal/container/service.go:445`, `:547`), i.e. Docker's default
-(the container's `StopTimeout`, else 10 s). → Phase 6: **remove** the `timeout`
-argument from `stop_container` / `restart_container`.
+(the container's `StopTimeout`, else 10 s). The `timeout` argument of
+`stop_container` / `restart_container` was removed in Phase 6.
 
 ### 1.4 Container create body
 
@@ -130,8 +130,9 @@ argument from `stop_container` / `restart_container`.
   fails (`backend/internal/container/service.go:1806-1811`). So "create and
   optionally start" cannot be offered; `create_container` means create + start.
 
-The current tool sends `env` and `labels` as raw strings (both 422) — see
-"Route drift" in `NOTES.md`.
+Since Phase 6 `create_container` sends `command` (split with `shlex`),
+`environment` (list) and `labels` (object); 1.x sent `env` and `labels` as raw
+strings (both 422).
 
 Container path segments accept a **name or ID**: the handlers pass the segment to
 Docker (`GetContainerByReference`, `service.go:1533`; `ContainerStop(ctx, id, …)`).
@@ -150,10 +151,15 @@ Docker (`GetContainerByReference`, `service.go:1533`; `ContainerStop(ctx, id, �
   text, demultiplexed (`backend/pkg/handlerutil/handlerutil.go:230-240`). It is a
   streamed body — not JSON, not NDJSON.
 * Permission: `containers:logs`.
-* So `get_container_logs(tail=N)` is implementable only by **tailing client-side**:
-  stream the body (`client.stream("GET", ...)`), keep the last N lines in a
-  bounded deque, and apply the response size budget. The server cannot be asked
-  for fewer bytes; for a chatty container the download can be large.
+* So `get_container_logs(tail=N)` **tails client-side** (Phase 6,
+  `arcane_mcp/logs.py`): it streams the body, keeps the last N lines in a
+  bounded deque and applies the response size budget. The server cannot be asked
+  for fewer bytes; for a chatty container the download can be large, so it is
+  stopped after `ARCANE_MCP_MAX_LOG_BYTES` (default 50 MB) and the call fails.
+* A TTY container's log is passed through raw (`DownloadLogs` skips `StdCopy`
+  when `Config.Tty`), so it can carry terminal escape sequences; the tool strips
+  them. Remote environments are served too: the route is in the agent command
+  table (`backend/pkg/agent/commands.go:37`, `container.logs.download`).
 * Live logs are websocket-only: `/api/agents/{id}/ws/containers/{containerId}/logs`
   and `/ws/projects/{projectId}/logs` (`backend/api/ws/proxy_permissions.go:16-46`;
   not in the OpenAPI spec). Same for stats (`/ws/containers/{id}/stats`) and exec
@@ -550,8 +556,11 @@ tag selection).
   that activity.
 * `POST /api/webhooks/trigger/{token}` still exists in v3.1.1 as a hidden,
   token-authenticated route (`backend/internal/webhook/module.go:40-49`,
-  `Hidden: true`), so it is not in the published spec. The `trigger_webhook`
-  stub says the route was removed; Phase 6 decides whether to implement it.
+  `Hidden: true`), so it is not in the published spec. It answers 202
+  `{success, data: {status: "accepted"}}`, 404 for an unknown token and 403 for a
+  disabled hook (`handler.go:52-76`). Phase 6 removed the `trigger_webhook` stub
+  (whose text said the route was gone) and offers no tool for it: the token is the
+  only credential of that route and would be a model-supplied argument.
 
 `PruneAllResult`:
 

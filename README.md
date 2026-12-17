@@ -4,7 +4,7 @@ An MCP server that exposes [Arcane](https://getarcane.app) Docker management cap
 
 Covers the core Docker management API: containers, images, volumes, networks, Compose projects, registries, vulnerability scanning, port mappings, webhooks, system management, updater, activities/events, and environment management.
 
-**127 tools across 14 modules.**
+**123 tools across 14 modules.**
 
 > **Requires Arcane v3.0.0 or newer** (developed against v3.1.1). The v2 API was
 > dropped in 1.0.0: v3 renamed `/api/environments` to `/api/agents`, moved resource
@@ -147,20 +147,22 @@ Portable form at the workspace root, `.mcp.json`:
 The older editor-managed `.vscode/mcp.json` with a `"servers"` key still works but is deprecated, and
 it uses a different substitution syntax (`${env:NAME}`).
 
-## Tools (127 total)
+## Tools (123 total)
 
-Seven tools have no Arcane v3 endpoint and return an explicit notice instead of calling the API:
-`exec_in_container`, `get_container_logs`, `get_container_stats`, `create_volume_directory`,
-`upload_to_volume`, `delete_volume_file`, `trigger_webhook`.
+Not available, because Arcane v3 has no REST endpoint this server can use for it: exec in a container and
+live container stats (websocket only), creating / uploading / deleting files in a volume (workspace
+manifest), triggering a webhook (the hook's token would be a tool argument). The tools that only said
+so (`exec_in_container`, `get_container_stats`, `create_volume_directory`, `upload_to_volume`,
+`delete_volume_file`, `trigger_webhook`) were removed in 2.0.
 
-### Containers (18)
-list_containers, inspect_container, create_container, start_container, stop_container, restart_container, kill_container, pause_container, unpause_container, remove_container, redeploy_container, commit_container, update_container, set_container_auto_update, exec_in_container, get_container_logs, get_container_stats, get_container_counts
+### Containers (16)
+list_containers, inspect_container, create_container, start_container, stop_container, restart_container, kill_container, pause_container, unpause_container, remove_container, redeploy_container, commit_container, update_container, set_container_auto_update, get_container_logs, get_container_counts
 
 ### Images (19)
 list_images, inspect_image, pull_image, remove_image, tag_image, prune_images, get_image_counts, build_image, search_images, upload_image, get_image_history, get_image_export, get_image_attestations, scan_image_vulnerabilities, get_image_vulnerabilities, get_vulnerability_summary, check_image_update, check_all_image_updates, get_image_update_summary
 
-### Volumes (18)
-list_volumes, create_volume, inspect_volume, remove_volume, prune_volumes, get_volume_counts, get_volume_sizes, get_volume_usage, list_volume_backups, create_volume_backup, restore_volume_backup, delete_volume_backup, download_volume_backup, browse_volume, read_volume_file, create_volume_directory, upload_to_volume, delete_volume_file
+### Volumes (15)
+list_volumes, create_volume, inspect_volume, remove_volume, prune_volumes, get_volume_counts, get_volume_sizes, get_volume_usage, list_volume_backups, create_volume_backup, restore_volume_backup, delete_volume_backup, download_volume_backup, browse_volume, read_volume_file
 
 ### Projects / Compose (17)
 list_projects, get_project, deploy_project, redeploy_project, remove_project, update_project, get_project_counts, project_down, restart_project, build_project, archive_project, unarchive_project, pull_project_images, get_project_compose, get_project_file, update_project_services, get_project_runtime
@@ -183,8 +185,8 @@ list_registries, create_registry, get_registry, update_registry, delete_registry
 ### Vulnerabilities (6)
 get_vulnerability_summary_all, list_all_vulnerabilities, ignore_vulnerability, list_ignored_vulnerabilities, unignore_vulnerability, get_scanner_status
 
-### Webhooks (5)
-trigger_webhook, list_webhooks, create_webhook, update_webhook, delete_webhook
+### Webhooks (4)
+list_webhooks, create_webhook, update_webhook, delete_webhook
 
 ### Updater (3)
 run_updater, get_updater_status, get_updater_history

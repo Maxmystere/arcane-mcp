@@ -3,7 +3,7 @@
 MCP server that exposes the [Arcane API](https://getarcane.app/api-reference) to AI agents.
 Built with **FastMCP (Python)** and managed with **UV**.
 
-**Status:** Active development. 129 tools across 14 categories (127 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints.
+**Status:** Active development. 123 tools across 14 categories (121 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints.
 
 ---
 
@@ -192,7 +192,9 @@ def register(mcp: FastMCP) -> None:
 - `tests/test_credential_arguments.py` — no credential-looking tool parameter outside `ALLOWED`; no
   request function takes a header; every request of every tool carries only the configured key.
 - `tests/test_descriptions.py` — description and parameter-description limits for all tools; the
-  parameters still undescribed (`UNDESCRIBED`: stubs and Phase 6 rewrites); schema size per tool set.
+  parameters still undescribed (`UNDESCRIBED`: the image / network tools Phase 6 rewrites); schema size per tool set.
+- `tests/test_logs.py`, `tests/test_tools/test_container_logs.py` — the line collector (any chunking, bounded memory, the
+  download limit) and `get_container_logs` (tail, search, masking, budget, a cut connection).
 - `tests/test_budget.py` — property-style check that any result shape fits the response budget.
 - `tests/test_budget_all_tools.py` — drives **every** tool against oversized answers (JSON and
   NDJSON stream): no result, proposal or confirmation may exceed the budget.
@@ -270,6 +272,11 @@ def register(mcp: FastMCP) -> None:
   Lists lose items, long strings keep head and tail, big dicts lose trailing keys
   (`"...": "N more keys omitted"`); `confirmation_token` is never cut; error texts are bounded too. The budget
   is per representation (text block and `structuredContent` each).
+- **Container logs** are one file download without parameters (`.../logs/download`: every line Docker keeps).
+  `get_container_logs` cuts the tail here: `logs.LineTail` holds the last `tail` lines (default 50, at most 1000, 8 KB a
+  line) that contain `search` while the body streams past; the result is cleaned, masked, 500 characters a line and within
+  the budget, newest lines winning. More than `ARCANE_MCP_MAX_LOG_BYTES` (default 50 MB, `0` = no limit) fails — the lines
+  read by then would be the oldest. Stats and exec are websocket-only in Arcane and have no tool.
 - **Streams:** `api_request(..., stream=True)` raises a `ToolFailure` (with the log tail; the parsed
   stream is `failure.result`) for a stream that reports an error or ends without `{"done": true}` —
   never treat "no error" as success.
@@ -315,12 +322,13 @@ src/arcane_mcp/
 ├── safety.py              # TOOLS classification table, @tool(mcp) (mask, errors, audit), confirmation modes, propose_operation, executors
 ├── audit.py               # audit log: redaction + mask_secrets (one name list), summaries, 5 MB x 3 rotation, temp-dir / stderr fallback, tail
 ├── previews.py            # the vocabulary of prune / remove previews: category(), scan(), human_size(), Docker's dangling / anonymous / predefined rules
+├── logs.py                # fetch_log_tail(): the last lines of a streamed log download — bounded memory, masked, within the budget
 ├── compose.py             # compose_plan() (services, images, ports, mounts, risks) and compose_diff() for deploy / update proposals
 ├── workflows.py           # executors run after one confirmation (update_project_images, redeploy_project) and action_summary()
 └── tools/
     ├── __init__.py
     ├── activities.py      # 7 tools: list_activities, get_activity, cancel_activity, clear_activity_history, list_events, get_environment_events, delete_event
-    ├── containers.py      # 18 tools: list, inspect, create, start, stop, restart, kill, pause, unpause, remove, redeploy, commit, update, exec, logs, stats, set_auto_update, counts
+    ├── containers.py      # 16 tools: list, inspect, create, start, stop, restart, kill, pause, unpause, remove, redeploy, commit, update, logs, set_auto_update, counts
     ├── environments.py    # 5 tools: list, get, create, update, remove
     ├── images.py          # 19 tools: list, inspect, pull, remove, tag, prune, counts, build, search, upload, history, export, attestations, scan_vulns, get_vulns (paged list), vuln_summary, check_update, check_all_updates, update_summary
     ├── networks.py        # 9 tools: list, create, inspect, remove, connect, disconnect, prune, counts, topology
@@ -330,9 +338,9 @@ src/arcane_mcp/
     ├── registries.py      # 6 tools: list, create, get, update, delete, test
     ├── system.py          # 9 tools: get_docker_info, get_docker_version, prune_system, health, check_upgrade, trigger_upgrade, start_all, start_stopped, stop_all
     ├── updater.py         # 3 tools: run, status, history
-    ├── volumes.py         # 18 tools: list, create, inspect, remove, prune, counts, sizes (list), usage, list_backups, create_backup, restore_backup, delete_backup, download_backup, browse, read_file, create_dir, upload, delete_file
+    ├── volumes.py         # 15 tools: list, create, inspect, remove, prune, counts, sizes (list), usage, list_backups, create_backup, restore_backup, delete_backup, download_backup, browse, read_file
     ├── vulnerabilities.py # 6 tools: summary_all, list_all, ignore, list_ignored, unignore, scanner_status
-    └── webhooks.py        # 5 tools: trigger, list, create, update, delete
+    └── webhooks.py        # 4 tools: list, create, update, delete
 ```
 
 ---
@@ -365,6 +373,8 @@ is no runtime branching left.
 | `agent_collection_path()` | `/api/agents` (no `env_id`) |
 | `api_path(*segments)` | `/api/seg/seg` for routes outside an environment (`events`, `registries`) |
 | `await api_request(method, path, params=, json=, files=, stream=, raw=)` | parsed response; raises on failure |
+| `await client.api_download(path, consume)` | streams a file download to `consume(chunk)`; never holds the body. Used by `logs.fetch_log_tail` only |
+| `await logs.fetch_log_tail(path, tail=, search=)` | `{lines_total, [search, lines_matched], returned, lines, ...}` — what `get_container_logs` returns |
 | `await try_api_request(method, path, ...)` | `(body, None)` or `(None, ToolFailure)` — for an optional second call |
 | `await listing.fetch_list(path, params=, limit=, start=, compact=, detail=, ...)` | `{total, returned, start, limit, has_more, items}` — what every list tool returns |
 | `await resolve.resolve_project(ref, env_id)` | `ProjectRef(id, name, matched)` for a project name or UUID; raises `ToolFailure` (candidates + hint) otherwise |
@@ -396,7 +406,7 @@ Base: `/api/agents/{env_id}` — always build routes with `agent_path()`. The fu
 
 | Resource | Endpoints (verified against `docs/arcane-openapi-v3.1.1.json` by `tests/test_spec_routes.py`) |
 |----------|-----------|
-| Containers | GET `/containers`, GET `/containers/counts`, GET `/containers/{id}`, POST `/containers`, POST `/containers/{id}?action=start\|stop\|restart\|kill\|pause\|unpause`, POST `/containers/{id}/redeploy\|commit\|update`, PUT `/containers/{id}/autoupdate`, DELETE `/containers/{id}` |
+| Containers | GET `/containers`, GET `/containers/counts`, GET `/containers/{id}`, GET `/containers/{id}/logs/download` (whole log, no parameters), POST `/containers`, POST `/containers/{id}?action=start\|stop\|restart\|kill\|pause\|unpause`, POST `/containers/{id}/redeploy\|commit\|update`, PUT `/containers/{id}/autoupdate`, DELETE `/containers/{id}` |
 | Images | GET `/images`, GET `/images/counts`, GET `/images/search`, GET `/images/{id}`, POST `/images/pull\|prune\|build\|upload`, DELETE `/images/{id}`, POST `/images/{id}/tag`, GET `/images/{id}/history\|export\|attestations\|vulnerabilities\|vulnerabilities/summary`, POST `/images/{id}/vulnerabilities/scan`, GET `/images/updates/check\|summary`, POST `/images/updates/check?action=all` |
 | Volumes | GET `/volumes`, GET `/volumes/counts\|sizes`, GET `/volumes/{name}`, GET `/volumes/{name}/usage\|workspace\|workspace/file`, POST `/volumes`, POST `/volumes/prune`, DELETE `/volumes/{name}`, GET/POST `/volumes/{name}/backups`, POST `/volumes/{name}/backups/{backupId}?action=restore`, DELETE `/volumes/backups/{backupId}`, GET `/volumes/backups/{backupId}/download` |
 | Networks | GET `/networks`, GET `/networks/counts\|topology`, GET `/networks/{id}`, POST `/networks`, POST `/networks/prune`, DELETE `/networks/{id}`, POST `/networks/{id}?action=connect\|disconnect` |
@@ -516,7 +526,9 @@ client; `tests/test_errors.py` the error texts; `tests/test_audit.py` the log.
 
 - `.env` must stay gitignored (already is)
 - Auth via `X-Api-Key` — never expose in URLs, return values, or logs
-- `exec_in_container` is high-privilege — returns API-gap notice (Arcane API doesn't expose exec). Use SSH workaround.
+- There is no exec tool (Arcane offers exec over a websocket only) and no tool that triggers a webhook (its token would be a
+  model-supplied credential). Do not add a tool that can only answer "not supported": `tests/test_spec_routes.py`
+  (`REMOVED_STUBS`, `NO_REQUEST_TOOLS`) fails when a tool other than the three local helpers sends no request.
 - `ARCANE_API_KEY` is a secret; treat it like a password
 
 ---

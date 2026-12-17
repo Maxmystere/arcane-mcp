@@ -104,17 +104,19 @@ The updateInfo in `list_containers` and `list_projects` shows exactly what needs
 **Scenario:** A container shows "unhealthy" or keeps restarting.
 
 ```text
-get_container_logs(container_id="...", tail=200)
-→ see recent errors
+inspect_container(container="web")
+→ state, exit code, restart count, health
 
-get_container_stats(container_id="...")
-→ check CPU/memory pressure
+get_container_logs(container="web", tail=100)
+→ the last lines; add search="error" to see only matching ones
 
-exec_in_container(container_id="...", command="curl localhost:8080/health")
-→ run diagnostics inside
+list_events(search="web")
+→ what Arcane and Docker recorded around the failure
 ```
 
-**Tools used:** `get_container_logs` → `get_container_stats` → `exec_in_container`
+**Tools used:** `inspect_container` → `get_container_logs` → `list_events`
+
+Live CPU / memory statistics and exec are websocket-only in Arcane and have no tool.
 
 ---
 
@@ -187,13 +189,14 @@ Aggregate the results to see your entire infrastructure from one conversation. N
 **Scenario:** Your CI pipeline builds a new image, then tells Arcane to update.
 
 ```text
-trigger_webhook(
-    token="arc_wh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    action="container_update"
-)
+create_webhook(name="ci-radarr", target_type="project", action_type="redeploy", target_id="<project id>")
+→ returns the hook's token once; store it as a CI secret
 ```
 
-**Tools used:** `trigger_webhook`
+The pipeline then calls Arcane itself (`POST /api/webhooks/trigger/<token>`); this server has no
+tool for that call, because the token would pass through the model.
+
+**Tools used:** `create_webhook`
 
 No API key needed — webhooks use their own URL-based tokens.
 

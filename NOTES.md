@@ -148,10 +148,10 @@ in `KNOWN_DRIFT` in `tests/test_spec_routes.py` with the same wording.
 | `search_images` | `GET /images/search?query=` | parameter is `term` | 400 "term is required" — tool is broken | 6 |
 | `pull_image` | `POST /images/pull` | sends `repository`; schema wants `imageName` (+`tag`) | 422 — tool is broken | 6 |
 | `tag_image` | `POST /images/{name}/tag` | sends `repo`; schema wants `repository` | 422 — tool is broken | 6 |
-| `commit_container` | `POST /containers/{id}/commit` | always sends `repo`; schema wants `repository` | 422 — tool is broken | 6 |
+| `commit_container` | `POST /containers/{id}/commit` | always sends `repo`; schema wants `repository` | 422 — tool is broken | 6 — **fixed** (`81fcc53`) |
 | `build_image` | `POST /images/build` | sends `tag`; schema wants `tags` (array) and requires `contextDir` | 422 — tool is broken | 6 |
 | `create_network` | `POST /networks` | always sends top-level `driver`; schema is `{name, options: {driver, ...}}` | 422 — tool is broken | 6 |
-| `create_container` | `POST /containers` | `env` and `labels` sent as strings; schema wants array / object | 422 when given (review finding 10) | 6 |
+| `create_container` | `POST /containers` | `env` and `labels` sent as strings; schema wants array / object | 422 when given (review finding 10) | 6 — **fixed** (`81fcc53`) |
 | `create_environment` | `POST /agents` | sends `accessToken` (not a field) and `apiUrl` (read-only) | 422 | 5 | — **fixed** (`2a45a1c`)
 | `update_environment` | `PATCH /agents/{id}` | same | 422 when either is given | 5 | — **fixed** (`2a45a1c`)
 | `remove_image` | `DELETE /images/{id}` | sends `force` in a JSON body; it is a query param, no body defined | `force` is ignored | 6 |
@@ -163,7 +163,7 @@ Not expressible as a spec mismatch but found on the way (not in `KNOWN_DRIFT`):
 * `prune_images` sends no body and no `dangling` query → Arcane defaults to mode
   `all` (prunes every unused image). Send `{"mode": "dangling"}` unless the caller
   asks for all. (Phase 4, with the prune previews.)
-* `stop_container` / `restart_container` `timeout`: nothing to send it to (Phase 6).
+* `stop_container` / `restart_container` `timeout`: nothing to send it to — **removed** (`7605129`).
 * `create_volume_backup` and `trigger_upgrade` parse their responses as NDJSON
   streams; those endpoints answer plain JSON. Harmless (the parser accepts a
   single document) but the "stream" label is wrong.
@@ -176,10 +176,10 @@ Tools that make no request at all (`NO_REQUEST_TOOLS`):
 |---|---|
 | `confirm_operation`, `get_operation_status`, `read_audit_log` | local safety helpers, by design |
 | `classify_tool` | local lookup; to be deleted (review finding 12) |
-| `exec_in_container`, `get_container_stats` | stubs; Arcane offers these over websocket only |
-| `get_container_logs` | stub; implementable via `/logs/download` with client-side tail (Phase 6) |
-| `trigger_webhook` | stub; trigger routes were removed in Arcane v3 |
-| `create_volume_directory`, `delete_volume_file`, `upload_to_volume` | stubs; v3 has `PATCH /volumes/{volumeName}/workspace` instead |
+| `exec_in_container`, `get_container_stats` | stubs; Arcane offers these over websocket only — **removed** (`b2aab64`) |
+| `get_container_logs` | stub; implementable via `/logs/download` with client-side tail (Phase 6) — **implemented** (`278d4d6`) |
+| `trigger_webhook` | stub; ~~trigger routes were removed in Arcane v3~~ the route exists, hidden (see Phase 6 part A) — **removed** (`b2aab64`) |
+| `create_volume_directory`, `delete_volume_file`, `upload_to_volume` | stubs; v3 has `PATCH /volumes/{volumeName}/workspace` instead — **removed** (`b2aab64`) |
 
 ### Deviations from the brief in Phase 1
 
@@ -1743,6 +1743,202 @@ descriptions cost about 1,200 net of the shorter `reveal_secrets` text.
   Huma 422 for a registry body.
 * README / CHANGELOG / SKILL.md beyond the corrected lines still describe 1.0 (Phase 8).
 
+## Phase 6, part A — containers and stubs
+
+Five code commits on top of `e08a5c1` (plus `5dd15da`, the schema ceiling, and the docs commit). Checked against `docs/arcane-openapi-v3.1.1.json`
+and the Go source at tag v3.1.1 (paths below are relative to that checkout). 123
+tools are registered (121 with `ARCANE_MCP_CONFIRM=none`); before: 129 / 127.
+
+| Commit | What |
+|---|---|
+| `7605129` | `stop_container` / `restart_container`: `timeout` removed |
+| `81fcc53` | `create_container` (command, env, labels) and `commit_container` (`repository`) send what the spec has |
+| `d000864` | a secret `NAME=value` entry a call sent is redacted by value |
+| `b2aab64` | six stub tools removed |
+| `278d4d6` | `get_container_logs` implemented on `/logs/download` |
+
+### `stop_container` / `restart_container` (review finding 9)
+
+Re-verified: `ContainerActionInput` (`backend/internal/container/handler.go:88-93`)
+has `action` and `signal` and nothing else, and the spec agrees. There is nothing to
+map `timeout` to, so the argument is removed; a call that still passes it is an
+argument error instead of a silently ignored value. `start_container` and
+`restart_container` (two of Hermes' four action tools) still send exactly one
+`POST .../containers/{id}?action=...` each; the only change for that deployment is
+that `restart_container`'s schema lost `timeout` and its audit entry no longer
+carries `"timeout": 10`.
+
+### `create_container` (review finding 10)
+
+* `command` is split with `shlex.split` and sent as `command` (the canonical
+  field; `cmd` is its alias). An unbalanced quote is refused before any request.
+* `env` is `list[str]` (`NAME=value`) or `dict[str, str]`, sent as `environment`
+  (canonical; `env` is the alias). An entry without `=` or without a name is
+  refused; the error names the variable, never the value.
+* `labels` is `dict[str, str]` or the `a=1,b=2` string, sent as an object.
+  `_labels_to_dict` moved from `volumes.py` to `listing.labels_to_dict` and is
+  shared with `create_volume`; it now refuses a pair without a key.
+* **No `start` argument** (deviation from the brief's "add `start: bool = False`
+  ... or fix the docstring"): `ContainerService.CreateContainer` always calls
+  `ContainerStart` right after `ContainerCreate` and force-removes the container
+  when the start fails (`backend/internal/container/service.go:1806-1811`); the
+  `Container` schema has no start flag. "Create without starting" cannot be
+  offered, so the description says "create and start" (it has since Phase 5) and
+  a test pins that there is no `start` property.
+* Still `write`, not gated: only image, name, command, env and labels can be
+  given — no mounts, ports, privileges or host config.
+* Both `KNOWN_DRIFT` entries are gone; the body is checked against the spec's
+  `Container` schema in `tests/test_tools/test_containers.py`.
+
+Found on the way: environment values are credentials, and only the *name* found
+them. When Arcane quotes a rejected value bare ("bad value hunter2 in
+environment") it reached the error text, the server log and the audit entry.
+`audit.remember_sent_secrets` now also remembers the value of a `NAME=value`
+string whose name looks secret (`d000864`; the regression test fails without it).
+
+### `commit_container`
+
+`ContainerCommitRequest` has `repository`, `tag`, `comment`, `author`, `changes`,
+`noPause`; the tool sent `repo`, which `additionalProperties: false` rejects. The
+argument is now `repository` and required: with an empty one Arcane commits an
+untagged image (`service.go:613-615`), which nobody asking for a snapshot wants.
+
+### `list_containers` `all`, `list_networks`
+
+Nothing left to change. `all` was removed in Phase 3 (`d8f5cbe`), and review
+finding 8 (both tools not forwarding `agent_token`) ended with `agent_token`
+itself in Phase 5. The explicit tests the brief asks for exist:
+`tests/test_tools/test_container_lists.py` (the spec has no `all`, the tool has no
+`all`, passing it is refused, every filter exists in the spec and reaches the
+query string) and `tests/test_tools/test_network_lists.py` (same for networks).
+Neither tool has a parameter that is not sent.
+
+### Stub tools (review finding 13)
+
+Seven tools sent no request and only failed (the brief says six). Six are removed
+from registration, from `safety.TOOLS` and from `docs/tool-classification.md`:
+`exec_in_container`, `get_container_stats`, `trigger_webhook`,
+`create_volume_directory`, `upload_to_volume`, `delete_volume_file`. The seventh,
+`get_container_logs`, is implemented. `tests/test_spec_routes.py` now asserts that
+the only tools without a request are the three local helpers
+(`confirm_operation`, `get_operation_status`, `read_audit_log`) and that none of
+the six names comes back. No other notice-only tool exists (searched the tool
+modules for "not supported" / "not available" / "notice").
+
+**Unsupported capabilities — for the README (Phase 8):**
+
+| Capability | Why there is no tool | What to use |
+|---|---|---|
+| Exec in a container | websocket only: `/api/agents/{id}/ws/containers/{containerId}/terminal` (`backend/api/ws/proxy_permissions.go`), not in the OpenAPI spec | the Arcane UI terminal, or `docker exec` on the host |
+| Live container statistics (CPU, memory) | websocket only: `.../ws/containers/{containerId}/stats` | the Arcane UI; `inspect_container` for state, restart count and limits |
+| Live / followed logs, project-level logs | websocket only (`.../ws/containers/{containerId}/logs`, `.../ws/projects/{projectId}/logs`) | `get_container_logs` per container (a snapshot of the last lines) |
+| Create a directory, upload or delete a file in a volume | v3 replaced the volume browser's write routes with `PATCH .../volumes/{volumeName}/workspace`, a multipart request with a JSON manifest and file parts; not implemented | the Arcane UI; reading works (`browse_volume`, `read_volume_file`) |
+| Trigger a webhook | `POST /api/webhooks/trigger/{token}` exists in v3.1.1 but is hidden from the spec and authenticated by the hook's token alone (`backend/internal/webhook/module.go:40-49`); a tool would take that credential as a model-supplied argument (Phase 5 rule) | call the URL from the CI system that owns the token; from the agent, the hook's action itself: `redeploy_project`, `update_container`, `run_updater` |
+| A stop / restart timeout | `POST .../containers/{id}` takes `action` and `signal` only | set `stop_grace_period` in the compose file |
+| Create a container without starting it | Arcane starts every container it creates | `create_container`, then `stop_container` |
+
+Correction to earlier notes: Phase 1 recorded `trigger_webhook` as "trigger routes
+were removed in Arcane v3", and the stub told the model so. The route was removed
+from the *spec*, not from the server (`docs/api-notes.md` §4 already said so).
+
+### `get_container_logs`
+
+Route, parameters and content type re-verified:
+`GET /api/agents/{id}/containers/{containerId}/logs/download` — operation
+`download-container-logs`, path parameters only, a 200 without a schema in the
+spec; `DownloadContainerLogs` (`handler.go:363-370`) -> `DownloadLogs`
+(`service.go:2610-2635`: stdout + stderr, `Tail: "all"`, `Timestamps: true`,
+demultiplexed unless the container has a TTY) -> `handlerutil.DownloadResponse`
+(`application/octet-stream`, no `Content-Length`). It is in the agent command
+table (`backend/pkg/agent/commands.go:37`), so remote environments are served.
+
+Design (`src/arcane_mcp/logs.py`, `client.api_download`):
+
+* **Arguments:** `container`, `tail` (default 50, lowered to 1000 at most, `< 1`
+  is an error before any request), `search` (substring, case-insensitive for
+  ASCII, no regex — a model-written regex on megabytes of log is a hazard and a
+  substring covers "error", a request id, a date prefix), `env_id`.
+* **Result:** `{container, lines_total, [search, lines_matched], returned,
+  [truncated, hint], [note], lines}`, oldest first, newest last.
+* **Never the whole body:** `api_download` hands chunks to `LineTail.feed`, which
+  holds a `deque(maxlen=tail)` of lines of at most 8 KB each (the rest of a
+  longer line is skipped). A test streams 20 MB and checks what is held.
+* **Download limit:** `ARCANE_MCP_MAX_LOG_BYTES` (default 50 000 000, `0` = no
+  limit). Beyond it the download is stopped and the call **fails**. Decision:
+  the lines read by then are the *oldest*; returning them under a tool that
+  promises the newest would mislead more than an error that says where to look.
+* **Cleaning:** terminal escape sequences and control characters are removed
+  (TTY containers), Docker's nanosecond fraction is cut from the timestamp
+  (10 characters a line), invalid UTF-8 becomes U+FFFD.
+* **Secrets:** every line goes through `mask_secrets` (URL credentials,
+  `NAME=value`, JSON pairs, flags) *before* it is shortened to 500 characters,
+  and a line cut at 8 KB loses its incomplete last word first — otherwise a URL
+  cut before its `@` would show half a password (the test for it fails when
+  that step is taken out). There is no `reveal_secrets`: a log line is not
+  something that is edited and written back, and the switch would be one more
+  credential-looking parameter. A line that is exactly `NAME=value ...` with a
+  secret name is redacted from the `=` to its end (the env-entry rule of
+  `mask_secrets`) — over-redaction accepted.
+* **Budget:** lines are taken newest first until `ARCANE_MCP_MAX_RESPONSE_CHARS`
+  minus 700 characters is used; when that drops lines the result says
+  `truncated` and how many fit. The generic budget of `@tool(mcp)` stays behind
+  it as the backstop.
+* **Failures:** a 404 quotes Arcane ("No such container"); a connection cut
+  mid-download is an error, not a short log; nothing is retried.
+* Classified `read` (GET only; `readOnlyHint: true`), in no gated path, not
+  audited. It is not one of Hermes' 30 tools.
+
+Cost on a 50 MB log of 95-byte lines (526 315 lines), collector only, measured
+once on this machine: 0.2 s without and 0.3 s with a search text. Rendering 1000
+ordinary lines: 0.05 s.
+
+### Schema size after this step (`tests/test_descriptions.py`)
+
+| Tool set | Tools | Before (Phase 5) | After |
+|---|---|---|---|
+| full | 123 (was 129) | 69,021 | 67,784 |
+| readonly | 58 (was 59) | 38,798 | 38,641 |
+| core (to be) | 24 | 18,077 | 18,286 |
+| Hermes 30 | 30 | 23,669 | 23,627 |
+
+`core` grew by the real `get_container_logs` schema (651 characters). The ceiling
+for `full` is lowered to 69,000.
+
+### The Hermes deployment — what changed for the 30 tools
+
+* `restart_container`: no `timeout` in the schema, none in the audit entry's
+  `arguments`. Request unchanged (`POST .../containers/{id}?action=restart`, no
+  body). `start_container`: unchanged.
+* The other 28: unchanged. No pinned tool was renamed, removed or given a request.
+
+### Deviations and decisions
+
+* `create_container` has no `start` argument (above).
+* `commit_container.repository` is required, although Arcane accepts none.
+* The stub count is seven, not six; six removed, one implemented.
+* `get_container_logs` fails on a log over the download limit instead of
+  returning what it has.
+* `README.md`, `SCENARIOS.md` and `.skills/arcane-mcp/SKILL.md` were corrected
+  only where they named a removed tool or a wrong count; the rewrite is Phase 8.
+
+### Not verifiable without a live Arcane
+
+* That `/logs/download` really streams (chunked, no buffering in Arcane or in a
+  reverse proxy in front of it) and how long a multi-hundred-MB log takes; the
+  timeout between chunks is `ARCANE_HTTP_TIMEOUT` (120 s).
+* The download through a remote agent's tunnel (source reading only).
+* Huma's 422 texts for a `create_container` / `commit_container` body, and that
+  `POST /containers` with `{image, name}` alone passes validation (the schema
+  lists no required fields; the handler checks name and image itself).
+
+### Open after Phase 6 part A
+
+* Part B: `KNOWN_DRIFT` / `UNDESCRIBED` still list `search_images`, `pull_image`,
+  `tag_image`, `build_image`, `create_network` (and `remove_image`'s `force`).
+* Phase 7: `get_container_logs` belongs in `core` and `readonly`.
+* Phase 8: README table of unsupported capabilities (above), `ARCANE_MCP_MAX_LOG_BYTES`
+  in the configuration table, CHANGELOG.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -2045,3 +2241,27 @@ From Phase 5:
   `client.DEFAULT_ENV_VAR`, `client.read_default_env_id`,
   `client.DefaultEnvironmentError`, `audit.remember_sent_secrets`,
   `audit.sent_secrets_scope`; `client._build_headers` is gone.
+
+From Phase 6 part A:
+
+* **Removed tools** (they could only answer "not supported"):
+  `exec_in_container`, `get_container_stats`, `trigger_webhook`,
+  `create_volume_directory`, `upload_to_volume`, `delete_volume_file`.
+  123 tools remain (121 with `ARCANE_MCP_CONFIRM=none`).
+* **`get_container_logs`** works: `(container, tail=50, search=None, env_id)`
+  returns `{container, lines_total, [search, lines_matched], returned, lines}`.
+  It was a stub that always failed; its default `tail` was 100.
+* **`stop_container` / `restart_container`**: the `timeout` argument is removed
+  (it was never sent). Passing it is an argument error.
+* **`create_container`**: `env` is a list of `NAME=value` strings or a map (was
+  a string), `labels` a map or `"a=1,b=2"` (was a raw string); `command` is
+  split like a shell does. The body carries `command` / `environment` instead
+  of `cmd` / `env`. Malformed entries are refused before the request.
+* **`commit_container`**: `repo` is renamed `repository` and is required.
+* **`create_volume`**: a label pair without a name (`"=x"`) is refused.
+* **New environment variable `ARCANE_MCP_MAX_LOG_BYTES`** (default 50000000;
+  `0` disables): the most bytes `get_container_logs` downloads.
+* **Error texts and audit entries**: the value of a secret-named `NAME=value`
+  entry the call sent is replaced by `[redacted]` wherever Arcane quotes it.
+* Python API: new `arcane_mcp.logs`, `client.api_download`,
+  `listing.labels_to_dict`, `listing.split_command`.
