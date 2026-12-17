@@ -361,3 +361,82 @@ returns a `ToolResult` with `.content` (list of content blocks; `.content[0].tex
 is the JSON text) and `.structured_content`. Exceptions raised by the tool are
 wrapped in `fastmcp.exceptions.ToolError`; an unknown or disabled tool raises
 `fastmcp.exceptions.NotFoundError`.
+
+## 8. Streamable HTTP: how FastMCP serves it, and what it does not do
+
+Verified for `ARCANE_MCP_TRANSPORT=http` (`src/arcane_mcp/transport.py`,
+`tests/test_http_transport.py`).
+
+### Entry points
+
+| Call | Where | What it does |
+|---|---|---|
+| `mcp.run(transport=None, show_banner=None, **kw)` | `fastmcp/server/mixins/transport.py:77-98` | `anyio.run(run_async)`. `transport=None` means `fastmcp.settings.transport` (`FASTMCP_TRANSPORT`, default `stdio`, `fastmcp/settings.py:257`). |
+| `run_async` | `:43-75` | `"stdio"` → `run_stdio_async`; `"http"`, `"streamable-http"` (the same thing) and `"sse"` → `run_http_async`. |
+| `run_http_async(transport, host, port, log_level, path, uvicorn_config, middleware, json_response, stateless_http)` | `:226-304` | builds `self.http_app(...)`, then `uvicorn.Server(uvicorn.Config(app, host, port, lifespan="on", timeout_graceful_shutdown=2, ...))`. Defaults: `settings.host` `127.0.0.1`, `settings.port` `8000`, `settings.streamable_http_path` `/mcp` (`settings.py:260-264`). |
+| `http_app(path, middleware, json_response, stateless_http, transport, event_store, retry_interval)` | `:307-365` | returns the Starlette application (`create_streamable_http_app` or `create_sse_app`, `fastmcp/server/http.py:269`, `:142`). **Every HTTP path goes through this method** — `run`, `run_http_async`, and the `fastmcp run` CLI (`fastmcp/cli/run.py:266` calls `server.run_async(**kwargs)`). |
+| `@mcp.custom_route(path, methods=[...])` | `:100-148` | extra Starlette routes (`/healthz`); they are appended to the application's routes and sit behind the same middleware list. |
+
+`middleware=` is a list of `starlette.middleware.Middleware`. `create_base_app`
+(`http.py:114-139`) inserts FastMCP's own `RequestContextMiddleware` at index 0
+and keeps the given order after it (auth-provider middleware first, if `auth=`
+is used), so the first entry of the list we pass runs before the MCP endpoint,
+the custom routes and Starlette's 404.
+
+### What is not there
+
+* **No Host / Origin check.** The MCP SDK has one
+  (`mcp/server/transport_security.py`: `TransportSecuritySettings`,
+  421 for a bad `Host`, 403 for a bad `Origin`), and
+  `StreamableHTTPSessionManager` takes `security_settings=`
+  (`mcp/server/streamable_http_manager.py:71`) — but FastMCP constructs the
+  manager without it (`http.py:362-368`; `grep -rn security_settings
+  fastmcp/` finds nothing), and the SDK's default is "disabled".
+* **No simple shared-secret auth.** `FastMCP(auth=...)` takes an
+  `AuthProvider` (OAuth proxies, JWT verification). The one static variant,
+  `StaticTokenVerifier` (`fastmcp/server/auth/providers/jwt.py:553`), is
+  documented as a development helper and looks the token up as a dictionary
+  key (`self.tokens.get(token)`, `:589`) — not a constant-time comparison. An
+  auth provider protects the MCP route only (`RequireAuthMiddleware` wraps
+  that one `Route`, `http.py:329-337`); custom routes stay open.
+
+So the server uses neither: `transport.HTTPGuard` is a plain ASGI middleware,
+first in the list, and `transport.GuardedFastMCP.http_app` adds it to every
+application built from the server.
+
+### Sessions, elicitation, progress
+
+Default is stateful (`settings.stateless_http` false, `settings.py:320`): the
+client gets an `Mcp-Session-Id` on `initialize`, server-to-client requests
+(elicitation) and notifications (progress) travel on the SSE stream of the
+POST that carries the tool call. Run against a real socket
+(`run_server_async` from `fastmcp/utilities/tests.py:143`, uvicorn on a free
+loopback port, FastMCP `Client(StreamableHttpTransport(url, auth=TOKEN))`):
+
+```
+update_project_images (elicit mode, handler answers "yes")
+-> 1 elicitation shown, progress (1, "pull radarr") (2, "redeploy radarr") (3, "wait radarr"), result success
+```
+
+With `FASTMCP_STATELESS_HTTP=true` the same call cannot ask anybody (no
+session carries the client's capabilities): `propose_operation` takes its
+existing fallback and answers `confirmation_required` with the note "The MCP
+client does not support elicitation ..." — nothing runs unasked, and the token
+store is in this process, so `confirm_operation` still works. Progress
+notifications are dropped in that mode.
+
+### Testing in-process
+
+`httpx.ASGITransport(app=app)` plus `async with app.lifespan(app):` (the
+lifespan starts the session manager; without it `/mcp` answers 500) is enough
+for everything that is one request and one response: `initialize` →
+`notifications/initialized` (202) → `tools/list`, each a POST whose answer is
+an SSE body with one `data:` line. `ASGITransport` collects the whole response
+before returning it, so a call during which the server asks the client
+something (elicitation) needs a real socket. `pytest-httpx` only patches
+`httpx.HTTPTransport` / `AsyncHTTPTransport` when a test requests the
+`httpx_mock` fixture; the transport tests do not request it.
+
+uvicorn writes its access log (`"GET /healthz HTTP/1.1" 200`, no headers) to
+**stdout**, its error log to stderr (`uvicorn/config.py:92`). In `http` mode
+stdout is not a protocol channel.

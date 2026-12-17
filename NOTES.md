@@ -2419,6 +2419,149 @@ with a traceback ending in the `ConfigurationError` line on stderr).
   `ConfigurationError` in `main()`); the import-time build keeps
   `fastmcp run src/arcane_mcp/server.py` working, which is why it raises there.
 
+## HERMES item 7 — native Streamable HTTP transport, and `ARCANE_API_KEY_FILE`
+
+Two commits (`feat(client)`: the key file; `feat(transport)`: the transport),
+then docs. stdio remains the default; nothing changes for a deployment that
+sets none of the new variables, except the two points under "Decisions".
+
+### What was built
+
+| Variable | Default | |
+|---|---|---|
+| `ARCANE_MCP_TRANSPORT` | `stdio` | `stdio` \| `http`; anything else stops the server |
+| `ARCANE_MCP_HTTP_HOST` / `_PORT` | `127.0.0.1` / `8000` | bind address; the path is always `/mcp` |
+| `ARCANE_MCP_HTTP_TOKEN` / `_TOKEN_FILE` | — | mandatory for `http`; ≥ 16 visible ASCII characters |
+| `ARCANE_MCP_HTTP_ALLOWED_HOSTS` | — | extra `host` / `host:port` values accepted as `Host` |
+| `ARCANE_API_KEY_FILE` | — | file with the Arcane API key (instead of `ARCANE_API_KEY`) |
+
+* `src/arcane_mcp/secretfile.py` — `read_secret(NAME)`: `NAME`, or the stripped
+  content of the file `NAME_FILE` names. Both set → error. A named file that
+  is missing, unreadable, empty, not UTF-8 or over 16 KiB → error; never
+  "no secret". No message contains a secret.
+* `src/arcane_mcp/transport.py` — `read_transport`, `read_http_settings`
+  (validates everything, fails closed), `HTTPGuard` (ASGI middleware),
+  `GuardedFastMCP` (FastMCP subclass: `/healthz` route, `http_app` override
+  that always puts the guard first), `run(server)`.
+* `server.py` — `build_server()` validates the transport and the key-file
+  configuration before anything is registered; the startup line ends in
+  `; transport: stdio` or `; transport: http on 127.0.0.1:8000/mcp (bearer
+  token required; allowed hosts: localhost, 127.0.0.1, [::1])`.
+
+Guard order and answers (each a fixed JSON body, nothing about the server):
+
+1. `Host`: exactly one header, parsed strictly (`host`, `host:port`, `[v6]`,
+   `[v6]:port`), must match the allowlist → otherwise **421** (the status the
+   MCP SDK's own check uses).
+2. `Origin`, if present: scheme `http` / `https` and a host on the same
+   allowlist → otherwise **403** (`null`, `file://`, other sites).
+3. `Authorization: Bearer <token>`: exactly one header; SHA-256 digests
+   compared with `hmac.compare_digest` (one comparison whatever was sent, so
+   neither content nor length shows in timing) → otherwise **401** with
+   `WWW-Authenticate: Bearer realm="arcane-mcp"` (plus
+   `error="invalid_token"` when a bearer token was presented).
+
+A token in the query string, a cookie or another header is not accepted
+(uvicorn's access log prints the request line, so a query-string token would
+be logged). WebSocket scopes are closed (1008); the server has none.
+
+### Verified in FastMCP 3.3.1 / mcp 1.27.1 (details: `docs/fastmcp-notes.md` §8)
+
+* `run(transport="http", host, port, path)` → `run_http_async` → **`http_app`**
+  → uvicorn; `"streamable-http"` is the same transport; the `fastmcp` CLI goes
+  through `run_async` and therefore through `http_app` too.
+* FastMCP does not pass the SDK's `TransportSecuritySettings` to the session
+  manager: no Host / Origin check exists unless we add one.
+* `FastMCP(auth=...)` is built for OAuth / JWT. Its static variant
+  (`StaticTokenVerifier`) is a development helper with a dictionary lookup,
+  and an auth provider wraps only the MCP route — a custom route (`/healthz`)
+  would be open. Hence one ASGI middleware in front of everything.
+* Elicitation and progress over HTTP work in the default stateful mode
+  (tested over a real loopback socket). With `FASTMCP_STATELESS_HTTP=true`
+  elicitation is impossible; the existing fallback (token flow with a note)
+  applies and nothing runs unasked. Run by hand, both modes.
+
+### Decisions
+
+* **Subclass instead of "add middleware in `main()`".** The first version of
+  the idea — pass `middleware=[guard]` to `mcp.run()` — leaves
+  `fastmcp run src/arcane_mcp/server.py --transport http` (documented in
+  AGENTS.md "Quick Commands") serving the same server with no token at all.
+  `GuardedFastMCP.http_app` closes that: any HTTP application of this server
+  has the guard, and building one without a token raises. Test:
+  `test_there_is_no_way_to_an_http_application_without_the_guard` (http,
+  streamable-http, sse).
+* **`main()` now runs `transport="stdio"` explicitly** instead of
+  `mcp.run()`: before, `FASTMCP_TRANSPORT=http` in the environment turned the
+  entrypoint into an unauthenticated HTTP server. One variable decides now.
+  (Breaking for anyone who relied on that; listed below.)
+* **Loopback names are always allowed**, `ARCANE_MCP_HTTP_ALLOWED_HOSTS` adds
+  to them rather than replacing them: the container's own health check calls
+  `127.0.0.1`, and a `Host: localhost` request cannot be produced by a
+  DNS-rebinding page (its `Host` is the attacker's name). The brief's wording
+  ("default localhost forms plus the bind host") allowed either reading.
+* **An entry without a port allows any port**; with a port, only that one.
+  No wildcards (`*`, `*.example.org`, `host:*`) — refused at start.
+* **Token rules beyond the brief:** at least 16 characters, visible ASCII, no
+  whitespace (a header value); `TOKEN` and `TOKEN_FILE` together are refused.
+  A placeholder such as `changeme` does not start a network service.
+* **`/healthz` is liveness only** (`{"status": "ok"}`), behind the token like
+  every route, and sends nothing to Arcane: the deployment filters routes in
+  front of Arcane, and a health check that fails when Arcane is down would
+  restart a healthy MCP server.
+* **No TLS, no rate limit.** uvicorn could take a certificate, but the
+  deployment has a private container network; README says to put a reverse
+  proxy in front for anything else.
+* **The key file is read once**, when the first request builds the client
+  (startup only validates it). Rotating the key means restarting the server —
+  same as with the variable.
+* **Messages for a missing API key are unchanged** (they still name
+  `ARCANE_API_KEY` only): they are model-facing error texts pinned by tests.
+
+### The Hermes deployment — what changes
+
+Nothing for the 30 tools: requests, schemas, annotations, results are the same
+on both transports. To drop mcp-proxy:
+
+```
+ARCANE_MCP_TRANSPORT=http
+ARCANE_MCP_HTTP_HOST=0.0.0.0
+ARCANE_MCP_HTTP_TOKEN_FILE=/run/secrets/<token file>      # the token mcp-proxy checked
+ARCANE_MCP_HTTP_ALLOWED_HOSTS=<the name:port Hermes uses in its URL>
+ARCANE_API_KEY_FILE=/run/secrets/<key file>               # optional, instead of ARCANE_API_KEY
+```
+
+Hermes' URL becomes `http://<name>:8000/mcp` with the same bearer token; the
+health check must send the token to `/healthz`. `read_only: true` is fine:
+the HTTP transport writes no file. uvicorn's access log goes to stdout (there
+is no stdio protocol on it in this mode), the audit log to stderr as before.
+
+### Tests
+
+`tests/test_secretfile.py` (22) and `tests/test_http_transport.py` (104, most
+of them parametrised hosts / origins / tokens / bad configurations). The guard
+tests fail when the guard is taken out of `http_app` and when the digest
+comparison is skipped (both tried). `test_credential_arguments` now pins that
+`"ARCANE_API_KEY` appears in `client.py` only and that nothing reads it with
+`environ.get`.
+
+### Not verified
+
+* Hermes v1.0.3 as the HTTP client (session handling, its reaction to 401 /
+  421, whether it sends `Origin`) — only FastMCP's own client and raw
+  JSON-RPC were used.
+* Behind a reverse proxy: which `Host` arrives depends on the proxy
+  (`proxy_set_header Host`); list that name in `ARCANE_MCP_HTTP_ALLOWED_HOSTS`.
+* IPv6 binding (`ARCANE_MCP_HTTP_HOST=::1`) is only tested up to the arguments
+  handed to `run`; no socket was opened on `::1`.
+
+### Open after this step
+
+* Phase 8: CHANGELOG, and `.skills/arcane-mcp/SKILL.md` does not mention the
+  transport.
+* A failed start is still a traceback ending in the `ConfigurationError` line
+  (see "Open after Phase 7").
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -2808,3 +2951,19 @@ From Phase 7 (tool sets):
   `TOOL_MODULES`; `server.CONFIRM_MODE` is gone; new module
   `arcane_mcp.toolsets`; `safety.ToolSpec` has `core` and `group`;
   `safety.serve_only`, `served_tools`, `registered_tools`, `TOKEN_TOOLS`.
+
+From HERMES item 7 (HTTP transport):
+
+* The entrypoint (`arcane-mcp`, `python -m arcane_mcp.server`) runs stdio
+  unless `ARCANE_MCP_TRANSPORT=http`; FastMCP's `FASTMCP_TRANSPORT` no longer
+  switches it. Serving the server over HTTP in any way
+  (`fastmcp run ... --transport http` included) requires
+  `ARCANE_MCP_HTTP_TOKEN` / `_TOKEN_FILE` and answers only to allowed `Host`
+  values.
+* `ARCANE_API_KEY` together with `ARCANE_API_KEY_FILE`, or an unreadable /
+  empty key file, stops the server at start.
+* An unknown `ARCANE_MCP_TRANSPORT` value stops the server at start.
+* New environment variables: `ARCANE_MCP_TRANSPORT`, `ARCANE_MCP_HTTP_HOST`,
+  `ARCANE_MCP_HTTP_PORT`, `ARCANE_MCP_HTTP_TOKEN`, `ARCANE_MCP_HTTP_TOKEN_FILE`,
+  `ARCANE_MCP_HTTP_ALLOWED_HOSTS`, `ARCANE_API_KEY_FILE`.
+* The startup line on stderr ends in `; transport: ...`.

@@ -44,6 +44,8 @@ both are set or the file cannot be read. The file is read once, when the first r
 
 Optional: `ARCANE_MCP_TOOLSET` and the variables around it choose which tools the server offers
 (default: the 26 `core` tools) — see [Tool sets](#tool-sets).
+`ARCANE_MCP_TRANSPORT=http` serves Streamable HTTP behind a bearer token instead of stdio — see
+[HTTP transport](#http-transport-optional).
 
 Pass them in your MCP client's config (below). A `.env` is read only when the server is launched
 from the directory containing it, so the client config is the reliable path.
@@ -196,6 +198,56 @@ confirmation but without `confirm_operation`. With `ARCANE_MCP_CONFIRM=none` the
 (`confirm_operation`, `get_operation_status`) do not exist in any tool set. In `elicit` mode,
 excluding `confirm_operation` rules out the token fallback: a client that cannot ask its user then
 gets an error instead of a token.
+
+## HTTP transport (optional)
+
+By default the server speaks MCP over stdio. `ARCANE_MCP_TRANSPORT=http` makes it a Streamable HTTP
+server instead — no stdio-to-HTTP proxy in front of it:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ARCANE_MCP_TRANSPORT` | `stdio` | `stdio` or `http`. Anything else: the server does not start. |
+| `ARCANE_MCP_HTTP_TOKEN` / `ARCANE_MCP_HTTP_TOKEN_FILE` | — | **Required** for `http`: the bearer token, or a file holding it (whitespace stripped). At least 16 visible ASCII characters, e.g. `openssl rand -hex 32`. |
+| `ARCANE_MCP_HTTP_HOST` | `127.0.0.1` | Address to bind. In a container: `0.0.0.0`. |
+| `ARCANE_MCP_HTTP_PORT` | `8000` | Port to bind. |
+| `ARCANE_MCP_HTTP_ALLOWED_HOSTS` | — | Comma-separated `host` or `host:port` values a client may send as `Host`, in addition to `localhost`, `127.0.0.1`, `[::1]` and the bind host. `host` alone allows any port. No wildcards. |
+
+The endpoint is `http://<host>:<port>/mcp`. Every request — to `/mcp`, to `/healthz`, to anything —
+must carry `Authorization: Bearer <token>`:
+
+| Request | Answer |
+|---|---|
+| `Host` not on the allowlist (DNS-rebinding protection) | `421` |
+| an `Origin` header naming a host that is not on the allowlist | `403` |
+| no token, a wrong token, another scheme | `401` with `WWW-Authenticate: Bearer realm="arcane-mcp"` |
+| `GET /healthz` with the token | `200 {"status": "ok"}` (the process answers; Arcane is not asked) |
+
+There is no unauthenticated mode and no unauthenticated health check: without a token the server
+refuses to start, also when it is launched as `fastmcp run ... --transport http`. The token is never
+logged (refusals are, with the client address). It is plain HTTP: terminate TLS in a reverse proxy,
+or keep it on a private container network. Whoever holds the token can call every registered tool,
+so combine it with [tool sets](#tool-sets) and the confirmation mode you want.
+
+```yaml
+# docker compose: the client reaches the server as http://arcane-mcp:8000/mcp
+services:
+  arcane-mcp:
+    read_only: true
+    environment:
+      ARCANE_BASE_URL: http://arcane:3552
+      ARCANE_API_KEY_FILE: /run/secrets/arcane_api_key
+      ARCANE_MCP_TRANSPORT: http
+      ARCANE_MCP_HTTP_HOST: 0.0.0.0
+      ARCANE_MCP_HTTP_TOKEN_FILE: /run/secrets/mcp_token
+      ARCANE_MCP_HTTP_ALLOWED_HOSTS: arcane-mcp:8000
+      ARCANE_MCP_AUDIT_LOG: stderr
+    secrets: [arcane_api_key, mcp_token]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/healthz', headers={'Authorization': 'Bearer ' + open(os.environ['ARCANE_MCP_HTTP_TOKEN_FILE']).read().strip()}))\""]
+```
+
+Elicitation (the default confirmation mode) and progress notifications work over HTTP as they do
+over stdio. uvicorn's access log goes to stdout, everything else to stderr.
 
 ## Tools (121 with `ARCANE_MCP_TOOLSET=full`)
 

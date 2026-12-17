@@ -26,6 +26,7 @@ uv sync                                            # Install deps
 uv run python -m arcane_mcp.server        # Run the MCP server (stdio)
 uv run fastmcp run src/arcane_mcp/server.py  # Same, via FastMCP CLI
 uv run fastmcp dev src/arcane_mcp/server.py   # Dev mode with inspector (browser UI)
+ARCANE_MCP_TRANSPORT=http ARCANE_MCP_HTTP_TOKEN=$(openssl rand -hex 32) uv run arcane-mcp   # Streamable HTTP on 127.0.0.1:8000/mcp
 uv build                                            # Build wheel
 uv publish                                          # Push to PyPI
 ```
@@ -185,6 +186,11 @@ def register(mcp: FastMCP) -> None:
   must be listed in `RETURNS_A_CREDENTIAL`. Also every tool against an Arcane that *fails* with
   credentials in its error detail and in a failing build stream: none may be in the MCP error
   text, the audit file or a log record.
+- `tests/test_http_transport.py` — the ASGI application of the real server in-process: 401 without
+  or with a wrong token on every path, 421 for a `Host` off the allowlist, 403 for a foreign
+  `Origin`, `tools/list` with the token, every startup refusal, the token in no log line; once over
+  a real loopback socket with a FastMCP client (elicitation and progress). `tests/test_secretfile.py`
+  — `NAME` / `NAME_FILE` rules and `ARCANE_API_KEY_FILE`.
 - `tests/test_toolsets.py` — golden name lists of `core` / `readonly` / `full`, include / exclude /
   read-only combinations, every fail-closed case, "not listed and not callable" through the
   in-memory client, and the Hermes list of 30 served as the only tools (26 read / 4 action).
@@ -336,6 +342,8 @@ src/arcane_mcp/
 ├── events.py              # event lists: compact items, newest-first default, client-side `since`
 ├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s); image ID lookup
 ├── safety.py              # TOOLS classification table (class, gated, core, group), @tool(mcp) (mask, errors, audit), serve_only, confirmation modes, propose_operation, executors
+├── transport.py           # ARCANE_MCP_TRANSPORT: stdio | http; HTTPGuard (Host allowlist, Origin, bearer token), GuardedFastMCP, /healthz
+├── secretfile.py          # read_secret(NAME): NAME or the file NAME_FILE names (ARCANE_API_KEY, ARCANE_MCP_HTTP_TOKEN)
 ├── toolsets.py            # ARCANE_MCP_TOOLSET / _TOOLS_INCLUDE / _TOOLS_EXCLUDE / _READ_ONLY -> the set of tool names a server registers (fails closed)
 ├── audit.py               # audit log: redaction + mask_secrets (one name list), summaries, 5 MB x 3 rotation, temp-dir / stderr fallback, tail
 ├── previews.py            # the vocabulary of prune / remove previews: category(), scan(), human_size(), Docker's dangling / anonymous / predefined rules
@@ -389,9 +397,34 @@ server (not listed, `Unknown tool` when called).
 
 ---
 
+## Transports
+
+- `ARCANE_MCP_TRANSPORT` = `stdio` (default) | `http` (Streamable HTTP on
+  `ARCANE_MCP_HTTP_HOST`:`ARCANE_MCP_HTTP_PORT`, default `127.0.0.1:8000`, path `/mcp`).
+  `server.main()` calls `transport.run(mcp)`; FastMCP's own `FASTMCP_TRANSPORT` is not consulted.
+- **No HTTP without the bearer token.** `ARCANE_MCP_HTTP_TOKEN` / `_TOKEN_FILE` is mandatory
+  (≥ 16 visible ASCII characters); `build_server()` raises without it in `http` mode, and
+  `GuardedFastMCP.http_app()` raises without it in any mode — that method is where `run`, the
+  `fastmcp` CLI and tests get the Starlette application, so there is no unguarded one.
+- `transport.HTTPGuard` (plain ASGI middleware, first after FastMCP's request-context middleware)
+  covers every path: `Host` not on the allowlist → 421; an `Origin` whose host is not on it → 403;
+  no / wrong token → 401 + `WWW-Authenticate` (SHA-256 digests, `hmac.compare_digest`). Allowlist:
+  `localhost`, `127.0.0.1`, `[::1]` (any port), the bind host unless it is a wildcard, plus
+  `ARCANE_MCP_HTTP_ALLOWED_HOSTS` (`host` or `host:port`, no wildcards).
+- A new HTTP route (`@mcp.custom_route`) is behind the guard automatically; do not add a route or
+  middleware that answers before it, and no unauthenticated health endpoint (`/healthz` needs the token).
+- The token is never logged or put into an error text (`HTTPSettings.token` has `repr=False`);
+  refusals are logged with reason, method, bounded path and client address.
+- Why not FastMCP's `auth=` or the SDK's `TransportSecuritySettings`: `docs/fastmcp-notes.md` §8.
+
+---
+
 ## Environment & Auth
 
 - `.env` holds `ARCANE_API_KEY` and `ARCANE_BASE_URL` — already in `.gitignore`
+- A secret can come from a file: `ARCANE_API_KEY_FILE`, `ARCANE_MCP_HTTP_TOKEN_FILE`
+  (`secretfile.read_secret`; stripped; both forms set, or an unusable file, stops the server at start).
+  Read a new secret through `read_secret`, never `os.environ` directly.
 - Auth via `X-Api-Key` header (NOT Bearer token), added at client construction
 - Remote agents need nothing from this server: the manager authenticates the caller by `X-Api-Key` and sets the
   agent's stored token on the proxied request itself. `X-Arcane-Agent-Token` is never sent (sent to the manager it
