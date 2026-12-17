@@ -39,8 +39,6 @@ UNDESCRIBED: dict[str, tuple[set[str], str]] = {
     "get_container_logs": ({"tail"}, STUB),
     "trigger_webhook": ({"token", "action"}, STUB),
     "build_image": ({"dockerfile_content", "tag"}, REWORK),
-    "commit_container": ({"repo", "tag"}, REWORK),
-    "create_container": ({"image", "name", "env", "labels"}, REWORK),
     "create_network": ({"name", "driver"}, REWORK),
     "pull_image": ({"repository", "tag"}, REWORK),
     "search_images": ({"query"}, REWORK),

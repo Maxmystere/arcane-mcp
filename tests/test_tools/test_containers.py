@@ -209,16 +209,115 @@ async def test_remove_container_confirmed(ops_mcp: Any, httpx_mock: Any) -> None
 # ── create_container ──────────────────────────────────────────────────
 
 
+CREATE_URL = "http://localhost:3552/api/agents/0/containers"
+
+
+async def _created_body(mcp: Any, httpx_mock: Any, **arguments: Any) -> dict[str, Any]:
+    """Call ``create_container`` and return the JSON body it sent, checked against the spec's ``Container`` schema."""
+    httpx_mock.add_response(url=CREATE_URL, method="POST", json={"success": True, "data": {"id": "new-container"}})
+    result = await call_tool(mcp, "create_container", image="nginx", name="my-nginx", **arguments)
+    assert result == {"success": True, "data": {"id": "new-container"}}
+    body: dict[str, Any] = json.loads(httpx_mock.get_requests()[0].content)
+    schema = load_spec().request_body_schema("POST", "/api/agents/0/containers")
+    assert schema is not None
+    for field, value in body.items():
+        kinds = schema["properties"][field]["type"]
+        assert ("array" in kinds) == isinstance(value, list) and (kinds == "object") == isinstance(value, dict), field
+    return body
+
+
 @pytest.mark.asyncio
 async def test_create_container(mcp: Any, httpx_mock: Any) -> None:
-    """create_container posts with image and name."""
-    httpx_mock.add_response(
-        url="http://localhost:3552/api/agents/0/containers",
-        method="POST",
-        json={"id": "new-container"},
-    )
-    result = await call_tool(mcp, "create_container", image="nginx", name="my-nginx")
-    assert result == {"id": "new-container"}
+    """create_container posts image and name, and nothing it was not given."""
+    assert await _created_body(mcp, httpx_mock) == {"image": "nginx", "name": "my-nginx"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "sent"),
+    [
+        ("sleep 60", ["sleep", "60"]),
+        ("sh -c \"echo 'hello world' && sleep 5\"", ["sh", "-c", "echo 'hello world' && sleep 5"]),
+        ("python -m http.server --directory '/srv/my files'", ["python", "-m", "http.server", "--directory", "/srv/my files"]),
+    ],
+)
+async def test_create_container_splits_the_command_like_a_shell(mcp: Any, httpx_mock: Any, command: str, sent: list[str]) -> None:
+    """Review finding 10: ``command.split()`` tore quoted arguments apart (``sh -c "echo hi"`` ran ``"echo``)."""
+    body = await _created_body(mcp, httpx_mock, command=command)
+    assert body["command"] == sent
+    assert "cmd" not in body
+
+
+@pytest.mark.asyncio
+async def test_create_container_refuses_an_unbalanced_quote(mcp: Any, httpx_mock: Any) -> None:
+    error = await call_tool_error(mcp, "create_container", image="nginx", name="web", command="sh -c 'echo hi")
+    assert "cannot be split" in error and "nothing was sent" in error
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [["TZ=Europe/Paris", "OPTS=a=b c"], {"TZ": "Europe/Paris", "OPTS": "a=b c"}])
+async def test_create_container_sends_env_as_a_list_of_assignments(mcp: Any, httpx_mock: Any, env: Any) -> None:
+    """Review finding 10: ``env`` was sent as one raw string, which Arcane answers with 422."""
+    body = await _created_body(mcp, httpx_mock, env=env)
+    assert body["environment"] == ["TZ=Europe/Paris", "OPTS=a=b c"]
+    assert "env" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labels", [{"app": "web", "tier": "front end"}, "app=web, tier=front end"])
+async def test_create_container_sends_labels_as_a_map(mcp: Any, httpx_mock: Any, labels: Any) -> None:
+    """Review finding 10: ``labels`` was sent as one raw string (422); a map and the ``a=1,b=2`` form both work."""
+    body = await _created_body(mcp, httpx_mock, labels=labels)
+    assert body["labels"] == {"app": "web", "tier": "front end"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "says"),
+    [
+        ({"env": ["JUST_A_NAME"]}, "'JUST_A_NAME' has no '='"),
+        ({"env": ["=hunter2-value"]}, "no variable name"),
+        ({"labels": "=x"}, "Label without a name"),
+    ],
+)
+async def test_create_container_refuses_malformed_env_and_labels(mcp: Any, httpx_mock: Any, arguments: dict[str, Any], says: str) -> None:
+    error = await call_tool_error(mcp, "create_container", image="nginx", name="web", **arguments)
+    assert says in error and "hunter2" not in error
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_create_container_has_no_start_switch_because_arcane_always_starts(mcp: Any) -> None:
+    """The old docstring promised "optionally start"; v3.1.1 starts every container it creates (docs/api-notes.md §1.4)."""
+    tool = await mcp.get_tool("create_container")
+    assert "start" not in tool.parameters["properties"]
+    assert "starts every container" in tool.description
+    assert "start" not in load_spec().schema("Container")["properties"]
+
+
+# ── commit_container ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_commit_container_sends_repository_and_tag(mcp: Any, httpx_mock: Any) -> None:
+    """The field is ``repository``; ``repo`` (sent before) is not in ``ContainerCommitRequest`` — a 422."""
+    httpx_mock.add_response(method="POST", json={"success": True, "data": {"id": "sha256:abc"}})
+    result = await call_tool(mcp, "commit_container", container="web", repository=" web-snapshot ")
+    assert result == {"success": True, "data": {"id": "sha256:abc"}}
+    request = httpx_mock.get_requests()[0]
+    assert request.url.path == "/api/agents/0/containers/web/commit"
+    assert json.loads(request.content) == {"repository": "web-snapshot", "tag": "latest"}
+    schema = load_spec().request_body_schema("POST", "/api/agents/0/containers/web/commit")
+    assert schema is not None and {"repository", "tag"} <= set(schema["properties"]) and "repo" not in schema["properties"]
+
+
+@pytest.mark.asyncio
+async def test_commit_container_needs_a_repository(mcp: Any, httpx_mock: Any) -> None:
+    """Arcane would accept an empty repository and leave an untagged image behind."""
+    error = await call_tool_error(mcp, "commit_container", container="web", repository="  ")
+    assert "repository must not be empty" in error and "Nothing was sent" in error
+    assert httpx_mock.get_requests() == []
 
 
 # ── exec_in_container ─────────────────────────────────────────────────
@@ -353,7 +452,7 @@ CONTAINER_ID_TOOLS: dict[str, dict[str, Any]] = {
     "pause_container": {},
     "unpause_container": {},
     "redeploy_container": {},
-    "commit_container": {},
+    "commit_container": {"repository": "snap"},
     "update_container": {},
     "set_container_auto_update": {"enabled": True},
 }
@@ -421,7 +520,7 @@ async def test_start_container_keeps_action_param_separate_from_hostile_id(mcp: 
 async def test_sub_route_tool_encodes_hostile_id(mcp: Any, httpx_mock: Any) -> None:
     """The ID stays one segment when a fixed sub-route follows it."""
     httpx_mock.add_response(method="POST", status_code=404, json={"detail": "container not found"})
-    await call_tool_error(mcp, "commit_container", container="up/up/projects/p1")
+    await call_tool_error(mcp, "commit_container", container="up/up/projects/p1", repository="snap")
     request = httpx_mock.get_requests()[0]
     assert request.url.raw_path == b"/api/agents/0/containers/up%2Fup%2Fprojects%2Fp1/commit"
 

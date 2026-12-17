@@ -28,7 +28,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, labels_to_dict, nested, pick, short_id, split_command
 from ..safety import RevealSecrets, preview_wanted, propose_operation, register_executor, secret_bearing_result, tool
 
 _FILTERS_HINT = "Filters: search, status, project, updates, label, standalone."
@@ -144,6 +144,23 @@ async def _run_redeploy_container(args: dict[str, Any]) -> dict[str, Any]:
 
 register_executor(REDEPLOY_CONTAINER, _run_redeploy_container)
 
+
+def _environment(env: list[str] | dict[str, str] | None) -> list[str]:
+    """Arcane's ``environment``: a list of ``KEY=value`` strings, from that list or from a ``{KEY: value}`` map."""
+    if not env:
+        return []
+    entries = [f"{key}={value}" for key, value in env.items()] if isinstance(env, dict) else list(env)
+    for entry in entries:
+        key, separator, _ = entry.partition("=")
+        if not separator or not key.strip():
+            # The value may be a secret: name the variable, never the entry.
+            raise ToolFailure(
+                f"env entry {clip(key, 40)!r} has no '='." if not separator else "An env entry has no variable name before '='.",
+                hint="Nothing was sent. Write each variable as NAME=value.",
+            )
+    return entries
+
+
 _STUB_HINT = "No request was sent; do not retry this tool. Use SSH to the Docker host instead."
 
 
@@ -254,21 +271,28 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def create_container(
-        image: str,
-        name: str,
+        image: Annotated[str, Field(description="Image reference, e.g. nginx:1.27; pulled when it is not on the host.")],
+        name: Annotated[str, Field(description="Name of the new container.")],
         env_id: str = DEFAULT_ENV_ID,
-        command: Annotated[str | None, Field(description="Command line; split on whitespace ('sleep 60' becomes ['sleep', '60']).")] = None,
-        env: str | None = None,
-        labels: str | None = None,
+        command: Annotated[
+            str | None,
+            Field(description="Command line replacing the image's CMD; split like a shell does: quote arguments with spaces."),
+        ] = None,
+        env: Annotated[
+            list[str] | dict[str, str] | None, Field(description='Environment variables: ["KEY=value", ...] or {"KEY": "value"}.')
+        ] = None,
+        labels: Annotated[dict[str, str] | str | None, Field(description='Labels: {"key": "value"} or "a=1,b=2".')] = None,
     ) -> Any:
         """Create a container from an image and start it (Arcane starts every container it creates)."""
         payload: dict[str, Any] = {"image": image, "name": name}
-        if command:
-            payload["cmd"] = command.split()
-        if env:
-            payload["env"] = env
-        if labels:
-            payload["labels"] = labels
+        if command and command.strip():
+            payload["command"] = split_command(command)
+        environment = _environment(env)
+        if environment:
+            payload["environment"] = environment
+        label_map = labels_to_dict(labels)
+        if label_map:
+            payload["labels"] = label_map
         return await api_request("POST", agent_path(env_id, "containers"), json=payload)
 
     @tool(mcp)
@@ -343,9 +367,16 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def commit_container(container: Container, repo: str = "", tag: str = "latest", env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Commit a container's current state to a new image."""
-        payload = {"repo": repo, "tag": tag}
+    async def commit_container(
+        container: Container,
+        repository: Annotated[str, Field(description='Repository (name) of the new image, e.g. "web-snapshot".')],
+        tag: Annotated[str, Field(description="Tag of the new image.")] = "latest",
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Save a container's current filesystem as a new image; the container is paused while Docker copies it."""
+        if not repository.strip():
+            raise ToolFailure("repository must not be empty.", hint="Nothing was sent. Name the new image, e.g. repository='web-snapshot'.")
+        payload = {"repository": repository.strip(), "tag": tag.strip() or "latest"}
         return await api_request("POST", agent_path(env_id, "containers", container, "commit"), json=payload)
 
     @tool(mcp)

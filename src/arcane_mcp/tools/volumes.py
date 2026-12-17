@@ -40,7 +40,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, labels_to_dict, nested, pick, short_id
 from ..previews import (
     ESTIMATE_NOTE,
     PREVIEW_SCAN,
@@ -79,20 +79,6 @@ _WORKSPACE_WRITE_REASON = (
     "uploads, multipart `files` parts referenced by the manifest). This server does not "
     "implement that manifest yet."
 )
-
-
-def _labels_to_dict(labels: str | None) -> dict[str, str] | None:
-    """Parse ``"a=1,b=2"`` into the ``{key: value}`` map v3's Volume schema expects."""
-    if not labels:
-        return None
-    parsed: dict[str, str] = {}
-    for pair in labels.split(","):
-        pair = pair.strip()
-        if not pair:
-            continue
-        key, _, value = pair.partition("=")
-        parsed[key.strip()] = value.strip()
-    return parsed or None
 
 
 def _volume_size(item: dict[str, Any]) -> int | None:
@@ -329,7 +315,7 @@ def register(mcp: FastMCP) -> None:
     ) -> Any:
         """Create a new, empty volume."""
         body: dict[str, Any] = {"name": name, "driver": driver}
-        parsed_labels = _labels_to_dict(labels)
+        parsed_labels = labels_to_dict(labels)
         if parsed_labels:
             body["labels"] = parsed_labels
         return await api_request("POST", agent_path(env_id, "volumes"), json=body)

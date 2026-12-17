@@ -55,6 +55,8 @@ ARG_OVERRIDES: dict[str, dict[str, Any]] = {
     # `since` must parse as a timestamp and only works with the newest-first order.
     "list_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
     "get_environment_events": {"since": "2026-01-01T00:00:00Z", "sort": "timestamp", "order": "desc"},
+    # Environment variables are NAME=value entries; anything else is refused before the request.
+    "create_container": {"env": ["DUMMY_ENV=dummy-env"]},
     # The compose file is parsed before anything is proposed: it must be a compose file.
     "deploy_project": {"compose_content": "services:\n  app:\n    image: dummy-image\n"},
     "update_project": {"compose_content": "services:\n  app:\n    image: dummy-image\n"},
@@ -86,9 +88,6 @@ KNOWN_DRIFT: dict[str, dict[str, str]] = {
         "body-extra:tag": "BuildRequest has 'tags' (array), not 'tag'",
         "body-missing:contextDir": "BuildRequest requires 'contextDir'",
     },
-    "commit_container": {
-        "body-extra:repo": "ContainerCommitRequest field is 'repository'",
-    },
     "tag_image": {
         "body-extra:repo": "ImageTagRequest field is 'repository'",
         "body-missing:repository": "ImageTagRequest requires 'repository'",
@@ -99,10 +98,6 @@ KNOWN_DRIFT: dict[str, dict[str, str]] = {
     },
     "create_network": {
         "body-extra:driver": "Network create body is {name, options:{driver, ...}}; 'driver' is not a top-level field",
-    },
-    "create_container": {
-        "body-type:env": "Container.env/environment is an array of KEY=VALUE strings, not one string (review finding 10)",
-        "body-type:labels": "Container.labels is an object {key: value}, not a string (review finding 10)",
     },
 }
 

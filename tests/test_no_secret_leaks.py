@@ -159,6 +159,8 @@ def arguments(tool_name: str, *, detail: bool) -> dict[str, Any]:
             args[name] = COMPOSE_ARGUMENT
         elif name in ("env", "labels") and "string" in kinds:
             args[name] = f"API_TOKEN={ARGUMENT_SECRET}"
+        elif name == "env" and "array" in kinds:
+            args[name] = [f"API_TOKEN={ARGUMENT_SECRET}"]
     for name, value in {"reveal_secrets": False, "dry_run": False, "detail": detail}.items():
         if name in properties:
             args[name] = value

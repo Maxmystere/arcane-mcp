@@ -266,7 +266,7 @@ CONTAINER_TOOLS: dict[str, tuple[str, str, dict[str, Any]]] = {
     "restart_container": ("POST", "", {}),
     "pause_container": ("POST", "", {}),
     "unpause_container": ("POST", "", {}),
-    "commit_container": ("POST", "/commit", {"repo": "snap"}),
+    "commit_container": ("POST", "/commit", {"repository": "snap"}),
     "set_container_auto_update": ("PUT", "/autoupdate", {"enabled": True}),
 }
 ALL_CONTAINER_REF_TOOLS = [

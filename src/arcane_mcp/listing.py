@@ -33,6 +33,7 @@ API quirks handled here (``docs/api-notes.md`` §2.1):
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal
 
@@ -133,6 +134,34 @@ def nested(item: Any, *path: str) -> Any:
             return None
         current = current.get(key)
     return current
+
+
+def labels_to_dict(labels: str | Mapping[str, str] | None) -> dict[str, str] | None:
+    """The ``{key: value}`` map Arcane's create bodies expect, from a map or from ``"a=1,b=2"``.
+
+    ``None`` when there is nothing to send.  A pair without ``=`` is a label
+    with an empty value (Docker allows that); a pair without a key is refused.
+    """
+    if not labels:
+        return None
+    if isinstance(labels, str):
+        pairs = [pair.partition("=")[::2] for pair in labels.split(",") if pair.strip()]
+    else:
+        pairs = [(str(key), str(value)) for key, value in labels.items()]
+    parsed: dict[str, str] = {}
+    for key, value in pairs:
+        if not key.strip():
+            raise ValueError(f'Label without a name: "={clip(value, 40)}". Write labels as key=value.')
+        parsed[key.strip()] = value.strip() if isinstance(labels, str) else value
+    return parsed or None
+
+
+def split_command(command: str) -> list[str]:
+    """``'sh -c "echo hi"'`` -> ``["sh", "-c", "echo hi"]``: Arcane takes a command as a list of arguments."""
+    try:
+        return shlex.split(command)
+    except ValueError as exc:  # an unbalanced quote
+        raise ValueError(f"command cannot be split into arguments ({exc}); nothing was sent. Close every quote.") from exc
 
 
 def clean_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
