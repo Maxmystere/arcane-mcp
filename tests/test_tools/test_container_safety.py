@@ -262,3 +262,22 @@ async def test_descriptions_say_that_the_tool_asks(mcp: Any, tool_name: str) -> 
     tool = await mcp.get_tool(tool_name)
     assert "Asks for confirmation." in tool.description
     assert tool.annotations.destructiveHint is True and tool.annotations.readOnlyHint is False
+
+
+# ── create_container: environment values are credentials ──────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [{"DB_PASSWORD": SECRET}, [f"DB_PASSWORD={SECRET}"]], ids=["map", "list"])
+async def test_create_container_env_secret_reaches_arcane_only(
+    mcp: Any, httpx_mock: Any, caplog: pytest.LogCaptureFixture, env: Any
+) -> None:
+    """The value is sent, and it is in no error text, log line or audit entry — even when Arcane quotes it back bare."""
+    httpx_mock.add_response(method="POST", status_code=400, json={"detail": f"cannot start: bad value {SECRET} in environment"})
+    error = await call_tool_error(mcp, "create_container", image="postgres:16", name="db", env=env)
+    assert f"DB_PASSWORD={SECRET}".encode() in httpx_mock.get_requests()[0].content
+    assert "HTTP 400" in error and REDACTED in error
+    (entry,) = audit_entries("operation_result")
+    assert entry["action"] == "create_container" and entry["success"] is False
+    for text in (error, str(audit_entries()), caplog.text):
+        assert SECRET not in text

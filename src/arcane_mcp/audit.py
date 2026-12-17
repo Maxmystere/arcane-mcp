@@ -153,7 +153,8 @@ def is_secret_key(name: object) -> bool:
 MIN_SENT_SECRET = 4
 
 #: The exact values the current tool call has sent to Arcane under a secret-looking name (the
-#: ``token`` of a registry body).  Names cannot find these once a server quotes one back in a
+#: ``token`` of a registry body, the value of a ``DB_PASSWORD=...`` entry of a container's
+#: environment).  Names cannot find these once a server quotes one back in a
 #: sentence — "token hunter2 rejected" — so every text this call produces is searched for the values.
 _sent_secrets: ContextVar[tuple[str, ...]] = ContextVar("arcane_mcp_sent_secrets", default=())
 
@@ -163,9 +164,15 @@ def _secret_values(value: Any, secret: bool = False) -> list[str]:
         return [found for key, item in value.items() for found in _secret_values(item, secret or is_secret_key(key))]
     if isinstance(value, (list, tuple)):
         return [found for item in value for found in _secret_values(item, secret)]
-    if secret and isinstance(value, str) and len(value) >= MIN_SENT_SECRET and value != REDACTED:
-        return [value]
-    return []
+    if not isinstance(value, str):
+        return []
+    if not secret:
+        # An entry of a container's ``environment`` list: ``DB_PASSWORD=hunter2`` sends ``hunter2``.
+        entry = _NAMED_VALUE.match(value)
+        if entry is None or not is_secret_key(entry["name"]):
+            return []
+        value = entry["value"]
+    return [value] if len(value) >= MIN_SENT_SECRET and value != REDACTED else []
 
 
 def remember_sent_secrets(body: Any) -> None:
