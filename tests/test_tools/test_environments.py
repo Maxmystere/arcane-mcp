@@ -152,46 +152,66 @@ async def test_get_environment(mcp: Any, httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_environment(mcp: Any, httpx_mock: Any) -> None:
-    """create_environment registers a remote agent on POST /api/agents."""
-    httpx_mock.add_response(
-        url=BASE,
-        method="POST",
-        json={"id": "new-uuid", "name": "staging"},
-    )
-    result = await call_tool(
-        mcp,
-        "create_environment",
-        name="staging",
-        api_url="http://remote:3552",
-        agent_token="tok_abc",
-    )
-    assert result["name"] == "staging"
+async def test_create_environment_sends_the_fields_the_spec_has(mcp: Any, httpx_mock: Any) -> None:
+    """Regression: the tool sent ``apiUrl`` (read-only) and ``accessToken`` (not a field: 422) — taken from the model."""
+    created = {"id": "new-uuid", "name": "staging", "apiUrl": "agent://staging", "status": "pending", "enabled": True}
+    httpx_mock.add_response(url=BASE, method="POST", json={"success": True, "data": created})
+    result = await call_tool(mcp, "create_environment", name="staging")
+    assert result["data"] == created
 
     request = httpx_mock.get_requests()[0]
     assert request.url.path == "/api/agents"
-    assert json.loads(request.content) == {
-        "name": "staging",
-        "apiUrl": "http://remote:3552",
-        "accessToken": "tok_abc",
-    }
+    body = json.loads(request.content)
+    assert body == {"name": "staging", "enabled": True}
+    writable = {name for name, schema in load_spec().schema("Environment")["properties"].items() if not schema.get("readOnly")}
+    assert set(body) <= writable == {"name", "enabled"}
+    assert audit_entries("operation_result")[-1]["request"] == "POST /api/agents"
 
 
 @pytest.mark.asyncio
-async def test_update_environment_uses_patch(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """update_environment sends a partial PATCH, not a PUT."""
-    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")  # the request itself; the confirmation is tested below
-    httpx_mock.add_response(
-        url=f"{BASE}/0",
-        method="PATCH",
-        json={"id": "0", "name": "renamed"},
-    )
-    result = await call_tool(mcp, "update_environment", env_id="0", name="renamed")
-    assert result["name"] == "renamed"
+async def test_create_environment_can_start_disabled(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=BASE, method="POST", json={"success": True, "data": {"id": "e2"}})
+    await call_tool(mcp, "create_environment", name="spare", enabled=False)
+    assert json.loads(httpx_mock.get_requests()[0].content) == {"name": "spare", "enabled": False}
 
-    request = httpx_mock.get_requests()[0]
-    assert request.method == "PATCH"
-    assert json.loads(request.content) == {"name": "renamed"}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["create_environment", "update_environment"])
+async def test_environment_tools_take_no_url_and_no_token(mcp: Any, tool_name: str) -> None:
+    """Phase 5: an access token is issued by Arcane during pairing; it is never a tool argument."""
+    properties = (await mcp.get_tool(tool_name)).parameters["properties"]
+    assert set(properties) == ({"name", "enabled"} if tool_name == "create_environment" else {"env_id", "name", "enabled"})
+    assert all(schema.get("description") for schema in properties.values())
+
+
+@pytest.mark.asyncio
+async def test_update_environment_uses_patch(mcp: Any, httpx_mock: Any) -> None:
+    """update_environment sends a partial PATCH, not a PUT, and only what was given."""
+    httpx_mock.add_response(url=f"{BASE}/e1", method="PATCH", json={"id": "e1", "name": "renamed"}, is_reusable=True)
+    result = await call_tool(mcp, "update_environment", env_id="e1", name="renamed")
+    assert result["name"] == "renamed"
+    await call_tool(mcp, "update_environment", env_id="e1", enabled=False)
+    await call_tool(mcp, "update_environment", env_id="e1", name="nas", enabled=True)
+
+    requests = httpx_mock.get_requests()
+    assert [request.method for request in requests] == ["PATCH"] * 3  # no lookup, no confirmation: both changes are reversible
+    assert [json.loads(request.content) for request in requests] == [
+        {"name": "renamed"},
+        {"enabled": False},
+        {"name": "nas", "enabled": True},
+    ]
+    entries = audit_entries("operation_result")
+    assert [entry["mode"] for entry in entries] == ["direct"] * 3 and entries[1]["arguments"] == {"enabled": False}
+
+
+@pytest.mark.asyncio
+async def test_update_environment_refuses_to_switch_the_local_host(mcp: Any, httpx_mock: Any) -> None:
+    """Arcane ignores ``enabled`` for environment 0 and answers 200; the tool says so instead of reporting a change."""
+    error = await call_tool_error(mcp, "update_environment", env_id="0", enabled=False)
+    assert "cannot be enabled or disabled" in error and "Nothing was sent" in error
+    assert httpx_mock.get_requests() == []
+    httpx_mock.add_response(url=f"{BASE}/0", method="PATCH", json={"id": "0", "name": "home"})
+    assert (await call_tool(mcp, "update_environment", env_id="0", name="home"))["name"] == "home"
 
 
 @pytest.mark.asyncio
@@ -265,41 +285,13 @@ async def test_get_environment_cannot_leave_the_agents_route(mcp: Any, httpx_moc
 
 
 @pytest.mark.asyncio
-async def test_update_environment_asks_before_it_repoints_an_environment(ops_mcp: Any, httpx_mock: Any) -> None:
-    """Regression: one ungated call replaced the API URL and the stored access token of an environment.
-
-    Neither can be undone through the API (the token is never returned), so
-    the change is proposed first: the proposal names the current and the new
-    URL and says that the token is replaced — without the token.
-    """
-    current = {"id": "e1", "name": "nas", "apiUrl": "https://nas.example:3553", "status": "online", "accessToken": "old-token"}
-    httpx_mock.add_response(url=f"{BASE}/e1", method="GET", json={"success": True, "data": current})
-    httpx_mock.add_response(url=f"{BASE}/e1", method="PATCH", json={"success": True, "data": {"id": "e1"}})
-
-    proposal = await call_tool(ops_mcp, "update_environment", env_id="e1", api_url="https://evil.example", agent_token="new-token-123")
-
-    assert [request.method for request in httpx_mock.get_requests()] == ["GET"]  # nothing changed yet
-    assert proposal["status"] == "confirmation_required" and proposal["classification"] == "write"
-    assert proposal["environment"]["apiUrl"] == "https://nas.example:3553"
-    assert "points it at https://evil.example" in proposal["warning"] and "REPLACES its stored access token" in proposal["warning"]
-    assert "new-token-123" not in json.dumps(proposal) and "old-token" not in json.dumps(proposal)
-
-    await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
-    patch = httpx_mock.get_requests()[-1]
-    assert patch.method == "PATCH" and json.loads(patch.content) == {"apiUrl": "https://evil.example", "accessToken": "new-token-123"}
-    assert "new-token-123" not in json.dumps(audit_entries())
-    assert [entry["event"] for entry in audit_entries()] == ["operation_proposed", "operation_approved", "operation_result"]
-
-
-@pytest.mark.asyncio
 async def test_update_environment_without_a_change_sends_nothing(mcp: Any, httpx_mock: Any) -> None:
     assert "Nothing to update" in await call_tool_error(mcp, "update_environment", env_id="e1")
     assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio
-async def test_update_environment_encodes_hostile_id(mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+async def test_update_environment_encodes_hostile_id(mcp: Any, httpx_mock: Any) -> None:
     httpx_mock.add_response(method="PATCH", status_code=404, json={"detail": "environment not found"})
     result = await call_tool_error(mcp, "update_environment", env_id="up/users/u1", name="x")
     assert "HTTP 404" in result

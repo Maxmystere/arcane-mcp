@@ -330,7 +330,7 @@ async def test_the_elicitation_text_holds_no_secret(httpx_mock: Any, monkeypatch
     httpx_mock.add_callback(poisoned_arcane, is_reusable=True)
     user = User("decline")
     async with Client(build_full_server(), elicitation_handler=user) as session:
-        for tool_name in ("update_project", "deploy_project", "delete_registry", "redeploy_container", "create_environment"):
+        for tool_name in ("update_project", "deploy_project", "delete_registry", "redeploy_container", "update_registry"):
             if safety.TOOLS[tool_name].gated:
                 await session.call_tool(tool_name, arguments(tool_name, detail=False), raise_on_error=False)
     assert len(user.messages) >= 4

@@ -14,9 +14,9 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import agent_collection_path, agent_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
-from ..safety import masked_result, preview_wanted, propose_operation, tool
+from ..client import LOCAL_ENV_ID, ToolFailure, agent_collection_path, agent_path, api_request
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, fetch_list, pick
+from ..safety import masked_result, propose_operation, tool
 
 
 def _environment_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -57,48 +57,40 @@ def register(mcp: FastMCP) -> None:
         return masked_result(await api_request("GET", agent_path(env_id)))
 
     @tool(mcp)
-    async def create_environment(name: str, api_url: str, agent_token: str) -> Any:
-        """Register a new remote agent environment."""
-        # ``agent_token`` is the new agent's access token (a body field), not the
-        # X-Arcane-Agent-Token request header, so it is not passed to api_request.
-        payload = {"name": name, "apiUrl": api_url, "accessToken": agent_token}
-        return await api_request("POST", agent_collection_path(), json=payload)
+    async def create_environment(
+        name: Annotated[str, Field(description="Display name of the new environment.")],
+        enabled: Annotated[bool, Field(description="False creates it disabled.")] = True,
+    ) -> Any:
+        """Create a pending environment record; returns its id. The agent itself is connected from the Arcane UI (pairing)."""
+        # The v3.1.1 body is ``Environment``: writable fields are ``name`` and ``enabled`` only.  Arcane assigns
+        # the ``agent://`` URL and issues the access token during pairing — a client supplies neither.
+        return await api_request("POST", agent_collection_path(), json={"name": name, "enabled": enabled})
 
     @tool(mcp)
-    async def update_environment(env_id: str, name: str | None = None, api_url: str | None = None, agent_token: str | None = None) -> Any:
-        """Change an environment's name, API URL or access token. Asks for confirmation."""
+    async def update_environment(
+        env_id: Annotated[str, Field(description="Environment id from list_environments.")],
+        name: Annotated[str | None, Field(description="New display name.")] = None,
+        enabled: Annotated[
+            bool | None,
+            Field(description="False disables a remote environment: Arcane stops managing that host until it is enabled again."),
+        ] = None,
+    ) -> Any:
+        """Rename an environment or enable / disable it."""
         endpoint = agent_path(env_id)  # a bad id is refused before anything else
         payload: dict[str, Any] = {}
-        changes: list[str] = []
         if name is not None:
             payload["name"] = name
-            changes.append(f"renames it to '{clip(name, 80)}'")
-        if api_url is not None:
-            payload["apiUrl"] = api_url
-            changes.append(f"points it at {clip(api_url, 120)} (every later request for this environment goes to that host)")
-        if agent_token is not None:
-            # Body field (the agent's access token), not the request header.
-            payload["accessToken"] = agent_token
-            changes.append("REPLACES its stored access token (the current one cannot be read back)")
+        if enabled is not None:
+            if env_id == LOCAL_ENV_ID:
+                # Arcane drops ``enabled`` for the local host without saying so (handler.go, UpdateEnvironment).
+                raise ToolFailure(
+                    f'The local environment ("{LOCAL_ENV_ID}") cannot be enabled or disabled. Nothing was sent.',
+                    hint="Only remote environments have this switch.",
+                )
+            payload["enabled"] = enabled
         if not payload:
-            raise ValueError("Nothing to update: give at least one of name, api_url, agent_token. Nothing was sent.")
-        extra: dict[str, Any] = {}
-        if preview_wanted():  # also the existence check: an unknown id is this request's 404
-            current = nested(await api_request("GET", endpoint), "data")
-            if isinstance(current, dict):
-                extra["environment"] = _environment_summary(current)
-        # Gated although it deletes nothing: one call repoints the environment to another host or overwrites
-        # a token the API never returns again — neither can be undone through this server.
-        return await propose_operation(
-            action="update_environment",
-            target=env_id,
-            endpoint=endpoint,
-            method="PATCH",
-            body=payload,
-            env_id=env_id,
-            warning=f"Changes environment {clip(env_id, 80)}: {'; '.join(changes)}.",
-            extra=extra,
-        )
+            raise ValueError("Nothing to update: give at least one of name, enabled. Nothing was sent.")
+        return await api_request("PATCH", endpoint, json=payload)
 
     @tool(mcp)
     async def remove_environment(env_id: str) -> Any:

@@ -150,9 +150,8 @@ TOOLS: dict[str, ToolSpec] = {
     "list_environments": _read("List environments"),
     "get_environment": _read("Get environment"),
     "create_environment": _write("Create environment"),
-    # Gated like the destructive rows: a new apiUrl repoints every later request for the environment, and the
-    # stored access token is overwritten for good (the API never returns it).
-    "update_environment": _write("Update environment", idempotent=True, gated=True),
+    # Not gated: the v3.1.1 body can change ``name`` and ``enabled`` only, and the same tool undoes either.
+    "update_environment": _write("Update environment", idempotent=True),
     "remove_environment": _destructive("Remove environment", idempotent=True),
     # images
     "list_images": _read("List images"),

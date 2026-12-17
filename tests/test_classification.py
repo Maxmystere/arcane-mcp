@@ -168,7 +168,6 @@ def test_writes_that_are_gated_are_the_documented_ones() -> None:
         "restart_project",
         "start_all_containers",
         "start_stopped_containers",
-        "update_environment",  # repoints an environment / overwrites its access token for good (Phase 4 review)
         "update_registry",  # overwrites the stored login for good (Phase 4 review)
     ]
 

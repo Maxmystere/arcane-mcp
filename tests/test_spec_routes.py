@@ -100,14 +100,6 @@ KNOWN_DRIFT: dict[str, dict[str, str]] = {
     "create_network": {
         "body-extra:driver": "Network create body is {name, options:{driver, ...}}; 'driver' is not a top-level field",
     },
-    "create_environment": {
-        "body-extra:accessToken": "Environment body has no accessToken field (422); writable fields are only {name, enabled}",
-        "body-readonly:apiUrl": "Environment.apiUrl is read-only: accepted but ignored",
-    },
-    "update_environment": {
-        "body-extra:accessToken": "Environment body has no accessToken field (422); writable fields are only {name, enabled}",
-        "body-readonly:apiUrl": "Environment.apiUrl is read-only: accepted but ignored",
-    },
     "create_container": {
         "body-type:env": "Container.env/environment is an array of KEY=VALUE strings, not one string (review finding 10)",
         "body-type:labels": "Container.labels is an object {key: value}, not a string (review finding 10)",
