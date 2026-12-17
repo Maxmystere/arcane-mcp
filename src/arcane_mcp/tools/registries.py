@@ -2,8 +2,9 @@
 
 Registries are **global** in Arcane v3: they live at ``/api/registries``, outside
 the per-agent namespace, so these routes carry no ``env_id`` and are built with
-:func:`api_path` rather than :func:`agent_path`. ``env_id`` stays in the
-tool signatures for API compatibility but no longer affects the URL.
+:func:`api_path` rather than :func:`agent_path`.  The tools take no ``env_id``:
+1.x kept the argument although nothing read it, so a model could believe it had
+listed or changed "the registries of environment X".
 
 Credentials: ``create_registry`` / ``update_registry`` have to take the
 registry password as an argument (there is no other way to set it), but no
@@ -22,7 +23,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..audit import mask_secrets
-from ..client import DEFAULT_ENV_ID, api_path, api_request
+from ..client import api_path, api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
 from ..safety import preview_wanted, propose_operation, tool, unmasked
 
@@ -78,7 +79,6 @@ Password = Annotated[
 def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def list_registries(
-        env_id: str = DEFAULT_ENV_ID,
         search: Annotated[str | None, Field(description='Substring of the URL, username or description, e.g. "ghcr.io".')] = None,
         sort: Annotated[
             Literal["url", "username", "description", "registryType", "enabled", "insecure", "createdAt", "updatedAt"] | None,
@@ -91,7 +91,7 @@ def register(mcp: FastMCP) -> None:
     ) -> Any:
         """List the configured container registries (compact: id, url, username, registryType, enabled, description).
 
-        Registries are global (env_id is not used); credentials are never returned.
+        Registries are global, not per environment; credentials are never returned.
         """
         listing = await fetch_list(
             api_path("registries"),
@@ -110,7 +110,6 @@ def register(mcp: FastMCP) -> None:
         url: Annotated[str, Field(description='Registry host, e.g. "ghcr.io" or "registry.example.com:5000".')],
         username: Annotated[str, Field(description="Login name; empty for an anonymous registry.")] = "",
         password: Password = "",
-        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Add a container registry with its login. The answer is the stored record without credentials."""
         # v3 ``ContainerRegistry`` has no ``name`` / ``password``: they are ``description`` / ``token``.
@@ -124,7 +123,7 @@ def register(mcp: FastMCP) -> None:
         return _without_credentials(await api_request("POST", api_path("registries"), json=payload))
 
     @tool(mcp)
-    async def get_registry(registry_id: RegistryId, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def get_registry(registry_id: RegistryId) -> Any:
         """Get one container registry's settings (url, username, type, enabled); credentials are never returned."""
         return _without_credentials(await api_request("GET", api_path("registries", registry_id)))
 
@@ -137,7 +136,6 @@ def register(mcp: FastMCP) -> None:
         password: Annotated[
             str | None, Field(description="New password or access token. It is stored by Arcane and never returned or logged.")
         ] = None,
-        env_id: str = DEFAULT_ENV_ID,
     ) -> Any:
         """Change a container registry; only the given fields are sent. Asks for confirmation; no credential is returned."""
         payload: dict[str, Any] = {}
@@ -176,7 +174,7 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def delete_registry(registry_id: RegistryId, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def delete_registry(registry_id: RegistryId) -> Any:
         """Delete a container registry and its stored login. Asks for confirmation."""
         endpoint = api_path("registries", registry_id)
         warning = "Destructive: deletes the registry entry and its stored login; pulls from that registry then run without credentials."
@@ -201,7 +199,7 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def test_registry(registry_id: RegistryId, env_id: str = DEFAULT_ENV_ID) -> Any:
+    async def test_registry(registry_id: RegistryId) -> Any:
         """Try the stored login against the registry; a failed login is an error."""
         return await api_request(
             "POST",

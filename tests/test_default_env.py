@@ -26,8 +26,9 @@ from fastmcp import FastMCP
 import arcane_mcp.tools as tools_pkg
 from arcane_mcp import client, resolve, safety, workflows
 from arcane_mcp.client import DEFAULT_ENV_VAR, DefaultEnvironmentError, read_default_env_id
-from tests.conftest import PROJECT_ID, audit_entries, call_tool, call_tool_error, register_operations
+from tests.conftest import PROJECT_ID, audit_entries, call_tool, call_tool_any, call_tool_error, register_operations
 from tests.test_path_traversal import PAYLOADS
+from tests.test_spec_routes import TOOL_SCHEMAS, _catch_all, dummy_arguments
 
 REMOTE = "3f2c9a70-1b1d-4a57-9d0c-5b7c0f6e2a11"
 SRC = Path(client.__file__).parent
@@ -195,3 +196,25 @@ def test_server_does_not_start_with_a_bad_default_env(tmp_path: Path) -> None:
     assert done.returncode != 0
     assert "DefaultEnvironmentError: ARCANE_MCP_DEFAULT_ENV='../0' is not a valid environment ID" in done.stderr
     assert done.stdout == ""
+
+
+# ── an env_id that is accepted is an env_id that is sent ────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", sorted(name for name, schema in TOOL_SCHEMAS.items() if "env_id" in schema.get("properties", {})))
+async def test_a_tool_that_takes_env_id_sends_it(tool_name: str, full_mcp: FastMCP, httpx_mock: Any) -> None:
+    """The registry tools took an ``env_id`` nothing read: a model could believe it had acted on one environment's registries."""
+    httpx_mock.add_callback(_catch_all, is_reusable=True)
+    arguments = dummy_arguments(tool_name)
+    result, _ = await call_tool_any(full_mcp, tool_name, **arguments)
+    if isinstance(result, dict) and result.get("confirmation_token"):
+        await call_tool_any(full_mcp, "confirm_operation", token=result["confirmation_token"])
+    paths = [request.url.path for request in httpx_mock.get_requests()]
+    assert any(f"/{arguments['env_id']}" in path for path in paths), f"{tool_name} never sends its env_id (requests: {paths})"
+
+
+def test_the_global_registry_tools_have_no_env_id() -> None:
+    registry_tools = sorted(name for name in TOOL_SCHEMAS if "registr" in name)
+    assert len(registry_tools) == 6
+    assert all("env_id" not in TOOL_SCHEMAS[name].get("properties", {}) for name in registry_tools)
