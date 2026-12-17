@@ -144,6 +144,17 @@ So a toolset is: tag every tool, then
 Note `names` and `tags` in the **same** call are AND-ed — use two calls to mean
 "these names or these tags".
 
+**What Phase 7 did instead:** nothing is hidden — an unselected tool is never
+registered. `toolsets.resolve()` computes the set of names from `safety.TOOLS`
+(pure, no server needed), `safety.serve_only(mcp, names)` records it for the
+server, and `@tool(mcp)` skips every other function. Reasons: visibility
+transforms can be undone by a later `enable()` (also per session,
+`ctx.enable_components`), tags would travel to the client in
+`_meta.fastmcp.tags` with every definition, and the pydantic schemas of 95
+unused tools would still be built at startup. The observable result is the
+same as for a disabled tool: absent from `tools/list`, and
+`tools/call` fails with `Unknown tool: '<name>'` (`tests/test_toolsets.py`).
+
 ## 4. Injecting `Context`
 
 Annotate a parameter with `fastmcp.Context` (any name; `fastmcp/server/dependencies.py:177-199`

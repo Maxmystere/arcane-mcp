@@ -3,7 +3,7 @@
 MCP server that exposes the [Arcane API](https://getarcane.app/api-reference) to AI agents.
 Built with **FastMCP (Python)** and managed with **UV**.
 
-**Status:** Active development. 121 tools across 14 categories (119 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints.
+**Status:** Active development. 121 tools across 14 categories (119 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints; a server registers the 26 `core` tools unless `ARCANE_MCP_TOOLSET` says otherwise.
 
 ---
 
@@ -96,7 +96,7 @@ def register(mcp: FastMCP) -> None:
   `raw=True`: the `httpx.Response`, no status check).
 - `@tool(mcp)` (`safety.tool`) is the only way to register a tool. It looks the function's name up
   in **`safety.TOOLS`** — the one classification table: class `read` / `write` / `destructive`,
-  `idempotent`, `gated`, title — and derives the title and all four MCP hints from the row
+  `idempotent`, `gated`, `core`, group, title — and derives the title and all four MCP hints from the row
   (`readOnlyHint` is true only for `read`; `openWorldHint` is always false). No row, no tool.
   It also applies `client.handle_api_errors`, the secret mask (next point) and, for non-read
   tools, the audit wrapper. Never use `@mcp.tool()` or `handle_api_errors` in a tool module.
@@ -185,6 +185,9 @@ def register(mcp: FastMCP) -> None:
   must be listed in `RETURNS_A_CREDENTIAL`. Also every tool against an Arcane that *fails* with
   credentials in its error detail and in a failing build stream: none may be in the MCP error
   text, the audit file or a log record.
+- `tests/test_toolsets.py` — golden name lists of `core` / `readonly` / `full`, include / exclude /
+  read-only combinations, every fail-closed case, "not listed and not callable" through the
+  in-memory client, and the Hermes list of 30 served as the only tools (26 read / 4 action).
 - `tests/test_hermes_scenario.py` — the `ARCANE_MCP_CONFIRM=none` deployment: the four action
   tools run in one call with short, audited results; the audit log lands in the temp dir when the
   home directory is not writable; failures are `isError` with a short text; the annotation values
@@ -326,13 +329,14 @@ def register(mcp: FastMCP) -> None:
 ```
 src/arcane_mcp/
 ├── __init__.py
-├── server.py              # FastMCP entrypoint — calls all register() functions
+├── server.py              # FastMCP entrypoint — build_server(): resolve the tool selection, register the selected tools, log one startup line
 ├── client.py              # httpx client factory, path builders, api_request, error handling, pagination
 ├── budget.py              # response size budget (ARCANE_MCP_MAX_RESPONSE_CHARS) + FastMCP middleware
 ├── listing.py             # fetch_list(): bounded paging, one list shape, compact projection helpers, Limit/Start/Detail/Order
 ├── events.py              # event lists: compact items, newest-first default, client-side `since`
 ├── resolve.py             # resolve_project(): project name or UUID -> project id (cached 60 s); image ID lookup
-├── safety.py              # TOOLS classification table, @tool(mcp) (mask, errors, audit), confirmation modes, propose_operation, executors
+├── safety.py              # TOOLS classification table (class, gated, core, group), @tool(mcp) (mask, errors, audit), serve_only, confirmation modes, propose_operation, executors
+├── toolsets.py            # ARCANE_MCP_TOOLSET / _TOOLS_INCLUDE / _TOOLS_EXCLUDE / _READ_ONLY -> the set of tool names a server registers (fails closed)
 ├── audit.py               # audit log: redaction + mask_secrets (one name list), summaries, 5 MB x 3 rotation, temp-dir / stderr fallback, tail
 ├── previews.py            # the vocabulary of prune / remove previews: category(), scan(), human_size(), Docker's dangling / anonymous / predefined rules
 ├── logs.py                # fetch_log_tail(): the last lines of a streamed log download — bounded memory, masked, within the budget
@@ -355,6 +359,33 @@ src/arcane_mcp/
     ├── vulnerabilities.py # 6 tools: summary_all, list_all, ignore, list_ignored, unignore, scanner_status
     └── webhooks.py        # 4 tools: list, create, update, delete
 ```
+
+---
+
+## Tool sets — what a server registers
+
+`toolsets.resolve()` turns the environment into a set of tool names, `server.build_server()` passes
+it to `safety.serve_only(mcp, names)`, and from then on `@tool(mcp)` registers a selected function
+and skips every other one. Nothing is hidden or disabled: an unselected tool does not exist on the
+server (not listed, `Unknown tool` when called).
+
+- Order: `ARCANE_MCP_TOOLSET` (`core` default | `readonly` | `full` | `none`) → `ARCANE_MCP_TOOLS_INCLUDE`
+  adds → `ARCANE_MCP_TOOLS_EXCLUDE` removes → `ARCANE_MCP_READ_ONLY=1` keeps class `read` only.
+  Include / exclude entries are tool names or tags (a tool set, a class, or a group = tool module).
+  "Exactly these tools" is `ARCANE_MCP_TOOLSET=none` plus the include list.
+- **One source:** `safety.TOOLS`. `core` is the rows written with `core=True`; `readonly` is the rows
+  of class `read`; the group is the block of `safety._TABLE` the row stands in and must be the
+  module that registers the tool. Never select by name pattern. A new tool is in `full` only
+  unless its row says `core=True` — and then the golden list in `tests/test_toolsets.py` and the
+  size ceiling in `tests/test_descriptions.py` must change with it.
+- **Fails closed** (`ConfigurationError`, the server does not start): unknown tool set, unknown
+  name or tag, unreadable switch, empty selection, a selected tool no module registered, `token`
+  mode with gated tools but without `confirm_operation`, a token tool named with `ARCANE_MCP_CONFIRM=none`.
+- In `elicit` mode without `confirm_operation` a client that cannot be asked gets a `ToolFailure`
+  from `propose_operation`, never a token.
+- A server built without `serve_only` (tests: `mcp`, `full_mcp`, `build_full_server()`) registers
+  everything; tests of the selection use `server.build_server()` with the variables set.
+- `server.py` logs `arcane-mcp: toolset=…: N of 121 tools; confirmation mode: …` to stderr at startup.
 
 ---
 

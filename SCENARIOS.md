@@ -1,4 +1,4 @@
-# opencode-arcane-mcp — Usage Scenarios
+# arcane-mcp — Usage Scenarios
 
 40 tools across 8 categories let you manage Docker entirely through OpenCode. Here are practical scenarios.
 

@@ -2232,6 +2232,193 @@ gone; the rest is Phase 8 or needs a live Arcane.
   variable.
 * No tool lists a project's workspace files.
 
+## Phase 7 — tool sets (and HERMES item 6: server-side limits)
+
+A server now registers a selection of the table's tools, decided once at
+startup. Default: the 26 `core` tools instead of all 121.
+
+### What was built
+
+* `src/arcane_mcp/toolsets.py` — `resolve(environ, mode) -> Selection`, a pure
+  function over `safety.TOOLS`:
+  `ARCANE_MCP_TOOLSET` (`core` default | `readonly` | `full` | `none`) →
+  `ARCANE_MCP_TOOLS_INCLUDE` adds → `ARCANE_MCP_TOOLS_EXCLUDE` removes →
+  `ARCANE_MCP_READ_ONLY=1` keeps class `read` only.
+* One source: `safety.TOOLS`. The table is now written as one block per tool
+  module (`safety._TABLE`); a row's block is its `group`, and `core=True` on a
+  row puts it into the default set. `readonly` is "class is `read`" — the same
+  field `readOnlyHint` comes from, so the two cannot disagree. No name
+  patterns anywhere. `docs/tool-classification.md` (generated) gained the
+  `group` and `core` columns.
+* Tags for the include / exclude lists: the tool sets (`core`, `readonly`,
+  `full`), the classes (`read`, `write`, `destructive`) and the 14 groups.
+  A test checks that a tool's group is the module that registers it.
+* Enforcement: `safety.serve_only(mcp, names)` before the modules'
+  `register(mcp)`; `@tool(mcp)` then skips every function outside the set.
+  `server.build_server()` afterwards compares what was registered with what
+  was selected and refuses to start on a difference.
+* `server.py`: `build_server()` (the module still exposes `mcp`, built at
+  import, for `fastmcp run` and the console script); server name `arcane-mcp`
+  (brief Phase 8, trivial — done here); the hard-coded "Registered 14 tool
+  modules" is replaced by
+  `arcane-mcp: toolset=core: 26 of 121 tools; confirmation mode: elicit`
+  on stderr (include / exclude / read-only are named when set).
+
+### Verified in FastMCP 3.3.1
+
+`docs/fastmcp-notes.md` §3 describes tags and `enable()` / `disable()`. I did
+not use them: a visibility transform can be undone by a later `enable()` —
+also per session with `ctx.enable_components` —, tags travel to the client in
+`_meta.fastmcp.tags` with every definition, and the pydantic schemas of the
+unselected tools would still be built at every start. A function that is never
+passed to `mcp.tool()` cannot come back. Observable behaviour is the same as
+for a disabled tool, checked through the in-memory client
+(`tests/test_toolsets.py`) and once by hand over stdio
+(`python -m arcane_mcp.server`, `fastmcp.Client` with `StdioTransport`): the
+tool is absent from `tools/list` and `tools/call` answers
+`Unknown tool: 'remove_volume'`.
+
+### `core` (26)
+
+The brief's list, adjusted to the tools that exist:
+
+`find_project list_projects get_project projects_with_updates
+get_project_compose update_project update_project_images redeploy_project
+restart_project project_up project_down list_containers inspect_container
+get_container_logs start_container stop_container restart_container
+list_images list_environments get_updater_status get_updater_history
+list_events list_activities get_activity read_audit_log confirm_operation`
+
+* `project_up` (Phase 6B) is in: without it `project_down` has no opposite.
+* `get_container_logs` (Phase 6A) is in.
+* `list_environments` is added (not in the brief's list): every core tool
+  takes `env_id`, and no other tool tells a model which IDs exist. It costs
+  1,138 characters; without it `core` would be 18,885.
+* `confirm_operation` is in `core` by its row, and — like every token tool —
+  not registered with `ARCANE_MCP_CONFIRM=none` (25 tools then).
+  `get_operation_status` is not in `core`.
+
+### "Exactly these tools": `ARCANE_MCP_TOOLSET=none` + include
+
+The brief leaves the spelling open. I chose `none` over an extra
+`ARCANE_MCP_TOOLS_ONLY` variable: it needs no rule for what the other
+variables mean when "only" is set, and the one resolution order explains it
+(start from nothing, add the list). For the Hermes deployment:
+
+```
+ARCANE_MCP_CONFIRM=none
+ARCANE_MCP_AUDIT_LOG=stderr
+ARCANE_MCP_TOOLSET=none
+ARCANE_MCP_TOOLS_INCLUDE=list_containers,get_container_counts,list_images,get_image_counts,list_networks,get_network_counts,list_ports,list_volumes,get_volume_counts,get_volume_sizes,list_projects,get_project_counts,get_docker_info,check_image_update,get_image_update_summary,get_updater_status,get_updater_history,get_image_vulnerabilities,get_vulnerability_summary,get_vulnerability_summary_all,list_all_vulnerabilities,list_ignored_vulnerabilities,get_scanner_status,list_activities,get_activity,list_events,restart_container,start_container,pull_project_images,redeploy_project
+```
+
+That serves exactly the 30 names, 26 with `readOnlyHint == True` and 4
+without (`test_the_hermes_list_as_the_only_tools`). Adding
+`ARCANE_MCP_READ_ONLY=1` leaves the 26. A `none` tool set without an include
+list is a startup error, not a server with no tools.
+
+**Without these variables the Hermes deployment breaks on upgrade:** `core`
+has only 11 of its 30 names. This is the main breaking change of the phase.
+
+### Fail closed
+
+The server does not start (`ConfigurationError` at import of
+`arcane_mcp.server`, before any transport is opened) for:
+
+| case | message names |
+|---|---|
+| unknown `ARCANE_MCP_TOOLSET` | the value and the four valid ones |
+| an include / exclude entry that is neither a tool nor a tag | the entry, the closest known name, the list of tags |
+| `ARCANE_MCP_READ_ONLY` that is not `1/true/yes/on` or `0/false/no/off`/empty | the value |
+| nothing left to serve | the settings |
+| `ARCANE_MCP_CONFIRM=token`, a gated tool selected, `confirm_operation` not | the gated tools |
+| `confirm_operation` / `get_operation_status` named in the include list with `ARCANE_MCP_CONFIRM=none` | the tool |
+| a selected tool that no module registered | the tool |
+
+Names are exact: no case folding, no wildcards. A typo in the *exclude* list
+is the dangerous one (the tool it meant would be served), hence an error there
+too.
+
+### Decisions beyond the brief
+
+* **`ARCANE_MCP_READ_ONLY=1` drops silently.** A non-read tool that another
+  variable asked for — even by name — is removed without an error: the switch
+  is the backstop "whatever the other variables say", so it must not depend on
+  the other variables being consistent with it. The startup line says
+  `read-only` and the count.
+* **`token` mode without `confirm_operation` is refused at startup** when a
+  gated tool is selected: every such call would end in a token nobody can
+  redeem.
+* **`elicit` mode without `confirm_operation` is allowed** — it is how an
+  operator rules out the agent-only token fallback. `propose_operation` then
+  fails closed for a client that cannot be asked: a `ToolFailure`, an
+  `operation_declined` audit entry, no token
+  (`test_elicit_without_confirm_operation_fails_closed_for_a_client_that_cannot_be_asked`;
+  it fails when the new check is disabled). A server without a recorded
+  selection (tests) behaves as before.
+* **`readonly` contains `get_operation_status`** (class `read`) in `elicit` /
+  `token` mode although nothing in `readonly` issues a token. Kept: the brief
+  defines the set as every read row, and a special case would be a second
+  rule. `ARCANE_MCP_TOOLS_EXCLUDE=operations` removes it (and `read_audit_log`).
+* **A tag never brings in a token tool in `none` mode**; only naming one is an
+  error.
+* Not done: an `arcane://tools` resource listing every tool with its sets
+  (RS17 idea). `docs/tool-classification.md` carries the same information
+  statically.
+
+### Schema size per tool set
+
+`tests/test_descriptions.py::test_total_schema_size_per_tool_set` (ceilings;
+`core` must also stay under 30 % of `full`). "Definitions" is compact JSON of
+`{name, description, inputSchema}`; "wire" is the complete `tools/list` entry
+(`title`, `annotations`, `outputSchema`, `_meta` as well), measured over stdio.
+
+| `ARCANE_MCP_TOOLSET` | tools | read-only | definitions | wire | ceiling (definitions) |
+|---|---:|---:|---:|---:|---:|
+| `core` (default) | 26 | 16 | 20,023 | 24,301 | 20,500 |
+| `readonly` | 56 | 56 | 38,178 | 47,390 | 40,000 |
+| `full` | 121 | 56 | 68,888 | 88,889 | 69,000 |
+| Hermes: `none` + its 30 names, `ARCANE_MCP_CONFIRM=none` | 30 | 26 | 23,627 | 28,569 | 24,500 |
+
+With `ARCANE_MCP_CONFIRM=none`: `core` 25 tools, `readonly` 55, `full` 119.
+The default went from 68,888 to 20,023 characters of definitions (29 %).
+
+### The Hermes deployment — what changed for the 30 tools
+
+Requests, schemas, annotations and results of the 30 tools are unchanged
+(`uv run python -m tests.hermes_report` prints the same table). What changes
+is whether they are registered: set the four variables above. The server name
+in `initialize` is now `arcane-mcp` (was `opencode-arcane-mcp`).
+
+### Tests
+
+`tests/test_toolsets.py` (43 tests): golden lists of the three sets; each set
+on the real server through the in-memory client, with the startup line;
+`readonly` has only `readOnlyHint == True`; include / exclude / none /
+read-only combinations on the pure function; every fail-closed row above;
+unselected tools not listed and not callable; `serve_only` misuse; the Hermes
+list as the only tools (30, 26 / 4), with the read-only switch (26), and
+refused in `token` mode. Changed: `test_spec_routes`
+(`test_every_tool_module_is_registered_by_the_server` builds the server with
+`full`), `test_default_env` (its subprocess sets `full`),
+`test_classification` (document columns), `test_descriptions` (tool sets from
+the table, `core` 26).
+
+### Not verifiable without a live Arcane
+
+Nothing in this phase talks to Arcane. Not checked against real clients: how
+Hermes / mcp-proxy 0.15.2 show a server whose startup fails (the process exits
+with a traceback ending in the `ConfigurationError` line on stderr).
+
+### Open after Phase 7
+
+* Phase 8: CHANGELOG entry (list below); README "Tools" section still lists
+  all 121 by category without marking `core`; `.skills/arcane-mcp/SKILL.md`
+  and `SCENARIOS.md` still speak of 121 tools without the tool sets.
+* The startup traceback could be a one-line message (catch
+  `ConfigurationError` in `main()`); the import-time build keeps
+  `fastmcp run src/arcane_mcp/server.py` working, which is why it raises there.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -2596,3 +2783,28 @@ From Phase 6 part B:
 * Python API: new `workflows.stream_summary`, `workflows.PROJECT_UP`,
   `workflows.run_project_up`, `compose.env_variables`, `compose.env_diff`,
   `compose.env_changes_text`; `updater.RUN_UPDATER` executor.
+
+From Phase 7 (tool sets):
+
+* **Default tool set.** Without configuration the server registers the 26
+  `core` tools instead of all 121; the other 95 are not listed and a call to
+  one fails with `Unknown tool`. `ARCANE_MCP_TOOLSET=full` restores the old
+  behaviour. A deployment that filters on its own names (Hermes: 30 tools, 11
+  of them in `core`) must set `ARCANE_MCP_TOOLSET=none` plus
+  `ARCANE_MCP_TOOLS_INCLUDE=<its names>` or `ARCANE_MCP_TOOLSET=full`.
+* New environment variables: `ARCANE_MCP_TOOLSET` (`core` | `readonly` |
+  `full` | `none`), `ARCANE_MCP_TOOLS_INCLUDE`, `ARCANE_MCP_TOOLS_EXCLUDE`,
+  `ARCANE_MCP_READ_ONLY`. An unknown value or name stops the server at startup.
+* `ARCANE_MCP_CONFIRM=token` with a tool selection that has gated tools but no
+  `confirm_operation` stops the server at startup.
+* In `elicit` mode on a server that does not serve `confirm_operation`, a
+  gated tool called by a client without elicitation fails (MCP error) instead
+  of returning a confirmation token.
+* The server's name in `initialize` is `arcane-mcp` (was `opencode-arcane-mcp`).
+* Startup log line: `arcane-mcp: toolset=...: N of 121 tools; confirmation
+  mode: ...` replaces `Registered 14 tool modules; confirmation mode: ...`.
+* `docs/tool-classification.md` has two more columns (`group`, `core`).
+* Python API: `arcane_mcp.server.build_server()`, `SERVER_NAME`,
+  `TOOL_MODULES`; `server.CONFIRM_MODE` is gone; new module
+  `arcane_mcp.toolsets`; `safety.ToolSpec` has `core` and `group`;
+  `safety.serve_only`, `served_tools`, `registered_tools`, `TOKEN_TOOLS`.

@@ -38,6 +38,9 @@ Two environment variables, and that is the whole config:
 | `ARCANE_BASE_URL` | Your Arcane instance, e.g. `https://arcane.example.com:3552` |
 | `ARCANE_API_KEY` | API key from Arcane → Settings → API Keys |
 
+Optional: `ARCANE_MCP_TOOLSET` and the variables around it choose which tools the server offers
+(default: the 26 `core` tools) — see [Tool sets](#tool-sets).
+
 Pass them in your MCP client's config (below). A `.env` is read only when the server is launched
 from the directory containing it, so the client config is the reliable path.
 
@@ -147,7 +150,50 @@ Portable form at the workspace root, `.mcp.json`:
 The older editor-managed `.vscode/mcp.json` with a `"servers"` key still works but is deprecated, and
 it uses a different substitution syntax (`${env:NAME}`).
 
-## Tools (121 total)
+## Tool sets
+
+A model reads the definition of every tool on every request, and a tool that is not there cannot be
+called by mistake. So the server registers a selection, decided once at startup:
+
+| `ARCANE_MCP_TOOLSET` | Tools | Definitions | What it is |
+|---|---:|---:|---|
+| `core` (default) | 26 | 20,023 chars | daily operations: find / list / inspect projects and containers, update images, redeploy, up / down / restart, logs, updater status, events, activities, audit log, `confirm_operation` |
+| `readonly` | 56 | 38,178 chars | every tool that changes nothing (class `read` in [docs/tool-classification.md](docs/tool-classification.md)) |
+| `full` | 121 | 68,888 chars | everything |
+| `none` | 0 | – | nothing; for "exactly the tools I list" together with `ARCANE_MCP_TOOLS_INCLUDE` |
+
+Then, in this order:
+
+1. `ARCANE_MCP_TOOLS_INCLUDE` adds tools: a comma-separated list of tool names and / or tags.
+2. `ARCANE_MCP_TOOLS_EXCLUDE` removes tools (same syntax). It always wins over the tool set and the include list.
+3. `ARCANE_MCP_READ_ONLY=1` removes every tool that is not of class `read`, whatever the other variables say.
+
+A tag is a tool set (`core`, `readonly`, `full`), a class (`read`, `write`, `destructive`) or a group
+(`activities`, `containers`, `environments`, `images`, `networks`, `ports`, `projects`, `registries`,
+`system`, `updater`, `volumes`, `vulnerabilities`, `webhooks`, `operations`). The table in
+[docs/tool-classification.md](docs/tool-classification.md) shows each tool's group, class and whether it is in `core`.
+
+```bash
+ARCANE_MCP_TOOLS_INCLUDE=volumes                      # core plus the volume tools
+ARCANE_MCP_TOOLS_INCLUDE=volumes ARCANE_MCP_TOOLS_EXCLUDE=destructive   # ... without the ones that delete
+ARCANE_MCP_TOOLSET=full ARCANE_MCP_READ_ONLY=1        # the same tools as ARCANE_MCP_TOOLSET=readonly
+ARCANE_MCP_TOOLSET=none ARCANE_MCP_TOOLS_INCLUDE=list_containers,list_projects,restart_container   # exactly these three
+```
+
+The selection is enforced at registration: a tool outside it is not registered, so it is not listed
+and a call to it fails with "Unknown tool" — also when the client's own tool filter is wrong. The
+server logs one line at startup (standard error), e.g.
+`arcane-mcp: toolset=core: 26 of 121 tools; confirmation mode: elicit`.
+
+It fails closed. The server does not start when the tool set is unknown, when a name in either list
+is neither a tool nor a tag (the message names it), when `ARCANE_MCP_READ_ONLY` is not a switch,
+when no tool is left, or when `ARCANE_MCP_CONFIRM=token` is combined with tools that ask for
+confirmation but without `confirm_operation`. With `ARCANE_MCP_CONFIRM=none` the two token tools
+(`confirm_operation`, `get_operation_status`) do not exist in any tool set. In `elicit` mode,
+excluding `confirm_operation` rules out the token fallback: a client that cannot ask its user then
+gets an error instead of a token.
+
+## Tools (121 with `ARCANE_MCP_TOOLSET=full`)
 
 Not available, because Arcane v3 has no REST endpoint this server can use for it: exec in a container and
 live container stats (websocket only), creating / uploading / deleting files in a volume (workspace
