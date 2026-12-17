@@ -31,11 +31,7 @@ DESCRIPTIONS = build_tool_descriptions()
 REWORK = "the request is known drift (KNOWN_DRIFT); Phase 6 rewrites the tool and its arguments"
 #: ``tool -> (parameters without a description, why)``.  Must shrink to nothing in Phase 6.
 UNDESCRIBED: dict[str, tuple[set[str], str]] = {
-    "build_image": ({"dockerfile_content", "tag"}, REWORK),
     "create_network": ({"name", "driver"}, REWORK),
-    "pull_image": ({"repository", "tag"}, REWORK),
-    "search_images": ({"query"}, REWORK),
-    "tag_image": ({"source", "target"}, REWORK),
 }
 
 

@@ -61,7 +61,7 @@ OTHER_LIST_READERS: dict[str, str] = {
     "find_project": "a lookup: at most resolve.MAX_CANDIDATES compact matches (plus suggestions), with a hint when there are more",
     "projects_with_updates": "a task tool: the first page (at most 100) of compact projects, has_more and a hint to list_projects",
     "get_image_history": "one record per image layer: bounded by the image, and by the response budget",
-    "search_images": "registry search results (the request is known drift, Phase 6); bounded by the response budget only",
+    "search_images": "Docker Hub search: compact results, at most the 25 the Docker daemon returns for a search",
     "prune_images": "a preview: the count, at most 10 compact images and a size; reads at most 500 records",
     "prune_system": "a preview: per category a count, at most 10 compact items and a size; reads at most 500 records",
     "start_all_containers": "a preview for the confirmation: the count and at most 10 container names",

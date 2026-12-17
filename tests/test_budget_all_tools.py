@@ -169,12 +169,12 @@ async def test_no_tool_result_exceeds_the_budget(tool_name: str, mode: str, full
         ("list_containers", "json", 500_000, "truncated"),
         ("list_events", "json", 500_000, "truncated"),
         ("list_activities", "json", 700_000, "truncated"),
-        # A large inspect payload, a long activity log, a 300-line stream with long lines.
+        # A large inspect payload, a long activity log, 300-line streams with long lines (summaries: the last lines only).
         ("inspect_container", "json", 100_000, "truncated_fields"),
         ("get_activity", "json", 500_000, "messages"),
         ("get_project_compose", "json", 3_000, "truncated"),
-        ("redeploy_project", "stream", 600_000, "log_tail"),  # a summary: the last lines only
-        ("pull_image", "stream", 600_000, "logs_dropped"),
+        ("redeploy_project", "stream", 600_000, "log_tail"),
+        ("pull_image", "stream", 600_000, "log_tail"),
         ("update_project_images", "stream", 600_000, "success"),
     ],
 )
@@ -189,12 +189,6 @@ async def test_the_oversized_answers_really_are_oversized(
     final = json.loads(texts[-1])
     assert marker in final, sorted(final)
     assert all(len(text) <= budget.DEFAULT_MAX_RESPONSE_CHARS for text in texts)
-    if marker == "logs_dropped":
-        # Head and tail of the log are kept, long lines are shortened, and the count of dropped lines is exact.
-        kept = [line for line in final["logs"] if not line.startswith("... [")]
-        assert final["logs_dropped"] == STREAM_LINES - len(kept)
-        assert kept[0].startswith("0000 ") and kept[-1].startswith(f"{STREAM_LINES - 1:04d} ")
-        assert all(len(line) <= 600 for line in kept)
 
 
 @pytest.mark.asyncio

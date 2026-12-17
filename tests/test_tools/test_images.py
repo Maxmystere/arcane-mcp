@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import call_tool, call_tool_error, register_operations
+from tests.spec_utils import load_spec
 
 
 @pytest.fixture
@@ -73,19 +75,154 @@ async def test_list_images_single_page(mcp: Any, httpx_mock: Any) -> None:
 # ── pull / build stream ────────────────────────────────────────────────
 
 
+STREAM = {"content-type": "application/x-json-stream"}
+
+
+def _sent(httpx_mock: Any) -> Any:
+    """The JSON body of the one request that was sent."""
+    (request,) = httpx_mock.get_requests()
+    return json.loads(request.content)
+
+
 @pytest.mark.asyncio
 async def test_pull_image(mcp: Any, httpx_mock: Any) -> None:
-    """pull_image parses the pull action stream."""
+    """pull_image sends ``imageName`` (1.x sent ``repository``: 422) and returns a summary, not the pull log."""
+    lines = [{"activityId": "a2", "type": "activity"}, *({"log": f"layer {n}"} for n in range(40)), {"done": True}]
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/images/pull",
         method="POST",
-        content=b'{"activityId":"a2","type":"activity"}\n{"log":"Pulling nginx"}\n{"done":true}\n',
-        headers={"content-type": "application/x-json-stream"},
+        content="\n".join(json.dumps(line) for line in lines).encode(),
+        headers=STREAM,
     )
-    result = await call_tool(mcp, "pull_image", repository="nginx", tag="latest")
-    assert result["success"] is True
-    assert result["activityId"] == "a2"
-    assert result["logs"] == ["Pulling nginx"]
+    result = await call_tool(mcp, "pull_image", image="nginx:1.27")
+    assert _sent(httpx_mock) == {"imageName": "nginx:1.27"}
+    assert result == {
+        "success": True,
+        "action": "pull_image",
+        "image": "nginx:1.27",
+        "activityId": "a2",
+        "log_lines": 40,
+        "log_tail": [f"layer {n}" for n in range(35, 40)],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image", "body"),
+    [
+        ("nginx", {"imageName": "nginx", "tag": "latest"}),
+        ("localhost:5000/team/app", {"imageName": "localhost:5000/team/app", "tag": "latest"}),  # the colon is a port
+        ("ghcr.io/org/app:1.2", {"imageName": "ghcr.io/org/app:1.2"}),
+        ("nginx@sha256:" + "a" * 64, {"imageName": "nginx@sha256:" + "a" * 64}),
+        ("  redis:7  ", {"imageName": "redis:7"}),
+    ],
+)
+async def test_pull_image_pins_latest_only_when_the_reference_has_no_tag(mcp: Any, httpx_mock: Any, image: str, body: Any) -> None:
+    httpx_mock.add_response(method="POST", content=b'{"done":true}\n', headers=STREAM)
+    await call_tool(mcp, "pull_image", image=image)
+    assert _sent(httpx_mock) == body
+    schema = load_spec().request_body_schema("POST", "/agents/{id}/images/pull")
+    assert schema is not None and set(body) <= set(schema["properties"]) and schema["required"] == ["imageName"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", ["", "   ", "nginx latest", "nginx\n--privileged"])
+async def test_pull_image_refuses_what_is_not_a_reference(mcp: Any, httpx_mock: Any, image: str) -> None:
+    error = await call_tool_error(mcp, "pull_image", image=image)
+    assert "image must be an image reference" in error and "Nothing was sent" in error
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pull_is_an_error_with_the_last_lines(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(
+        method="POST",
+        content=b'{"activityId":"a3"}\n{"log":"Pulling"}\n{"error":"manifest unknown"}\n',
+        headers=STREAM,
+    )
+    error = await call_tool_error(mcp, "pull_image", image="nginx:nope")
+    assert "pull_image failed" in error and "manifest unknown" in error and "a3" in error
+
+
+@pytest.mark.asyncio
+async def test_build_image(mcp: Any, httpx_mock: Any) -> None:
+    """build_image sends ``contextDir``, ``tags`` (a list) and the inline Dockerfile (1.x: ``dockerfile`` + ``tag``, 422)."""
+    httpx_mock.add_response(
+        url="http://localhost:3552/api/agents/0/images/build",
+        method="POST",
+        content=b'{"activityId":"b1","type":"activity"}\n{"log":"#1 FROM alpine"}\n{"log":"#2 DONE"}\n{"done":true}\n',
+        headers=STREAM,
+    )
+    result = await call_tool(
+        mcp, "build_image", context_dir="/srv/app", tags=["myapp:1.0", "myapp:latest"], dockerfile_content="FROM alpine\n"
+    )
+    body = _sent(httpx_mock)
+    assert body == {"contextDir": "/srv/app", "tags": ["myapp:1.0", "myapp:latest"], "load": True, "dockerfileInline": "FROM alpine\n"}
+    schema = load_spec().request_body_schema("POST", "/agents/{id}/images/build")
+    assert schema is not None and set(body) <= set(schema["properties"]) and schema["required"] == ["contextDir"]
+    assert result == {
+        "success": True,
+        "action": "build_image",
+        "tags": ["myapp:1.0", "myapp:latest"],
+        "activityId": "b1",
+        "log_lines": 2,
+        "log_tail": ["#1 FROM alpine", "#2 DONE"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_build_image_uses_the_dockerfile_of_the_context_by_default(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(method="POST", content=b'{"done":true}\n', headers=STREAM)
+    await call_tool(mcp, "build_image", context_dir="https://github.com/org/app.git", tags=["app:dev"])
+    assert _sent(httpx_mock) == {"contextDir": "https://github.com/org/app.git", "tags": ["app:dev"], "load": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments", [{"context_dir": " ", "tags": ["a:1"]}, {"context_dir": "/srv", "tags": []}, {"context_dir": "/srv", "tags": ["a b"]}]
+)
+async def test_build_image_refuses_incomplete_arguments(mcp: Any, httpx_mock: Any, arguments: dict[str, Any]) -> None:
+    error = await call_tool_error(mcp, "build_image", **arguments)
+    assert "Nothing was sent" in error
+    assert httpx_mock.get_requests() == []
+
+
+# ── registry search ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_search_images_sends_term(mcp: Any, httpx_mock: Any) -> None:
+    """The parameter is ``term`` (1.x sent ``query``: 400 "term is required"); results are compact."""
+    httpx_mock.add_response(
+        method="GET",
+        json={
+            "success": True,
+            "data": [
+                {
+                    "name": "nginx",
+                    "description": "Official build of Nginx. " + "x" * 300,
+                    "starCount": 20000,
+                    "official": True,
+                    "automated": False,
+                },
+                {"name": "bitnami/nginx", "description": "", "starCount": 190, "official": False, "automated": False},
+            ],
+        },
+    )
+    result = await call_tool(mcp, "search_images", term=" nginx ")
+    (request,) = httpx_mock.get_requests()
+    assert request.url.path == "/api/agents/0/images/search" and dict(request.url.params) == {"term": "nginx"}
+    assert load_spec().query_params("GET", "/agents/{id}/images/search") == {"term"}
+    assert result["term"] == "nginx" and result["count"] == 2
+    first, second = result["items"]
+    assert first["name"] == "nginx" and first["official"] is True and first["starCount"] == 20000 and len(first["description"]) < 130
+    assert second == {"name": "bitnami/nginx", "starCount": 190}
+
+
+@pytest.mark.asyncio
+async def test_search_images_refuses_an_empty_term(mcp: Any, httpx_mock: Any) -> None:
+    assert "term must not be empty" in await call_tool_error(mcp, "search_images", term="  ")
+    assert httpx_mock.get_requests() == []
 
 
 # ── remove ─────────────────────────────────────────────────────────────
@@ -148,15 +285,35 @@ async def test_inspect_image(mcp: Any, httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tag_image(mcp: Any, httpx_mock: Any) -> None:
-    """tag_image tags an existing image."""
+@pytest.mark.parametrize(
+    ("target", "body"),
+    [
+        ("myrepo/app:1.0", {"repository": "myrepo/app", "tag": "1.0"}),
+        ("myrepo/app", {"repository": "myrepo/app"}),
+        ("localhost:5000/app", {"repository": "localhost:5000/app"}),  # the colon is a port
+        ("localhost:5000/app:dev", {"repository": "localhost:5000/app", "tag": "dev"}),
+    ],
+)
+async def test_tag_image(mcp: Any, httpx_mock: Any, target: str, body: dict[str, str]) -> None:
+    """tag_image sends ``{repository, tag}`` (1.x sent ``repo``: 422)."""
     httpx_mock.add_response(
         url="http://localhost:3552/api/agents/0/images/img1/tag",
         method="POST",
-        json={"message": "tagged"},
+        json={"success": True, "data": {"message": "Image tagged successfully"}},
     )
-    result = await call_tool(mcp, "tag_image", source="img1", target="myrepo/app:latest")
-    assert result == {"message": "tagged"}
+    result = await call_tool(mcp, "tag_image", source="img1", target=target)
+    assert result["data"]["message"] == "Image tagged successfully"
+    assert _sent(httpx_mock) == body
+    schema = load_spec().request_body_schema("POST", "/agents/{id}/images/{name}/tag")
+    assert schema is not None and set(schema["properties"]) == {"$schema", "repository", "tag"} and schema["required"] == ["repository"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["", "my app", "repo@sha256:" + "a" * 64])
+async def test_tag_image_refuses_a_target_that_is_not_a_name(mcp: Any, httpx_mock: Any, target: str) -> None:
+    error = await call_tool_error(mcp, "tag_image", source="img1", target=target)
+    assert "target must be" in error and "Nothing was sent" in error
+    assert httpx_mock.get_requests() == []
 
 
 # ── image updates (v3 /images/updates/*) ───────────────────────────────

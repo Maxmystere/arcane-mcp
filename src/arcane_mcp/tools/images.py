@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from ..client import DEFAULT_ENV_ID, agent_path, api_request, try_api_request
+from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
 from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
 from ..previews import ESTIMATE_NOTE, PREVIEW_SCAN, REPORT_ITEMS, byte_count, category, counted, human_size, image_tags, scan
 from ..resolve import resolve_image_id
@@ -35,6 +35,7 @@ from ..safety import (
     secret_bearing_result,
     tool,
 )
+from ..workflows import stream_summary
 
 #: Most containers / projects a ``remove_image`` preview names.
 USED_BY_ITEMS = 10
@@ -223,6 +224,39 @@ def _image_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_NOTHING_SENT = "Nothing was sent."
+
+
+def _reference(value: str, argument: str) -> str:
+    """``value`` as an image reference: stripped, and refused when it is empty or contains whitespace."""
+    reference = value.strip()
+    if not reference or any(char.isspace() for char in reference):
+        raise ToolFailure(
+            f"{argument} must be an image reference such as 'nginx:1.27' (got {clip(value, 80)!r}).",
+            hint=_NOTHING_SENT,
+        )
+    return reference
+
+
+def _has_tag(reference: str) -> bool:
+    """Whether a reference names a tag or digest: a colon in its last path component, or an ``@``.
+
+    ``localhost:5000/app`` has none (the colon belongs to the registry port).
+    """
+    return "@" in reference or ":" in reference.rsplit("/", 1)[-1]
+
+
+def _search_result(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact ``ImageSearchResult``: name, clipped description, stars; ``official`` only when true."""
+    out = pick(item, "name")
+    if item.get("description"):
+        out["description"] = clip(item["description"], 120)
+    out.update(pick(item, "starCount"))
+    if item.get("official"):
+        out["official"] = True
+    return out
+
+
 #: An image reference for the scan tools.  Scans are stored under the complete
 #: image ID, so anything shorter costs one lookup (``resolve.resolve_image_id``).
 ImageRef = Annotated[str, Field(description="Image ID (full or short) or repo:tag.")]
@@ -280,10 +314,17 @@ def register(mcp: FastMCP) -> None:
         )
 
     @tool(mcp)
-    async def pull_image(repository: str, tag: str = "latest", env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Pull image from registry into environment."""
-        body = {"repository": repository, "tag": tag}
-        return await api_request("POST", agent_path(env_id, "images", "pull"), json=body, stream=True)
+    async def pull_image(
+        image: Annotated[str, Field(description='Image reference, e.g. "nginx:1.27" or "ghcr.io/org/app"; without a tag: latest.')],
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Pull an image from its registry onto the Docker host; returns a short summary (activityId, last log lines)."""
+        reference = _reference(image, "image")
+        # ImagePullOptions: ``imageName`` (+ ``tag``).  Arcane appends the tag unless the name carries one
+        # (types/image.go GetFullImageName), so a reference without a tag is pinned to latest here.
+        body = {"imageName": reference} if _has_tag(reference) else {"imageName": reference, "tag": "latest"}
+        result = await api_request("POST", agent_path(env_id, "images", "pull"), json=body, stream=True)
+        return stream_summary("pull_image", result, image=reference if _has_tag(reference) else f"{reference}:latest")
 
     @tool(mcp)
     async def remove_image(
@@ -321,9 +362,21 @@ def register(mcp: FastMCP) -> None:
         return secret_bearing_result(result, reveal=reveal_secrets, action="inspect_image", target=image_id, env_id=env_id)
 
     @tool(mcp)
-    async def tag_image(source: str, target: str, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Tag an existing image with a new repository name."""
-        body = {"repo": target}
+    async def tag_image(
+        source: ImageRef,
+        target: Annotated[str, Field(description='New name as repo or repo:tag, e.g. "myrepo/app:1.0"; without a tag: latest.')],
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Give an image on the Docker host one more name (docker tag); the image itself is not copied or changed."""
+        reference = _reference(target, "target")
+        if "@" in reference:
+            raise ToolFailure(f"target must be repo or repo:tag, not a digest reference ({clip(reference, 80)!r}).", hint=_NOTHING_SENT)
+        # ImageTagRequest is {repository, tag}; the tag of ``repo:tag`` is the part after the last colon
+        # of the last path component (a colon before a slash is a registry port).
+        body: dict[str, Any] = {"repository": reference}
+        if _has_tag(reference):
+            repository, _, tag = reference.rpartition(":")
+            body = {"repository": repository, "tag": tag}
         return await api_request("POST", agent_path(env_id, "images", source, "tag"), json=body)
 
     @tool(mcp)
@@ -374,16 +427,42 @@ def register(mcp: FastMCP) -> None:
         return await api_request("GET", agent_path(env_id, "images", "counts"))
 
     @tool(mcp)
-    async def build_image(dockerfile_content: str, tag: str = "latest", env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Build an image from Dockerfile content."""
-        body = {"dockerfile": dockerfile_content, "tag": tag}
-        return await api_request("POST", agent_path(env_id, "images", "build"), json=body, stream=True)
+    async def build_image(
+        context_dir: Annotated[str, Field(description="Build context: a directory on the Arcane host, or a git repository URL.")],
+        tags: Annotated[list[str], Field(description='Names for the built image, e.g. ["myapp:1.0"].')],
+        dockerfile_content: Annotated[
+            str | None, Field(description="Dockerfile text to build from; omit to use the Dockerfile in the context.")
+        ] = None,
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Build an image on the Arcane host and load it into Docker; returns a short summary (activityId, last log lines)."""
+        context = context_dir.strip()
+        names = [_reference(name, "tags") for name in tags]
+        if not context or not names:
+            raise ToolFailure("build_image needs a context_dir and at least one tag.", hint=_NOTHING_SENT)
+        # BuildRequest (image/handler.go BuildImage): ``contextDir`` is required, ``tags`` is a list, an inline
+        # Dockerfile is ``dockerfileInline`` (``dockerfile`` is a path).  ``load`` puts the result into the
+        # local Docker daemon, as the Arcane UI asks for with the local build provider.
+        body: dict[str, Any] = {"contextDir": context, "tags": names, "load": True}
+        if dockerfile_content is not None:
+            body["dockerfileInline"] = dockerfile_content
+        result = await api_request("POST", agent_path(env_id, "images", "build"), json=body, stream=True)
+        return stream_summary("build_image", result, tags=names)
 
     @tool(mcp)
-    async def search_images(query: str, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Search images by name/query in the environment."""
-        params = {"query": query}
-        return await api_request("GET", agent_path(env_id, "images", "search"), params=params)
+    async def search_images(
+        term: Annotated[str, Field(description='What to search for, e.g. "nginx".')],
+        env_id: str = DEFAULT_ENV_ID,
+    ) -> Any:
+        """Search Docker Hub for images by name (docker search): name, description, stars, official."""
+        wanted = term.strip()
+        if not wanted:
+            raise ToolFailure("term must not be empty.", hint=_NOTHING_SENT)
+        # GET .../images/search reads ``term`` (image/handler.go SearchImagesInput); Docker returns at most 25 results.
+        body = await api_request("GET", agent_path(env_id, "images", "search"), params={"term": wanted})
+        found = nested(body, "data")
+        items = [_search_result(item) for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+        return {"term": wanted, "count": len(items), "items": items}
 
     @tool(mcp)
     async def get_image_history(image_id: ImageRef, env_id: str = DEFAULT_ENV_ID) -> Any:

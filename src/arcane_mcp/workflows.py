@@ -274,16 +274,14 @@ def _stream_step(body: Any, error: ToolFailure | None) -> dict[str, Any]:
     return step
 
 
-def action_summary(action: str, project_id: str, project_name: str | None, result: Any) -> dict[str, Any]:
-    """The short result of one streamed project action that Arcane reported as done.
+def stream_summary(action: str, result: Any, **subject: Any) -> dict[str, Any]:
+    """The short result of one streamed action that Arcane reported as done.
 
-    ``{"success": true, "action", "project": {id, name}, "activityId",
-    "log_lines", "log_tail": [last lines], "warnings"}`` — a few hundred
-    characters instead of a whole pull / build log (the complete log is the
-    activity's: ``get_activity(activityId)``).  A redeploy whose own image pull
-    failed additionally says ``"images_pulled": false`` with a ``note``:
-    Arcane deploys with the local images then and still ends the stream with
-    ``done`` (``project/service.go`` RedeployProject).
+    ``{"success": true, "action", **subject, "activityId", "log_lines",
+    "log_tail": [last lines], "warnings"}`` — a few hundred characters instead
+    of a whole pull / build log (the complete log is the activity's:
+    ``get_activity(activityId)``).  ``subject`` says what was acted on
+    (``image="nginx:1.27"``, ``project={...}``).
 
     ``api_request(stream=True)`` raises for a stream that failed or was cut
     off, so this only sees what it accepted as a success; anything else is
@@ -296,7 +294,7 @@ def action_summary(action: str, project_id: str, project_name: str | None, resul
             result=result if isinstance(result, Mapping) else None,
         )
     logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
-    summary: dict[str, Any] = {"success": True, "action": action, "project": {"id": project_id, "name": project_name}}
+    summary: dict[str, Any] = {"success": True, "action": action, **subject}
     if result.get("activityId"):
         summary["activityId"] = result["activityId"]
     summary["log_lines"] = len(logs)
@@ -304,7 +302,19 @@ def action_summary(action: str, project_id: str, project_name: str | None, resul
     warnings = [clip(line, _ACTION_LINE_CHARS) for line in logs if _PULL_WARNING in line or line.lstrip().upper().startswith("WARNING")]
     if warnings:
         summary["warnings"] = warnings[:3]
-    if any(_PULL_WARNING in line for line in warnings):
+    return summary
+
+
+def action_summary(action: str, project_id: str, project_name: str | None, result: Any) -> dict[str, Any]:
+    """:func:`stream_summary` of a project action: ``"project": {id, name}`` says which project.
+
+    A redeploy whose own image pull failed additionally says
+    ``"images_pulled": false`` with a ``note``: Arcane deploys with the local
+    images then and still ends the stream with ``done``
+    (``project/service.go`` RedeployProject).
+    """
+    summary = stream_summary(action, result, project={"id": project_id, "name": project_name})
+    if any(isinstance(line, str) and _PULL_WARNING in line for line in result.get("logs") or []):
         summary["images_pulled"] = False
         summary["note"] = (
             "Arcane could not pull the images and redeployed with the images already on the host, "
