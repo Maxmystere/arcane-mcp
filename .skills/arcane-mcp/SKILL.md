@@ -2,7 +2,7 @@
 name: arcane-mcp
 description: >
   MCP server that exposes the Arcane Docker management API to AI agents.
-  123 tools across 14 modules — containers, images, volumes, networks,
+  121 tools across 14 modules — containers, images, volumes, networks,
   Compose projects, registries, vulnerability scanning, webhooks, system,
   updater, agents/environments, ports, activities/events, and the safety layer.
   Requires Arcane v3+. Built with FastMCP (Python), managed with UV.
@@ -63,15 +63,15 @@ import — and reads `ARCANE_BASE_URL` / `ARCANE_API_KEY`.
   replays the body correctly.
 - The authority for any contract question is the server's own spec: `GET /api/openapi.json`.
 
-## Tool Categories (123 tools, 14 modules)
+## Tool Categories (121 tools, 14 modules)
 
 | Module | Tools | Description |
 |--------|-------|-------------|
 | **Containers** | 16 | Lifecycle: list, inspect, create (always starts), start, stop, restart, kill, pause, unpause, remove, redeploy, commit, update, auto-update, counts; `get_container_logs` (last lines, `tail` / `search`). No exec or stats: websocket-only in Arcane. |
-| **Images** | 19 | Pull, remove, tag, prune, build, search, upload, history, export, attestations, vulnerability scan, update checks (`/images/updates/*`) |
-| **Volumes** | 15 | Create, inspect, remove, prune, backup/restore, workspace browse and file read. No tool writes files into a volume |
+| **Images** | 17 | Pull, remove, tag, prune, build, Docker Hub search, history, attestations, vulnerability scan, update checks (`/images/updates/*`) |
+| **Volumes** | 14 | Create, inspect, remove, prune, backup/restore, workspace browse and file read. No tool writes files into a volume or downloads a backup |
 | **Networks** | 9 | Create, inspect, remove, connect/disconnect (`?action=connect|disconnect`), prune, topology, counts |
-| **Projects** | 17 | Multipart deploy, PATCH update, plain DELETE teardown, down/restart/archive/unarchive/update-services, deploy (up/redeploy/pull), build, compose, workspace file, runtime, counts |
+| **Projects** | 21 | Multipart deploy, PATCH update, plain DELETE teardown, `project_up` / down / restart / archive / unarchive / update-services, deploy (up/redeploy/pull), build, compose, workspace file, runtime, counts |
 | **System** | 9 | Docker info/version, prune, **HEAD** health, upgrade jobs, bulk container start/stop |
 | **Environments** | 5 | List, get, create, update (PATCH), remove — "agents" in v3, tool names unchanged |
 | **Registries** | 6 | List, create, get, update (PATCH), delete, test — global at `/api/registries` |

@@ -314,13 +314,35 @@ then progress/log lines, then exactly one of `{"done":true}` or
 HTTP status is 200 even when the operation fails — the failure is the `error` line.
 
 Everything else is plain JSON, including `POST .../updater/run`,
-`POST .../system/prune`, `POST .../system/upgrade` and
-`POST .../volumes/{volumeName}/backups` (`parse_stream_response` copes with a
-single JSON document, so the existing tools still work, but they are not streams).
+`POST .../system/prune`, `POST .../system/upgrade/jobs` and
+`POST .../volumes/{volumeName}/backups`. The last one answers **202** with
+`{success, data: VolumeBackupEntry}` — the backup is queued as an activity
+(`volume/children/backup/handler.go:152-164` → `service.go:1193-1224` `StartBackup`),
+the entry has `status: "running"` (`types/backup.go:276-278`: `running`,
+`succeeded`, `failed`) and an `activityId`. Read as a stream (1.x) the record was
+lost; `create_volume_backup` reads it as JSON since Phase 6.
 Other non-JSON responses: `text/event-stream` on `GET /stream` and
 `GET /agents/{id}/system/upgrade/progress`; `application/octet-stream` downloads
 (`.../logs/download`, `.../backups/{id}/download`, `.../workspace/file/download`,
-`.../images/{name}/export`, `.../vulnerabilities/export` (CSV)).
+`.../images/{name}/export`, `.../vulnerabilities/export` (CSV)). Of these only the
+log download has a tool (`get_container_logs`, streamed); `get_image_export` and
+`download_volume_backup` parsed an archive as JSON and were removed in Phase 6.
+
+### 2.5 Request shapes checked in Phase 6 (spec and Go source, v3.1.1)
+
+| Request | What it takes | Evidence |
+|---|---|---|
+| `GET .../images/search` | query `term` (not `query`); asks the Docker daemon to search Docker Hub (`ImageSearch`, at most 25 results); answer `{success, data: [{name, description, starCount, official, automated}]}` | `image/handler.go:80-83`, `image/service.go:684-707` |
+| `POST .../images/pull` | `{imageName, tag?, auth?, credentials?}`; the reference pulled is `imageName:tag` unless `tag` is empty, or is `latest` and `imageName` already contains a colon | `types/image.go:296-304` `GetFullImageName`, `image/handler.go:308-311` |
+| `POST .../images/{name}/tag` | `{repository, tag?}`; target is `repository[:tag]` | `image/handler.go:195-215`, `image/service.go:606-617` |
+| `POST .../images/build` | `BuildRequest`: `contextDir` required (a directory on the Arcane host or a git URL), `tags` is a list, `dockerfile` is a **path**, inline text is `dockerfileInline`; `load` puts the image into the local daemon (the UI sends `load: true` for the local provider) | `image/handler.go:368-371`, `build/service.go:298-314`, `frontend/src/lib/components/action-buttons.svelte:514-519` |
+| `POST .../images/upload` | `{uploadId}` (required) of a finished upload session — not a file. No tool | `image/handler.go:541-549` |
+| `POST .../networks` | `{name, options: {driver, internal, attachable, labels, ipam, ...}}`; no top-level `driver` | `network/handler.go:50-53, :141-153` |
+| `POST .../projects/{id}/deploy?action=up` | `ProjectService.DeployProject`: compose up with the stored file — images pulled / built when missing (pull policy from the options, the project or the `defaultDeployPullPolicy` setting, else `missing`), containers that diverged are recreated (`RecreateDiverged`), orphans removed only for GitOps projects or with `removeOrphans`. `redeploy` is `PullProjectImages` + the same deploy | `project/handler.go:382-392`, `project/service.go:1353-1437, :1885-1932`, `pkg/projects/coordinator.go:42-93`, `pkg/projects/cmds.go:128-132` |
+| `PATCH .../projects/{id}` | `name`, `composeContent`, `envContent`, `overrideContent`; **only the submitted fields are applied** (`SubmittedFields`), so `{envContent}` alone replaces the `.env` and leaves the compose file | `project/handler.go:701-737`, `project/service.go:3244-3390` |
+| `GET .../projects/{id}/compose` | the project with `composeContent` **and** `envContent` (`IncludeComposeContent`, `IncludeEnvState`); `envContent` is omitted when there is no `.env` | `project/handler.go:653-660` |
+| `GET .../projects/{id}/workspace/file` | query `relativePath` names the file; without it the path is the project directory → 400 "workspace path is a directory". The compose, override and `.env` files are "not part of the workspace" (403) | `project/children/workspace/service.go:69-76, :171-189`, `pkg/projects/workspace.go:9-24` |
+| `POST .../updater/run` | body `UpdaterOptions {dryRun, forceUpdate, type, resourceIds}`; see §3 "Scoped runs" | `types/updater.go:28-35` |
 
 ## 3. Updater
 
@@ -504,6 +526,34 @@ progress makes it fail), starts an `auto_update` activity with metadata
 (`service.go:344-351`, `:381-390`) and **one updater-history row per item**
 (`RunRecorder.RecordUpdateRun`, engine `results.go:42-47` →
 `service.go:1803-1819`) with status `skipped`.
+
+#### Scoped runs (`type` + `resourceIds`; read in the source, not observed live)
+
+With `resourceIds` the run is limited to the containers they match
+(`updater/service.go:354-357` → `applyScopedUpdates`, `:434-506`
+`scopedContainerIDs`):
+
+| `type` | A `resourceId` is | Matching |
+|---|---|---|
+| `""` / `container` | a container ID | used as given; each container is handed to `engine.UpdateContainer` |
+| `project` | a project ID, or `compose:<name>` | the lower-cased compose project name (from the project record, or the part after `compose:`) against each container's `com.docker.compose.project` label; services that are built locally or have `pull_policy: never` are skipped with that reason |
+| `image` | an image ID or reference | against each container's image ID or its normalised configured reference |
+| anything else | — | 400 `unsupported scoped update type` |
+
+No container matches → 400 "no compose-managed containers matched the requested
+resources" (`common/errors.go:45`). For `project` / `image`, running containers
+go through `ApplyPending` restricted to the scope (only pending updates are
+applied); stopped ones, and everything with `type: container`, through
+`UpdateContainer`. A scoped run has no overall deadline
+(`service.go:337-341`: `DefaultAutoUpdateApply` only applies without
+`resourceIds`). `compose:<name>` is the pseudo-ID of a compose project Arcane
+found on the host but does not manage (§2.3): this is the only API route that
+updates such a project. `dryRun` and `automatic` apply to scoped runs too.
+`run_updater(scope=, targets=)` sends this body; project names are resolved to
+IDs first, container names / short IDs to the complete ID.
+
+`UpdaterResult.success` is `omitempty`: it is absent when false. The tool's
+report derives its verdict from `failed` and the items.
 
 `automatic` (query, boolean): `IgnoreSettingsExclusions: !input.Automatic`
 (`handler.go:55`). **Without `automatic=true` a manual run also updates

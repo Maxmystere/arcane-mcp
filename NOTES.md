@@ -145,18 +145,18 @@ in `KNOWN_DRIFT` in `tests/test_spec_routes.py` with the same wording.
 |---|---|---|---|---|
 | `list_containers` | `GET /containers?all=` | `all` is not a parameter | ignored; list always includes stopped containers | 3 — **fixed** (`d8f5cbe`, argument removed) |
 | `list_webhooks` | `GET /webhooks?start=&limit=` | endpoint takes no query params and is not paginated | ignored; works by accident | 3 — **fixed** (`6cc548b`, window cut client-side) |
-| `search_images` | `GET /images/search?query=` | parameter is `term` | 400 "term is required" — tool is broken | 6 |
-| `pull_image` | `POST /images/pull` | sends `repository`; schema wants `imageName` (+`tag`) | 422 — tool is broken | 6 |
-| `tag_image` | `POST /images/{name}/tag` | sends `repo`; schema wants `repository` | 422 — tool is broken | 6 |
+| `search_images` | `GET /images/search?query=` | parameter is `term` | 400 "term is required" — tool is broken | 6 — **fixed** (`28af88b`) |
+| `pull_image` | `POST /images/pull` | sends `repository`; schema wants `imageName` (+`tag`) | 422 — tool is broken | 6 — **fixed** (`28af88b`) |
+| `tag_image` | `POST /images/{name}/tag` | sends `repo`; schema wants `repository` | 422 — tool is broken | 6 — **fixed** (`28af88b`) |
 | `commit_container` | `POST /containers/{id}/commit` | always sends `repo`; schema wants `repository` | 422 — tool is broken | 6 — **fixed** (`81fcc53`) |
-| `build_image` | `POST /images/build` | sends `tag`; schema wants `tags` (array) and requires `contextDir` | 422 — tool is broken | 6 |
-| `create_network` | `POST /networks` | always sends top-level `driver`; schema is `{name, options: {driver, ...}}` | 422 — tool is broken | 6 |
+| `build_image` | `POST /images/build` | sends `tag`; schema wants `tags` (array) and requires `contextDir` | 422 — tool is broken | 6 — **fixed** (`28af88b`) |
+| `create_network` | `POST /networks` | always sends top-level `driver`; schema is `{name, options: {driver, ...}}` | 422 — tool is broken | 6 — **fixed** (`a4d7837`) |
 | `create_container` | `POST /containers` | `env` and `labels` sent as strings; schema wants array / object | 422 when given (review finding 10) | 6 — **fixed** (`81fcc53`) |
 | `create_environment` | `POST /agents` | sends `accessToken` (not a field) and `apiUrl` (read-only) | 422 | 5 | — **fixed** (`2a45a1c`)
 | `update_environment` | `PATCH /agents/{id}` | same | 422 when either is given | 5 | — **fixed** (`2a45a1c`)
-| `remove_image` | `DELETE /images/{id}` | sends `force` in a JSON body; it is a query param, no body defined | `force` is ignored | 6 |
-| `update_container` | `POST /containers/{id}/update` | sends `{}`; operation has no body (only `?async=`) | harmless noise | 2 |
-| `prune_system` | `POST /system/prune` | sends booleans; schema wants `{mode, until}` objects per category | 422 expected (Go decoder alone would accept booleans) | 4 |
+| `remove_image` | `DELETE /images/{id}` | sends `force` in a JSON body; it is a query param, no body defined | `force` is ignored | 6 — **fixed** in Phase 4 |
+| `update_container` | `POST /containers/{id}/update` | sends `{}`; operation has no body (only `?async=`) | harmless noise | 2 — **fixed** in Phase 4 |
+| `prune_system` | `POST /system/prune` | sends booleans; schema wants `{mode, until}` objects per category | 422 expected (Go decoder alone would accept booleans) | 4 — **fixed** in Phase 4 |
 
 Not expressible as a spec mismatch but found on the way (not in `KNOWN_DRIFT`):
 
@@ -165,8 +165,10 @@ Not expressible as a spec mismatch but found on the way (not in `KNOWN_DRIFT`):
   asks for all. (Phase 4, with the prune previews.)
 * `stop_container` / `restart_container` `timeout`: nothing to send it to — **removed** (`7605129`).
 * `create_volume_backup` and `trigger_upgrade` parse their responses as NDJSON
-  streams; those endpoints answer plain JSON. Harmless (the parser accepts a
-  single document) but the "stream" label is wrong.
+  streams; those endpoints answer plain JSON. ~~Harmless (the parser accepts a
+  single document) but the "stream" label is wrong.~~ Not harmless for the
+  backup: its record was lost — **fixed** (`2e9573c`); `trigger_upgrade`
+  sends a plain JSON request to `/system/upgrade/jobs` and reads JSON.
 * `create_registry` / `update_registry`: the tool argument is called `password`
   but is sent as `token`, which is the correct field name.
 
@@ -1939,6 +1941,297 @@ for `full` is lowered to 69,000.
 * Phase 8: README table of unsupported capabilities (above), `ARCANE_MCP_MAX_LOG_BYTES`
   in the configuration table, CHANGELOG.
 
+## Phase 6, part B — everything else that was wrong against the spec
+
+Nine code commits on top of `4038aa4`, each checked against
+`docs/arcane-openapi-v3.1.1.json` and the Go source at tag v3.1.1 (evidence with
+file and line in `docs/api-notes.md` §2.4, §2.5 and §3 "Scoped runs"). 121 tools
+are registered (119 with `ARCANE_MCP_CONFIRM=none`); before: 123 / 121.
+
+| Commit | What |
+|---|---|
+| `354b991` | `upload_image`, `get_image_export`, `download_volume_backup` removed; the route guard reports a missing required body and a JSON-parsed file download |
+| `28af88b` | `search_images` (`term`), `pull_image` (`imageName`), `tag_image` (`repository` / `tag`), `build_image` (`contextDir`, `tags`, `dockerfileInline`) |
+| `a4d7837` | `create_network`: `options.driver` |
+| `2e9573c` | `create_volume_backup` reads the 202 JSON answer and returns the backup record |
+| `b4934e4` | new `project_up` (`deploy?action=up`) |
+| `8113bf6` | `update_project(env_content=...)` |
+| `c632dd4` | `run_updater(scope=, targets=)` and a short report of the executed run |
+| `8a59b94` | the registry tools lose their unused `env_id` |
+| `6fd56bb` | `get_project_file` takes `path` (`relativePath`) |
+
+### `KNOWN_DRIFT` is empty
+
+| Entry | Fix |
+|---|---|
+| `search_images` `query:query` | sends `term`. The endpoint is Docker's registry search (Docker Hub), not a search of the local images: the description says so; the result is `{term, count, items: [{name, description (120 chars), starCount, official?}]}` |
+| `pull_image` `repository` / missing `imageName` | one argument `image` (`nginx:1.27`, `ghcr.io/org/app`). Body `{imageName}`; `tag: "latest"` is added only when the reference has no tag or digest (a colon before the last `/` is a registry port). Whitespace in a reference is refused before the request |
+| `tag_image` `repo` / missing `repository` | `target` stays one `repo[:tag]` argument and is split into `{repository, tag}`; a digest reference is refused |
+| `build_image` `tag` / missing `contextDir` | `context_dir` (required: a directory on the Arcane host or a git URL), `tags` (list, at least one), `dockerfile_content` (optional, sent as `dockerfileInline`; the spec's `dockerfile` is a path). `load: true` is always sent so the image ends up in the local Docker daemon, as the Arcane UI does for the local build provider |
+| `create_network` top-level `driver` | `{name, options: {driver}}` |
+
+Already fixed by earlier phases and only re-checked here (tests exist):
+`remove_image` `force` as a query parameter
+(`test_image_safety.py`), `list_webhooks` without `start` / `limit`
+(`6cc548b`), `prune_system` mode objects, `update_container` without a body,
+`trigger_upgrade` as plain JSON on `/system/upgrade/jobs`.
+
+`pull_image` and `build_image` return the short stream summary the project
+actions return (`workflows.stream_summary`: `success`, `action`, `image` /
+`tags`, `activityId`, `log_lines`, `log_tail` — the last five lines) instead of
+the whole pull / build log cut by the budget. No tool returns a raw action
+stream any more.
+
+### The route guard found three more tools that could not work
+
+`check_request` in `tests/test_spec_routes.py` had two blind spots: it only
+looked at a body when one was sent, and it never looked at the answer. Two new
+problem codes:
+
+* `body-required` — no body although the operation's `requestBody` is required;
+* `response-not-json` — a GET whose 200 declares no JSON content (Huma declares
+  none for a streamed answer; on a GET that is a file download or an event
+  stream). `FILE_DOWNLOADS` lists the one tool that reads such an answer on
+  purpose, `get_container_logs` (streamed, bounded).
+
+They found exactly three tools, all removed (same reasoning as review finding
+13: a tool that can only fail costs schema space in every request and invites a
+call that cannot work):
+
+| Tool | Why it could not work |
+|---|---|
+| `upload_image` | posted no body; `POST .../images/upload` requires `{uploadId}` of a finished upload session (`image/handler.go:541-549`) — 422. The server cannot create that session from a tool argument |
+| `get_image_export` | `GET .../images/{name}/export` streams a tar archive; the tool read all of it into memory and then failed with "body is not JSON" |
+| `download_volume_backup` | the same with `GET .../volumes/backups/{id}/download` |
+
+For the README's table of unsupported capabilities (Phase 8), in addition to
+the rows of part A:
+
+| Capability | Why there is no tool | What to use |
+|---|---|---|
+| Upload an image archive (`docker load`) | needs a chunked upload session and the archive's bytes; neither can come from a model | the Arcane UI, or `pull_image` |
+| Download an image export or a volume backup | binary archives of any size; an MCP result is text | the Arcane UI; `list_volume_backups` shows what exists, `restore_volume_backup` uses one in place |
+
+### `create_volume_backup`
+
+The endpoint answers 202 with one JSON document (`VolumeBackupEntry`, status
+`running`, with an `activityId`); the backup itself runs as an activity. Read as
+an action stream the answer became `{"success": true, "logs": []}` — the record
+was lost (the regression test fails with a `KeyError` on the old code). Result
+now: `{started, backup: {id, volumeName, createdAt, status, size, type},
+activityId, note}`. The three optional body fields (`destination`, `policyId`,
+`s3DestinationId`) are not exposed.
+
+Seen on the way, not changed: backup fixtures in the volume tests use the status
+`completed`; v3.1.1 has `running` / `succeeded` / `failed`
+(`types/backup.go:276-278`). No code depends on the value.
+
+### `project_up`
+
+`POST .../projects/{id}/deploy?action=up` is in the spec (`action` enum `up,
+redeploy, pull`) and is `ProjectService.DeployProject` — the deploy that
+`redeploy` runs after its pull. Sent with empty `ProjectDeployOptions`: images
+are pulled or built only when missing, containers whose configuration or image
+differs from the compose file are recreated (`RecreateDiverged`), volumes are
+kept, orphans are removed only for GitOps-managed projects.
+
+* **Classification: `destructive`, idempotent, gated.** Decided by what it does:
+  on a stopped project it only creates and starts, but on a running project
+  whose compose file was changed (by `update_project`, the UI or GitOps) it
+  replaces the containers that diverged, and whatever those kept outside volumes
+  is gone. It is also the step at which a stored compose file — privileged
+  containers, host mounts — starts to run. Same gate as `redeploy_project`; a
+  second call on an up-to-date project changes nothing (idempotent).
+* Result: `workflows.action_summary` through an executor shared with
+  `redeploy_project` (`workflows._run_deploy`), no `images_pulled` note (there
+  is no pull that could have failed first).
+* `deploy_project` ("created stopped — start it with ...") and the warning of
+  `project_down` now point at `project_up`; `update_project` names both.
+* No GET of its own; like the other gated project tools it resolves with
+  `fresh=True, verify=True`.
+* For Phase 7: `project_up` belongs in `core` next to `project_down` (the
+  brief's list predates the tool). `CORE_TO_BE` in `tests/test_descriptions.py`
+  is unchanged.
+
+### `update_project(env_content=...)`
+
+`envContent` is a writable field of the PATCH body and the handler applies only
+the submitted fields, so the three arguments are independent. Rules, the same
+as for `compose_content`:
+
+* `refuse_masked_content(env_content, ".env file")` before any request, in
+  every mode;
+* one `GET .../compose` (it carries `composeContent` and `envContent`) serves
+  both comparisons; a missing `envContent` is an empty file;
+* proposal: `changes` gains `.env: adds A; REMOVES B; changes C` (variable
+  names only — a name is not a secret, a value may be), `env` holds the name
+  lists and `secret_values_changed`, `env_diff` is the unified diff of the two
+  **redacted** files (`compose.unified_diff`, so a line that differs only in a
+  secret value does not appear). `env_diff` keeps its line structure in the
+  elicitation text like `diff`;
+* no risk analysis for an `.env` file: `risk_level` / `risks` / `plan` are only
+  there when a compose file is sent. A variable can switch on something the
+  compose file reads (`${PRIVILEGED:-false}`): `compose_plan` flags such
+  settings on the compose side as "from a variable", and that flag is not
+  re-evaluated against the new `.env`. Listed as open.
+
+Not verified: what Arcane does with `envContent: ""` (the write path skips an
+empty value when *creating*; for an update the source was not followed to the
+end). The description says "replaces the current one" and nothing more.
+
+### `run_updater`: `scope` / `targets`, and a short report
+
+`UpdaterOptions` has `type` and `resourceIds` (`docs/api-notes.md` §3 "Scoped
+runs"). Two arguments instead of one per kind keep the schema small:
+`scope: project | container | image` and `targets: list[str]` (at most 20; both
+or neither).
+
+* `project`: names and UUIDs go through `resolve_project(fresh=True)`;
+  `compose:<name>` — the pseudo-ID `projects_with_updates` shows as
+  `discoveredRef` — is sent as it is. That closes the open issue "untracked
+  compose projects cannot be updated": `resolve.check_reference`'s hint now
+  names this call.
+* `container`: one inspect GET per target turns a name or short ID into the
+  complete ID (the scoped path hands the ID to the engine as given); an unknown
+  container is that request's 404 and nothing is proposed.
+* `image`: sent as given (Arcane normalises the reference itself).
+* The dry run takes the same scope.
+* `forceUpdate` is not exposed.
+
+The executed run now goes through an executor and returns
+`updater._run_summary`: the counters, `activityId`, `duration`, and at most 20
+each of `updated_items` (`from` → `to`), `failed_items` (`error`) and
+`not_updated` (`reason`) — instead of `UpdaterResult` with the `details` of
+every resource (closes "Open after Phase 4": "run_updater's real run returns
+Arcane's UpdaterResult as it is"). `success` is false when an item failed
+(`UpdaterResult.success` is `omitempty`, i.e. absent when false); a run that
+ran to its end and partly failed *returns* that report, as
+`update_project_images` does.
+
+Changed for callers: the confirmation token of `run_updater` stores an executor
+with `{env_id, params, body}` instead of an endpoint, and the `target` of a
+scoped run is `"<scope>: <ids>"`.
+
+### `trigger_webhook`
+
+Decided in part A and unchanged: removed, not moved to the v3 route.
+`POST /api/webhooks/trigger/{token}` exists in v3.1.1 but is hidden from the
+spec and authenticated by the hook's token alone, so a tool would take that
+credential as a model-supplied argument (Phase 5 rule); what a hook does is
+available directly (`redeploy_project`, `project_up`, `update_container`,
+`run_updater`).
+
+### Two more "argument that is never sent / never enough" bugs
+
+* **Registry tools' `env_id`** (open after Phase 5): removed from all six.
+  Guard: `tests/test_default_env.py::test_a_tool_that_takes_env_id_sends_it`
+  drives every tool that has the argument and requires it in a request path.
+* **`get_project_file`** sent no `relativePath`, i.e. asked for the project
+  directory: 400 "workspace path is a directory". New required `path`. There is
+  still no tool that *lists* a project's workspace
+  (`GET .../projects/{id}/workspace?path=`); left out to keep the schema small —
+  the compose file names the files a project uses.
+
+### Schema size after this step (`tests/test_descriptions.py`)
+
+| Tool set | Tools | Before (part A) | After |
+|---|---|---|---|
+| full | 121 (was 123) | 67,784 | 68,888 |
+| readonly | 56 (was 58) | 38,641 | 38,178 |
+| core (to be) | 24 | 18,286 | 18,446 |
+| Hermes 30 | 30 | 23,627 | 23,627 |
+
+`full` grew although two tools went: every parameter of the five rewritten
+tools now has a description, and `project_up`, `env_content`, `scope` /
+`targets` and `path` are new. It is 112 characters under its ceiling (69,000);
+the next addition to `full` has to raise the ceiling on purpose.
+
+### The Hermes deployment — what changed for the 30 tools
+
+Nothing. `uv run python -m tests.hermes_report` at `4038aa4` and at `6fd56bb`
+prints the same table, character for character (annotations, default result
+sizes, schema sizes), and none of the 30 tools was edited:
+`pull_project_images` and `redeploy_project` still send the same single POST
+(`redeploy_project` through the shared `_run_deploy`, same body `{"build":
+true}`, same progress line, same summary).
+
+### Open-issue lists walked
+
+"Open after Phase 3":
+
+| Item | State |
+|---|---|
+| `get_registry` / `list_environments(detail=True)` unredacted | closed in Phase 4 / 5 |
+| audit log stores whole results | closed in Phase 4 |
+| `pull_project_images` / `redeploy_project` ungated | closed in Phase 4 (`pull_project_images` stays ungated by decision) |
+| `timeout`, `KNOWN_DRIFT` entries | closed: part A and this step; the table is empty |
+| README / CHANGELOG / SKILL describe 1.0 | Phase 8 (only counts and tool names were corrected here) |
+| suite run time | about 2 min 50 s now (4,702 tests) |
+| read in the source only (short IDs in paths, sort columns, ...) | unchanged: needs a live Arcane |
+
+"Phase 3 review fixes": (19) text block + `structuredContent` = twice the budget
+— left, a decision for the owner as recorded there.
+
+"Open after Phase 4" / "Phase 4 — integration":
+
+| Item | State |
+|---|---|
+| `agent_token`, stubs, `trigger_webhook` | closed in Phase 5 / part A |
+| `KNOWN_DRIFT` list | closed here |
+| `run_updater`'s real run returns `UpdaterResult` as it is | **fixed here** (`c632dd4`) |
+| `remove_volume` names users from one page of 100 containers | left: preview text only (users beyond the page are shown as short IDs, nothing is hidden); a second page costs a request on every removal |
+| not verifiable without a live Arcane | unchanged |
+
+"Open after the Phase 4 review fixes":
+
+| Item | State |
+|---|---|
+| (2) cascade not computed for images / networks | left: the counts are marked as minimums; computing it means re-implementing Arcane's prune plan |
+| (8) by-name-only masking gaps (bare `password: x` in prose, argv pairs, unmarked base64) | left: heuristics of the mask, no spec question; each widening has cost false positives before |
+| (3) fixed head of the confirmation text bounded per line, not as a whole | left; `env_diff` is a trailing preview and is cut like `diff`, the verdict line `changes` is one bounded line also with the `.env` part |
+| (11) `build.secrets` / `build.ssh`, `extends`, `include`, `env_file` not analysed | left (named in the plan's `notes`); new here: a new `.env` is not evaluated against the compose file's variables |
+
+"Open after Phase 5": `UNDESCRIBED` is empty; the registry tools' `env_id` is
+gone; the rest is Phase 8 or needs a live Arcane.
+
+### Deviations and decisions
+
+* Three tools removed that the brief does not name (above).
+* `pull_image` has one `image` argument instead of the spec's `imageName` +
+  `tag` pair; `tag_image` keeps `target` and splits it.
+* `build_image` always sends `load: true` and exposes none of the other
+  `BuildRequest` options (`push`, `platforms`, `buildArgs`, `noCache`, ...).
+* `project_up` is classified destructive although "start" sounds harmless.
+* `run_updater` takes `scope` + `targets`, not three id lists; `container`
+  targets cost one GET each before the proposal.
+* `create_network` got no new options (`internal`, `attachable`, `labels`).
+* `README.md` and `.skills/arcane-mcp/SKILL.md` were corrected only where they
+  named a removed tool or a wrong count; the rewrite is Phase 8.
+
+### Not verifiable without a live Arcane
+
+* Every body and parameter above is from the spec and the Go source; none was
+  sent to a server. In particular: that Huma accepts `{imageName}` without
+  `tag`; that a build with `load: true` and an inline Dockerfile works with the
+  local provider (the build engine is an external module); the 25-result limit
+  of the registry search (Docker's default, not set by Arcane).
+* `deploy?action=up` on a running, unchanged project is a no-op (compose's
+  `RecreateDiverged`) — the reason for `idempotent`.
+* Scoped updater runs: that `engine.UpdateContainer` needs the complete
+  container ID (the tool resolves it either way), and the item list a scoped
+  run returns.
+* `PATCH` with `{envContent: ""}`.
+
+### Open after Phase 6 part B
+
+* Phase 7: `project_up` in `core`; `get_container_logs` in `core` and
+  `readonly` (part A).
+* Phase 8: README rows for the removed tools (above), CHANGELOG entry from the
+  list below, the `full` schema ceiling.
+* A new `.env` is not checked against risky compose settings that read a
+  variable.
+* No tool lists a project's workspace files.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -2265,3 +2558,41 @@ From Phase 6 part A:
   entry the call sent is replaced by `[redacted]` wherever Arcane quotes it.
 * Python API: new `arcane_mcp.logs`, `client.api_download`,
   `listing.labels_to_dict`, `listing.split_command`.
+
+From Phase 6 part B:
+
+* **Removed tools** (they could only fail): `upload_image`, `get_image_export`,
+  `download_volume_backup`. 121 tools remain (119 with `ARCANE_MCP_CONFIRM=none`).
+* **New tool `project_up`** (`project`, `env_id`): compose up; asks for
+  confirmation; returns the short action summary.
+* **`search_images(term)`** — `query` is renamed `term`; the result is
+  `{term, count, items}` with compact Docker Hub results instead of Arcane's envelope.
+* **`pull_image(image)`** — `repository` and `tag` are replaced by one image
+  reference; the result is a short summary (`success`, `action`, `image`,
+  `activityId`, `log_lines`, `log_tail`) instead of the parsed stream (`logs`, `done`).
+* **`build_image(context_dir, tags, dockerfile_content=None)`** — `context_dir`
+  and `tags` (a list) are required, `tag` is gone, `dockerfile_content` is
+  optional; the result is the same short summary with `tags`.
+* **`tag_image`**: a `target` that is a digest reference or contains whitespace
+  is refused; `repo:tag` is sent as `{repository, tag}`.
+* **`create_network`**: the body is `{name, options: {driver}}` (it was rejected before).
+* **`create_volume_backup`** returns `{started, backup, activityId, note}`
+  instead of `{success, logs}`.
+* **`update_project`**: new optional `env_content`; the error text for a call
+  without fields names it; proposals may carry `env` and `env_diff`, and
+  `changes` may have a `.env: ...` part. The warning text changed.
+* **`run_updater`**: new optional `scope` and `targets`; the executed run
+  returns a short report (`success`, counters, `activityId`, `duration`,
+  `updated_items`, `failed_items`, `not_updated`) instead of Arcane's
+  `{success, data: UpdaterResult}`; `success` is false when an item failed.
+* **Registry tools** (`list_registries`, `get_registry`, `create_registry`,
+  `update_registry`, `delete_registry`, `test_registry`): the `env_id` argument
+  is removed (it was never used); passing it is an argument error.
+* **`get_project_file`**: new required `path` (the file inside the project
+  directory); without it the call could only fail.
+* **Descriptions** of `deploy_project`, `update_project`, `get_project_file`,
+  `list_registries`, `list_volume_backups`, `run_updater` and of the rewritten
+  image / network tools changed; the warning of `project_down` names `project_up`.
+* Python API: new `workflows.stream_summary`, `workflows.PROJECT_UP`,
+  `workflows.run_project_up`, `compose.env_variables`, `compose.env_diff`,
+  `compose.env_changes_text`; `updater.RUN_UPDATER` executor.

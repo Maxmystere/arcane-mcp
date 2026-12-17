@@ -19,18 +19,23 @@ with a catch-all response.  The outgoing requests are captured and compared to
   the schema's required writable fields must be present.  Arcane's schemas are
   ``additionalProperties: false``: Huma answers 422 to an unknown field
   (``body-extra``) and silently ignores a ``readOnly`` one (``body-readonly``).
+* a body the operation requires must be sent (``body-required``), and a GET
+  must answer with JSON (``response-not-json``): a tool that reads a file
+  download on purpose is listed in :data:`FILE_DOWNLOADS`.
 
 Tools that only hand back a ``confirmation_token`` are followed through
 ``confirm_operation`` so the route they *would* call is checked too.
 
 Because arguments come from the input schema, the guard keeps working when
-tool signatures change.  Three small tables below are the only per-tool
-knowledge, and all three are strict (a stale entry fails the suite):
+tool signatures change.  Four small tables below are the only per-tool
+knowledge, and all four are strict (a stale entry fails the suite):
 
 * :data:`ARG_OVERRIDES` — arguments whose dummy value must be specific;
 * :data:`NO_REQUEST_TOOLS` — tools that legitimately send no request;
+* :data:`FILE_DOWNLOADS` — tools that read a file download, and how;
 * :data:`KNOWN_DRIFT` — requests that are known *not* to match the spec.
   Every entry is a bug to fix; remove the entry in the same change.
+  Empty since Phase 6.
 """
 
 from __future__ import annotations

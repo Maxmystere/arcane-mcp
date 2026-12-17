@@ -3,7 +3,7 @@
 MCP server that exposes the [Arcane API](https://getarcane.app/api-reference) to AI agents.
 Built with **FastMCP (Python)** and managed with **UV**.
 
-**Status:** Active development. 123 tools across 14 categories (121 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints.
+**Status:** Active development. 121 tools across 14 categories (119 with `ARCANE_MCP_CONFIRM=none`) covering all major Arcane API endpoints.
 
 ---
 
@@ -161,7 +161,11 @@ def register(mcp: FastMCP) -> None:
 
 - `tests/test_spec_routes.py` — drives **every** registered tool with dummy arguments and checks
   each request (route, method, query params, body fields) against `docs/arcane-openapi-v3.1.1.json`.
-  A new tool is covered automatically; a deliberate mismatch must be listed in `KNOWN_DRIFT`.
+  A new tool is covered automatically; a deliberate mismatch must be listed in `KNOWN_DRIFT`
+  (empty: an entry needs a written reason). It also reports a request without the body the
+  operation requires (`body-required`) and a GET whose answer is a file, not JSON
+  (`response-not-json`; `get_container_logs`, which streams it, is the one entry of `FILE_DOWNLOADS`).
+  `tests/test_default_env.py` drives every tool that takes `env_id` and requires it in a request path.
 - `tests/test_path_traversal.py` — feeds traversal payloads into every string argument of every
   tool: a path argument must be refused (no request, no token), any other argument must not change
   the route.
@@ -220,6 +224,7 @@ def register(mcp: FastMCP) -> None:
 ### Key conventions
 
 - **`env_id: str = DEFAULT_ENV_ID`** on every resource tool (string, NOT int — the API uses UUIDs for remote agents).
+  The registry tools take none: registries are global (`/api/registries`), and an argument nothing sends is a bug.
   `client.DEFAULT_ENV_ID` is `ARCANE_MCP_DEFAULT_ENV` (default `"0"`, the local host), read once at import by
   `client.read_default_env_id()` — the only reader. It is validated like any path segment; a bad value raises
   `DefaultEnvironmentError` and the server does not start. Never write `"0"` as a default
@@ -290,12 +295,20 @@ def register(mcp: FastMCP) -> None:
   `return await propose_operation(...)`; `ARCANE_MCP_CONFIRM` decides what that does (see
   "Gated operations" below). Every change — gated or not — is written to the audit log.
 - **Stream actions return a summary, not the log**: `pull_project_images`, `build_project`,
-  `redeploy_project` return `workflows.action_summary(...)` — `{success, action, project,
-  activityId, log_lines, log_tail (last 5), warnings}`; the whole log is `get_activity(activityId)`.
+  `redeploy_project`, `project_up` return `workflows.action_summary(...)` — `{success, action, project,
+  activityId, log_lines, log_tail (last 5), warnings}`; `pull_image` / `build_image` the same through
+  `workflows.stream_summary(action, result, image=... / tags=...)`. The whole log is `get_activity(activityId)`.
+- **Send only what the spec has, and send everything a tool accepts.** An argument that is never
+  sent is a bug (`timeout`, the registry tools' `env_id`); so is an endpoint that needs more than
+  the tool gives it (`get_project_file` without a path). Plain-JSON answers are read with
+  `api_request(...)`, action streams with `stream=True`, never the other way round
+  (`create_volume_backup` answers 202 with one JSON document: the backup record).
 - **Compose content is parsed before anything else** (`compose.compose_plan`, a `SafeLoader` with
   YAML 1.2 scalars like compose-go's): invalid YAML or a file without services is refused in every
   mode; the proposal carries `risk_level`, `risks`, and for `update_project` the `changes` / `diff`
-  against the current file. A risk check must never read "unknown" as "safe": booleans are read
+  against the current file. `update_project(env_content=...)` replaces the `.env` file under the same
+  rules (`refuse_masked_content`; `compose.env_diff`: variable names in `changes` / `env`, a redacted
+  `env_diff`). A risk check must never read "unknown" as "safe": booleans are read
   with `compose._truthy` (compose-go's `yes` / `on` / `y`), values go through `compose._expand`
   (a `${X:-default}` is judged like a literal, a bare variable is flagged as unchecked), and the
   diff is computed on the two files *after* `redact_text` (never redact a diff line by line).
@@ -324,21 +337,21 @@ src/arcane_mcp/
 ├── previews.py            # the vocabulary of prune / remove previews: category(), scan(), human_size(), Docker's dangling / anonymous / predefined rules
 ├── logs.py                # fetch_log_tail(): the last lines of a streamed log download — bounded memory, masked, within the budget
 ├── compose.py             # compose_plan() (services, images, ports, mounts, risks) and compose_diff() for deploy / update proposals
-├── workflows.py           # executors run after one confirmation (update_project_images, redeploy_project) and action_summary()
+├── workflows.py           # executors run after one confirmation (update_project_images, redeploy_project, project_up), stream_summary() / action_summary()
 └── tools/
     ├── __init__.py
     ├── activities.py      # 7 tools: list_activities, get_activity, cancel_activity, clear_activity_history, list_events, get_environment_events, delete_event
     ├── containers.py      # 16 tools: list, inspect, create, start, stop, restart, kill, pause, unpause, remove, redeploy, commit, update, logs, set_auto_update, counts
     ├── environments.py    # 5 tools: list, get, create, update, remove
-    ├── images.py          # 19 tools: list, inspect, pull, remove, tag, prune, counts, build, search, upload, history, export, attestations, scan_vulns, get_vulns (paged list), vuln_summary, check_update, check_all_updates, update_summary
+    ├── images.py          # 17 tools: list, inspect, pull, remove, tag, prune, counts, build, search (Docker Hub), history, attestations, scan_vulns, get_vulns (paged list), vuln_summary, check_update, check_all_updates, update_summary
     ├── networks.py        # 9 tools: list, create, inspect, remove, connect, disconnect, prune, counts, topology
     ├── operations.py      # 3 local tools: read_audit_log; confirm_operation, get_operation_status (not in `none` mode)
     ├── ports.py           # 1 tool: list_ports
-    ├── projects.py        # 20 tools: list, find_project, projects_with_updates, update_project_images, get, deploy, redeploy, update, remove, counts, down, restart, build, archive, unarchive, pull_images, compose, file, update_services, runtime
+    ├── projects.py        # 21 tools: list, find_project, projects_with_updates, update_project_images, get, deploy, redeploy, update, remove, counts, up, down, restart, build, archive, unarchive, pull_images, compose, file, update_services, runtime
     ├── registries.py      # 6 tools: list, create, get, update, delete, test
     ├── system.py          # 9 tools: get_docker_info, get_docker_version, prune_system, health, check_upgrade, trigger_upgrade, start_all, start_stopped, stop_all
     ├── updater.py         # 3 tools: run, status, history
-    ├── volumes.py         # 15 tools: list, create, inspect, remove, prune, counts, sizes (list), usage, list_backups, create_backup, restore_backup, delete_backup, download_backup, browse, read_file
+    ├── volumes.py         # 14 tools: list, create, inspect, remove, prune, counts, sizes (list), usage, list_backups, create_backup, restore_backup, delete_backup, browse, read_file
     ├── vulnerabilities.py # 6 tools: summary_all, list_all, ignore, list_ignored, unignore, scanner_status
     └── webhooks.py        # 4 tools: list, create, update, delete
 ```
@@ -407,15 +420,15 @@ Base: `/api/agents/{env_id}` — always build routes with `agent_path()`. The fu
 | Resource | Endpoints (verified against `docs/arcane-openapi-v3.1.1.json` by `tests/test_spec_routes.py`) |
 |----------|-----------|
 | Containers | GET `/containers`, GET `/containers/counts`, GET `/containers/{id}`, GET `/containers/{id}/logs/download` (whole log, no parameters), POST `/containers`, POST `/containers/{id}?action=start\|stop\|restart\|kill\|pause\|unpause`, POST `/containers/{id}/redeploy\|commit\|update`, PUT `/containers/{id}/autoupdate`, DELETE `/containers/{id}` |
-| Images | GET `/images`, GET `/images/counts`, GET `/images/search`, GET `/images/{id}`, POST `/images/pull\|prune\|build\|upload`, DELETE `/images/{id}`, POST `/images/{id}/tag`, GET `/images/{id}/history\|export\|attestations\|vulnerabilities\|vulnerabilities/summary`, POST `/images/{id}/vulnerabilities/scan`, GET `/images/updates/check\|summary`, POST `/images/updates/check?action=all` |
-| Volumes | GET `/volumes`, GET `/volumes/counts\|sizes`, GET `/volumes/{name}`, GET `/volumes/{name}/usage\|workspace\|workspace/file`, POST `/volumes`, POST `/volumes/prune`, DELETE `/volumes/{name}`, GET/POST `/volumes/{name}/backups`, POST `/volumes/{name}/backups/{backupId}?action=restore`, DELETE `/volumes/backups/{backupId}`, GET `/volumes/backups/{backupId}/download` |
+| Images | GET `/images`, GET `/images/counts`, GET `/images/search`, GET `/images/{id}`, POST `/images/pull\|prune\|build`, DELETE `/images/{id}`, POST `/images/{id}/tag`, GET `/images/{id}/history\|attestations\|vulnerabilities\|vulnerabilities/summary`, POST `/images/{id}/vulnerabilities/scan`, GET `/images/updates/check\|summary`, POST `/images/updates/check?action=all` |
+| Volumes | GET `/volumes`, GET `/volumes/counts\|sizes`, GET `/volumes/{name}`, GET `/volumes/{name}/usage\|workspace\|workspace/file`, POST `/volumes`, POST `/volumes/prune`, DELETE `/volumes/{name}`, GET/POST `/volumes/{name}/backups`, POST `/volumes/{name}/backups/{backupId}?action=restore`, DELETE `/volumes/backups/{backupId}` |
 | Networks | GET `/networks`, GET `/networks/counts\|topology`, GET `/networks/{id}`, POST `/networks`, POST `/networks/prune`, DELETE `/networks/{id}`, POST `/networks/{id}?action=connect\|disconnect` |
-| Projects | GET `/projects`, GET `/projects/counts`, GET `/projects/{id}`, **POST `/projects` (multipart — see below)**, **PATCH** `/projects/{id}` (JSON), DELETE `/projects/{id}`, POST `/projects/{id}?action=down\|restart\|archive\|unarchive\|updateservices`, POST `/projects/{id}/deploy?action=redeploy\|pull`, POST `/projects/{id}/build`, GET `/projects/{id}/compose\|runtime\|workspace/file` |
+| Projects | GET `/projects`, GET `/projects/counts`, GET `/projects/{id}`, **POST `/projects` (multipart — see below)**, **PATCH** `/projects/{id}` (JSON), DELETE `/projects/{id}`, POST `/projects/{id}?action=down\|restart\|archive\|unarchive\|updateservices`, POST `/projects/{id}/deploy?action=up\|redeploy\|pull`, POST `/projects/{id}/build`, GET `/projects/{id}/compose\|runtime`, GET `/projects/{id}/workspace/file?relativePath=` |
 | System | GET `/system/docker/info`, HEAD `/system/health`, POST `/system/prune`, GET `/version`, POST `/system/containers?action=startall\|startstopped\|stopall`, GET `/system/upgrade/check`, POST `/system/upgrade/jobs` |
 | Activities | GET `/activities`, GET `/activities/{id}`, POST `/activities/{id}?action=cancel`, DELETE `/activities/history` |
-| Updater | GET `/updater/status\|history`, POST `/updater/run` |
+| Updater | GET `/updater/status\|history`, POST `/updater/run` (`?automatic=`, body `{dryRun, type, resourceIds}`) |
 | Vulnerabilities | GET `/vulnerabilities/all\|summary\|scanner\|ignored`, POST `/vulnerabilities/ignored`, DELETE `/vulnerabilities/ignored/{id}` |
-| Webhooks | GET/POST `/webhooks`, PATCH/DELETE `/webhooks/{id}` (the v2 `/api/webhooks/trigger/{token}` route is gone) |
+| Webhooks | GET/POST `/webhooks`, PATCH/DELETE `/webhooks/{id}` (no trigger tool: `POST /api/webhooks/trigger/{token}` exists outside the spec and is authenticated by the hook's token) |
 | Ports | GET `/ports` |
 | Environments | `/api/agents` itself (`agent_collection_path()`): GET, POST; `/api/agents/{id}` (`agent_path(id)`): GET, PATCH, DELETE |
 | Events (global) | GET `/api/events`, GET `/api/events/agent/{id}`, DELETE `/api/events/{id}` — `api_path("events", ...)` |
@@ -485,9 +498,13 @@ A gated tool does nothing mutating itself. It builds the request and ends with
   recreates nothing but leaves an activity and "skipped" history rows, so it is sent directly and
   audited as `direct` (default `dry_run=False`). `run_updater` sends `automatic=true` unless
   `include_excluded=True` — without it a manual run also updates containers excluded from updates.
+  `scope` + `targets` limit a run (`{type, resourceIds}`): project names are resolved, a
+  `compose:<name>` reference of an untracked project is passed on as it is, container references
+  become complete IDs. The executed run answers with `updater._run_summary` (counters, updated /
+  failed / not-updated items), `success: false` when an item failed.
 - An executed operation whose answer is large or carries env vars returns a short report through a
   small executor registered next to the tool (`prune_images`, `prune_volumes`, `prune_networks`,
-  `redeploy_container`): `{success, deleted_count, space_reclaimed, deleted: [first 10]}`.
+  `redeploy_container`, `run_updater`): `{success, deleted_count, space_reclaimed, deleted: [first 10]}`.
 
 ```python
 @tool(mcp)
