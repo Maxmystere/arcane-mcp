@@ -407,7 +407,7 @@ PROJECT_TOOLS: dict[str, tuple[str, str, dict[str, Any]]] = {
     "unarchive_project": ("POST", "", {}),
     "pull_project_images": ("POST", "/deploy", {}),
     "get_project_compose": ("GET", "/compose", {}),
-    "get_project_file": ("GET", "/workspace/file", {}),
+    "get_project_file": ("GET", "/workspace/file", {"path": "config/app.yml"}),
     "get_project_runtime": ("GET", "/runtime", {}),
 }
 #: Gated tools whose proposal stores one request on the project itself (redeploy_project

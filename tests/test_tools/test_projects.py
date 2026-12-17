@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from arcane_mcp.safety import get_token_store
 from tests.conftest import PROJECT_ID as P1
 from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, parse_multipart, project_lookup, register_operations
+from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0"
 COMPOSE = "services:\n  a:\n    image: hello-world\n"
@@ -129,16 +130,17 @@ async def test_get_project_compose(mcp: Any, httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_project_file_uses_workspace_route(mcp: Any, httpx_mock: Any) -> None:
-    """get_project_file reads /workspace/file (v3 moved it off /file)."""
-    httpx_mock.add_response(
-        url=f"{BASE}/projects/{P1}/workspace/file",
-        method="GET",
-        json={"relativePath": "docker-compose.yml", "content": COMPOSE},
-    )
-    result = await call_tool(mcp, "get_project_file", project=P1)
-    assert result["data"]["content"] == COMPOSE
-    assert httpx_mock.get_requests()[0].url.path == f"/api/agents/0/projects/{P1}/workspace/file"
+async def test_get_project_file_names_the_file(mcp: Any, httpx_mock: Any) -> None:
+    """``relativePath`` says which file: 1.x sent none, i.e. asked for the project directory (400 "workspace path is a directory")."""
+    record = {"relativePath": "config/app.yml", "name": "app.yml", "content": "debug: false\n", "size": 13, "editable": True}
+    httpx_mock.add_response(method="GET", json={"success": True, "data": record})
+    result = await call_tool(mcp, "get_project_file", project=P1, path="config/app.yml")
+    assert result["data"]["content"] == "debug: false\n"
+    (request,) = httpx_mock.get_requests()
+    assert request.url.path == f"/api/agents/0/projects/{P1}/workspace/file"
+    assert dict(request.url.params) == {"relativePath": "config/app.yml"}
+    assert load_spec().accepts_query_param("GET", "/agents/{id}/projects/{projectId}/workspace/file", "relativePath")
+    assert "path" in (await mcp.get_tool("get_project_file")).parameters["required"]
 
 
 @pytest.mark.asyncio
@@ -559,7 +561,8 @@ ALL_ID_TOOLS = [
 async def test_project_tools_reject_dot_and_empty_ids(mcp: Any, httpx_mock: Any, tool_name: str, project_id: str) -> None:
     """A dot/empty ID is refused with an error result: no request, no confirmation token."""
     tokens_before = len(get_token_store())
-    result = await call_tool_error(mcp, tool_name, project=project_id)
+    extra = {"path": "config/app.yml"} if tool_name == "get_project_file" else {}
+    result = await call_tool_error(mcp, tool_name, project=project_id, **extra)
     assert "failed: " in result
     assert "Invalid path segment" in result
     assert httpx_mock.get_requests() == []

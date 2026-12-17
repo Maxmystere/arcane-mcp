@@ -548,12 +548,22 @@ def register(mcp: FastMCP) -> None:
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project_compose", target=ref.id, env_id=env_id)
 
     @tool(mcp)
-    async def get_project_file(project: Project, env_id: str = DEFAULT_ENV_ID, reveal_secrets: RevealSecrets = False) -> Any:
-        """Get the project file content for a Compose project. Secret-looking values are redacted."""
+    async def get_project_file(
+        project: Project,
+        path: Annotated[
+            str, Field(description='File path inside the project directory, e.g. "config/app.yml"; not the compose or .env file.')
+        ],
+        env_id: str = DEFAULT_ENV_ID,
+        reveal_secrets: RevealSecrets = False,
+    ) -> Any:
+        """Read one file of a project's directory (its workspace). Secret-looking values are redacted."""
         ref = await resolve_project(project, env_id)
+        # ``relativePath`` names the file; without it the path is the project directory itself and Arcane
+        # answers 400 "workspace path is a directory" (project/children/workspace/service.go File).
         result = await api_request(
             "GET",
             agent_path(env_id, "projects", ref.id, "workspace", "file"),
+            params={"relativePath": path},
         )
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project_file", target=ref.id, env_id=env_id)
 
