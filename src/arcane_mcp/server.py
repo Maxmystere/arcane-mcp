@@ -1,4 +1,4 @@
-"""Arcane MCP server — entrypoint that registers all tools."""
+"""Arcane MCP server — entrypoint that registers the selected tools."""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ import logging
 
 from fastmcp import FastMCP
 
+from arcane_mcp import toolsets
 from arcane_mcp.budget import install_response_budget
-from arcane_mcp.safety import confirm_mode
+from arcane_mcp.safety import ConfigurationError, confirm_mode, registered_tools, serve_only
 from arcane_mcp.tools import (
     activities,
     containers,
@@ -29,34 +30,58 @@ logger = logging.getLogger(__name__)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-# Fail closed before anything is registered: an unknown ARCANE_MCP_CONFIRM value
-# raises here, so a typo cannot silently select a weaker confirmation mode.
-CONFIRM_MODE = confirm_mode()
+SERVER_NAME = "arcane-mcp"
 
-mcp = FastMCP("opencode-arcane-mcp")
+TOOL_MODULES = (
+    activities,
+    containers,
+    environments,
+    images,
+    networks,
+    operations,
+    ports,
+    projects,
+    registries,
+    system,
+    updater,
+    volumes,
+    vulnerabilities,
+    webhooks,
+)
 
-# Register all tool sets with the MCP server
-activities.register(mcp)
-containers.register(mcp)
-environments.register(mcp)
-images.register(mcp)
-networks.register(mcp)
-operations.register(mcp)
-ports.register(mcp)
-projects.register(mcp)
-registries.register(mcp)
-system.register(mcp)
-updater.register(mcp)
-volumes.register(mcp)
-vulnerabilities.register(mcp)
-webhooks.register(mcp)
 
-# Size budget for every tool result (ARCANE_MCP_MAX_RESPONSE_CHARS).  Tools
-# decorated with @handle_api_errors already apply it; the middleware covers
-# the rest, and bounds the text of every MCP error.
-install_response_budget(mcp)
+def build_server() -> FastMCP:
+    """A server with the tools the environment selects (``ARCANE_MCP_TOOLSET`` ...), configured as the real one.
 
-logger.info("Registered 14 tool modules; confirmation mode: %s", CONFIRM_MODE.value)
+    Fails closed before anything is registered: an unknown ``ARCANE_MCP_CONFIRM``
+    value, an unknown tool set, or an unknown name in the include / exclude
+    lists raises, so a typo cannot silently select a weaker mode or more tools.
+    """
+    mode = confirm_mode()
+    selection = toolsets.resolve(mode=mode)
+
+    server = FastMCP(SERVER_NAME)
+    # From here on @tool(mcp) registers a selected tool and skips every other one.
+    serve_only(server, selection.names)
+    for module in TOOL_MODULES:
+        module.register(server)
+
+    registered = registered_tools(server)
+    if registered != selection.names:  # a selected tool that no module registered: do not start with fewer tools than promised
+        missing = ", ".join(sorted(selection.names - registered))
+        raise ConfigurationError(f"Selected but not registered by any tool module: {missing}.")
+
+    # Size budget for every tool result (ARCANE_MCP_MAX_RESPONSE_CHARS).  Tools
+    # decorated with @handle_api_errors already apply it; the middleware covers
+    # the rest, and bounds the text of every MCP error.
+    install_response_budget(server)
+
+    # stderr (logging's default stream): stdout belongs to the stdio transport.
+    logger.info("%s: %s; confirmation mode: %s", SERVER_NAME, selection.describe(), mode.value)
+    return server
+
+
+mcp = build_server()
 
 
 def main() -> None:

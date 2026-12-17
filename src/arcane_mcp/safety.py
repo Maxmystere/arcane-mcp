@@ -36,9 +36,10 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping
+import weakref
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Annotated, Any, Literal, ParamSpec
 
@@ -99,170 +100,199 @@ class ToolSpec:
     idempotent: bool = False
     #: The tool must go through :func:`propose_operation` (confirmation + audit).
     gated: bool = False
+    #: Member of the default ``core`` tool set (:mod:`arcane_mcp.toolsets`): the tools of daily operations.
+    core: bool = False
+    #: The tool module that registers it (``containers``, ``projects`` ...); filled in from :data:`_TABLE`.
+    group: str = ""
 
 
-def _read(title: str) -> ToolSpec:
-    return ToolSpec(ToolClass.READ, title, idempotent=True)
+def _read(title: str, *, core: bool = False) -> ToolSpec:
+    return ToolSpec(ToolClass.READ, title, idempotent=True, core=core)
 
 
-def _write(title: str, *, idempotent: bool = False, gated: bool = False) -> ToolSpec:
-    return ToolSpec(ToolClass.WRITE, title, idempotent=idempotent, gated=gated)
+def _write(title: str, *, idempotent: bool = False, gated: bool = False, core: bool = False) -> ToolSpec:
+    return ToolSpec(ToolClass.WRITE, title, idempotent=idempotent, gated=gated, core=core)
 
 
-def _destructive(title: str, *, idempotent: bool = False, gated: bool = True) -> ToolSpec:
-    return ToolSpec(ToolClass.DESTRUCTIVE, title, idempotent=idempotent, gated=gated)
+def _destructive(title: str, *, idempotent: bool = False, gated: bool = True, core: bool = False) -> ToolSpec:
+    return ToolSpec(ToolClass.DESTRUCTIVE, title, idempotent=idempotent, gated=gated, core=core)
+
+
+#: The classification table, one block per tool module (the block's name is the
+#: tool's ``group``).  ``core=True`` puts a tool into the default tool set.
+_TABLE: dict[str, dict[str, ToolSpec]] = {
+    "activities": {  # activities / events
+        "list_activities": _read("List activities", core=True),
+        "get_activity": _read("Get activity log", core=True),
+        "cancel_activity": _write("Cancel activity", idempotent=True),
+        "clear_activity_history": _destructive("Clear activity history", idempotent=True),
+        "list_events": _read("List events", core=True),
+        "get_environment_events": _read("List environment events"),
+        "delete_event": _destructive("Delete event", idempotent=True),
+    },
+    "containers": {
+        "list_containers": _read("List containers", core=True),
+        "inspect_container": _read("Inspect container", core=True),
+        "get_container_counts": _read("Count containers"),
+        "get_container_logs": _read("Get container logs", core=True),
+        "create_container": _write("Create container"),
+        "start_container": _write("Start container", idempotent=True, core=True),
+        "stop_container": _write("Stop container", idempotent=True, core=True),
+        "restart_container": _write("Restart container", core=True),
+        "pause_container": _write("Pause container", idempotent=True),
+        "unpause_container": _write("Unpause container", idempotent=True),
+        "commit_container": _write("Commit container to image"),
+        "set_container_auto_update": _write("Set container auto-update", idempotent=True),
+        "kill_container": _destructive("Kill container"),
+        "remove_container": _destructive("Remove container", idempotent=True),
+        "redeploy_container": _destructive("Redeploy container"),
+        "update_container": _destructive("Update container image"),
+    },
+    "environments": {
+        "list_environments": _read("List environments", core=True),
+        "get_environment": _read("Get environment"),
+        "create_environment": _write("Create environment"),
+        # Not gated: the v3.1.1 body can change ``name`` and ``enabled`` only, and the same tool undoes either.
+        "update_environment": _write("Update environment", idempotent=True),
+        "remove_environment": _destructive("Remove environment", idempotent=True),
+    },
+    "images": {
+        "list_images": _read("List images", core=True),
+        "inspect_image": _read("Inspect image"),
+        "get_image_counts": _read("Count images"),
+        "search_images": _read("Search images"),
+        "get_image_history": _read("Get image history"),
+        "get_image_attestations": _read("Get image attestations"),
+        "get_image_vulnerabilities": _read("List image vulnerabilities"),
+        "get_vulnerability_summary": _read("Get image vulnerability summary"),
+        "check_image_update": _read("Check image update"),
+        "get_image_update_summary": _read("Get image update summary"),
+        "check_all_image_updates": _write("Check all image updates", idempotent=True),
+        "scan_image_vulnerabilities": _write("Scan image for vulnerabilities"),
+        "pull_image": _write("Pull image"),
+        "build_image": _write("Build image"),
+        "tag_image": _write("Tag image", idempotent=True),
+        "remove_image": _destructive("Remove image", idempotent=True),
+        "prune_images": _destructive("Prune images"),
+    },
+    "networks": {
+        "list_networks": _read("List networks"),
+        "inspect_network": _read("Inspect network"),
+        "get_network_counts": _read("Count networks"),
+        "get_network_topology": _read("Get network topology"),
+        "create_network": _write("Create network"),
+        "connect_container_to_network": _write("Connect container to network", idempotent=True),
+        "disconnect_container_from_network": _write("Disconnect container from network", idempotent=True),
+        "remove_network": _destructive("Remove network", idempotent=True),
+        "prune_networks": _destructive("Prune networks"),
+    },
+    "ports": {
+        "list_ports": _read("List published ports"),
+    },
+    "projects": {
+        "list_projects": _read("List projects", core=True),
+        "find_project": _read("Find project", core=True),
+        "projects_with_updates": _read("List projects with updates", core=True),
+        "get_project": _read("Get project", core=True),
+        "get_project_counts": _read("Count projects"),
+        "get_project_compose": _read("Get project compose file", core=True),
+        "get_project_file": _read("Get project file"),
+        "get_project_runtime": _read("Get project runtime state"),
+        "pull_project_images": _write("Pull project images"),
+        "build_project": _write("Build project images"),
+        "archive_project": _write("Archive project", idempotent=True),
+        "unarchive_project": _write("Unarchive project", idempotent=True),
+        "restart_project": _write("Restart project", gated=True, core=True),
+        # Creates the project (stopped) from compose content; nothing runs until it is redeployed.  Gated
+        # all the same: the file it stores is what the next deploy executes (privileged, host mounts ...).
+        "deploy_project": _write("Create project", gated=True),
+        "update_project": _destructive("Update project compose", idempotent=True, core=True),
+        "update_project_images": _destructive("Update project images", core=True),
+        "update_project_services": _destructive("Update project services to new tags"),
+        "redeploy_project": _destructive("Redeploy project", core=True),
+        # compose up applies the compose file as it is now: a container that diverged from it is replaced
+        # (pkg/projects/cmds.go RecreateDiverged).  It is the deploy that redeploy_project runs after its pull.
+        "project_up": _destructive("Start project (compose up)", idempotent=True, core=True),
+        "project_down": _destructive("Take project down", idempotent=True, core=True),
+        "remove_project": _destructive("Remove project", idempotent=True),
+    },
+    "registries": {
+        "list_registries": _read("List registries"),
+        "get_registry": _read("Get registry"),
+        "create_registry": _write("Create registry"),
+        # Gated: the stored login is overwritten for good, and a new URL sends it to another host.
+        "update_registry": _write("Update registry", idempotent=True, gated=True),
+        "test_registry": _write("Test registry credentials", idempotent=True),
+        "delete_registry": _destructive("Delete registry", idempotent=True),
+    },
+    "system": {
+        "get_docker_info": _read("Get Docker info"),
+        "get_docker_version": _read("Get Arcane version"),
+        "get_system_health": _read("Check system health"),
+        "check_system_upgrade": _read("Check for Arcane upgrade"),
+        "start_all_containers": _write("Start all containers", idempotent=True, gated=True),
+        "start_stopped_containers": _write("Start stopped containers", idempotent=True, gated=True),
+        "stop_all_containers": _destructive("Stop all containers", idempotent=True),
+        "prune_system": _destructive("Prune system"),
+        "trigger_upgrade": _destructive("Upgrade Arcane"),
+    },
+    "updater": {
+        "get_updater_status": _read("Get updater status", core=True),
+        "get_updater_history": _read("List updater history", core=True),
+        "run_updater": _destructive("Run updater"),
+    },
+    "volumes": {
+        "list_volumes": _read("List volumes"),
+        "inspect_volume": _read("Inspect volume"),
+        "get_volume_counts": _read("Count volumes"),
+        "get_volume_sizes": _read("List volume sizes"),
+        "get_volume_usage": _read("Get volume usage"),
+        "list_volume_backups": _read("List volume backups"),
+        "browse_volume": _read("Browse volume"),
+        "read_volume_file": _read("Read volume file"),
+        "create_volume": _write("Create volume"),
+        "create_volume_backup": _write("Create volume backup"),
+        "delete_volume_backup": _destructive("Delete volume backup", idempotent=True),
+        "restore_volume_backup": _destructive("Restore volume backup"),
+        "remove_volume": _destructive("Remove volume", idempotent=True),
+        "prune_volumes": _destructive("Prune volumes"),
+    },
+    "vulnerabilities": {
+        "get_vulnerability_summary_all": _read("Get vulnerability summary"),
+        "list_all_vulnerabilities": _read("List all vulnerabilities"),
+        "list_ignored_vulnerabilities": _read("List ignored vulnerabilities"),
+        "get_scanner_status": _read("Get scanner status"),
+        "ignore_vulnerability": _write("Ignore vulnerability"),
+        "unignore_vulnerability": _destructive("Remove vulnerability ignore", idempotent=True),
+    },
+    "webhooks": {
+        "list_webhooks": _read("List webhooks"),
+        "create_webhook": _write("Create webhook"),
+        "update_webhook": _write("Update webhook", idempotent=True),
+        "delete_webhook": _destructive("Delete webhook", idempotent=True),
+    },
+    "operations": {  # local helpers (no Arcane request of their own)
+        "read_audit_log": _read("Read audit log", core=True),
+        "get_operation_status": _read("Check confirmation token"),
+        # Runs whatever was proposed, so it is annotated like the worst of them;
+        # it *is* the confirmation step and therefore not gated itself.
+        "confirm_operation": _destructive("Confirm proposed operation", gated=False, core=True),
+    },
+}
 
 
 #: Every tool this server can register, by name.  The single source for MCP
-#: annotations, titles, and "does this tool need confirmation".  A tool that is
-#: not listed here cannot be registered (:func:`tool` raises), and
+#: annotations, titles, "does this tool need confirmation", and which tool
+#: sets a tool belongs to (:mod:`arcane_mcp.toolsets`).  A tool that is not
+#: listed here cannot be registered (:func:`tool` raises), and
 #: ``tests/test_classification.py`` checks each row against what the tool
 #: really sends.
-TOOLS: dict[str, ToolSpec] = {
-    # activities / events
-    "list_activities": _read("List activities"),
-    "get_activity": _read("Get activity log"),
-    "cancel_activity": _write("Cancel activity", idempotent=True),
-    "clear_activity_history": _destructive("Clear activity history", idempotent=True),
-    "list_events": _read("List events"),
-    "get_environment_events": _read("List environment events"),
-    "delete_event": _destructive("Delete event", idempotent=True),
-    # containers
-    "list_containers": _read("List containers"),
-    "inspect_container": _read("Inspect container"),
-    "get_container_counts": _read("Count containers"),
-    "get_container_logs": _read("Get container logs"),
-    "create_container": _write("Create container"),
-    "start_container": _write("Start container", idempotent=True),
-    "stop_container": _write("Stop container", idempotent=True),
-    "restart_container": _write("Restart container"),
-    "pause_container": _write("Pause container", idempotent=True),
-    "unpause_container": _write("Unpause container", idempotent=True),
-    "commit_container": _write("Commit container to image"),
-    "set_container_auto_update": _write("Set container auto-update", idempotent=True),
-    "kill_container": _destructive("Kill container"),
-    "remove_container": _destructive("Remove container", idempotent=True),
-    "redeploy_container": _destructive("Redeploy container"),
-    "update_container": _destructive("Update container image"),
-    # environments
-    "list_environments": _read("List environments"),
-    "get_environment": _read("Get environment"),
-    "create_environment": _write("Create environment"),
-    # Not gated: the v3.1.1 body can change ``name`` and ``enabled`` only, and the same tool undoes either.
-    "update_environment": _write("Update environment", idempotent=True),
-    "remove_environment": _destructive("Remove environment", idempotent=True),
-    # images
-    "list_images": _read("List images"),
-    "inspect_image": _read("Inspect image"),
-    "get_image_counts": _read("Count images"),
-    "search_images": _read("Search images"),
-    "get_image_history": _read("Get image history"),
-    "get_image_attestations": _read("Get image attestations"),
-    "get_image_vulnerabilities": _read("List image vulnerabilities"),
-    "get_vulnerability_summary": _read("Get image vulnerability summary"),
-    "check_image_update": _read("Check image update"),
-    "get_image_update_summary": _read("Get image update summary"),
-    "check_all_image_updates": _write("Check all image updates", idempotent=True),
-    "scan_image_vulnerabilities": _write("Scan image for vulnerabilities"),
-    "pull_image": _write("Pull image"),
-    "build_image": _write("Build image"),
-    "tag_image": _write("Tag image", idempotent=True),
-    "remove_image": _destructive("Remove image", idempotent=True),
-    "prune_images": _destructive("Prune images"),
-    # networks
-    "list_networks": _read("List networks"),
-    "inspect_network": _read("Inspect network"),
-    "get_network_counts": _read("Count networks"),
-    "get_network_topology": _read("Get network topology"),
-    "create_network": _write("Create network"),
-    "connect_container_to_network": _write("Connect container to network", idempotent=True),
-    "disconnect_container_from_network": _write("Disconnect container from network", idempotent=True),
-    "remove_network": _destructive("Remove network", idempotent=True),
-    "prune_networks": _destructive("Prune networks"),
-    # ports
-    "list_ports": _read("List published ports"),
-    # projects
-    "list_projects": _read("List projects"),
-    "find_project": _read("Find project"),
-    "projects_with_updates": _read("List projects with updates"),
-    "get_project": _read("Get project"),
-    "get_project_counts": _read("Count projects"),
-    "get_project_compose": _read("Get project compose file"),
-    "get_project_file": _read("Get project file"),
-    "get_project_runtime": _read("Get project runtime state"),
-    "pull_project_images": _write("Pull project images"),
-    "build_project": _write("Build project images"),
-    "archive_project": _write("Archive project", idempotent=True),
-    "unarchive_project": _write("Unarchive project", idempotent=True),
-    "restart_project": _write("Restart project", gated=True),
-    # Creates the project (stopped) from compose content; nothing runs until it is redeployed.  Gated
-    # all the same: the file it stores is what the next deploy executes (privileged, host mounts ...).
-    "deploy_project": _write("Create project", gated=True),
-    "update_project": _destructive("Update project compose", idempotent=True),
-    "update_project_images": _destructive("Update project images"),
-    "update_project_services": _destructive("Update project services to new tags"),
-    "redeploy_project": _destructive("Redeploy project"),
-    # compose up applies the compose file as it is now: a container that diverged from it is replaced
-    # (pkg/projects/cmds.go RecreateDiverged).  It is the deploy that redeploy_project runs after its pull.
-    "project_up": _destructive("Start project (compose up)", idempotent=True),
-    "project_down": _destructive("Take project down", idempotent=True),
-    "remove_project": _destructive("Remove project", idempotent=True),
-    # registries
-    "list_registries": _read("List registries"),
-    "get_registry": _read("Get registry"),
-    "create_registry": _write("Create registry"),
-    # Gated: the stored login is overwritten for good, and a new URL sends it to another host.
-    "update_registry": _write("Update registry", idempotent=True, gated=True),
-    "test_registry": _write("Test registry credentials", idempotent=True),
-    "delete_registry": _destructive("Delete registry", idempotent=True),
-    # system
-    "get_docker_info": _read("Get Docker info"),
-    "get_docker_version": _read("Get Arcane version"),
-    "get_system_health": _read("Check system health"),
-    "check_system_upgrade": _read("Check for Arcane upgrade"),
-    "start_all_containers": _write("Start all containers", idempotent=True, gated=True),
-    "start_stopped_containers": _write("Start stopped containers", idempotent=True, gated=True),
-    "stop_all_containers": _destructive("Stop all containers", idempotent=True),
-    "prune_system": _destructive("Prune system"),
-    "trigger_upgrade": _destructive("Upgrade Arcane"),
-    # updater
-    "get_updater_status": _read("Get updater status"),
-    "get_updater_history": _read("List updater history"),
-    "run_updater": _destructive("Run updater"),
-    # volumes
-    "list_volumes": _read("List volumes"),
-    "inspect_volume": _read("Inspect volume"),
-    "get_volume_counts": _read("Count volumes"),
-    "get_volume_sizes": _read("List volume sizes"),
-    "get_volume_usage": _read("Get volume usage"),
-    "list_volume_backups": _read("List volume backups"),
-    "browse_volume": _read("Browse volume"),
-    "read_volume_file": _read("Read volume file"),
-    "create_volume": _write("Create volume"),
-    "create_volume_backup": _write("Create volume backup"),
-    "delete_volume_backup": _destructive("Delete volume backup", idempotent=True),
-    "restore_volume_backup": _destructive("Restore volume backup"),
-    "remove_volume": _destructive("Remove volume", idempotent=True),
-    "prune_volumes": _destructive("Prune volumes"),
-    # vulnerabilities
-    "get_vulnerability_summary_all": _read("Get vulnerability summary"),
-    "list_all_vulnerabilities": _read("List all vulnerabilities"),
-    "list_ignored_vulnerabilities": _read("List ignored vulnerabilities"),
-    "get_scanner_status": _read("Get scanner status"),
-    "ignore_vulnerability": _write("Ignore vulnerability"),
-    "unignore_vulnerability": _destructive("Remove vulnerability ignore", idempotent=True),
-    # webhooks
-    "list_webhooks": _read("List webhooks"),
-    "create_webhook": _write("Create webhook"),
-    "update_webhook": _write("Update webhook", idempotent=True),
-    "delete_webhook": _destructive("Delete webhook", idempotent=True),
-    # local helpers (no Arcane request of their own)
-    "read_audit_log": _read("Read audit log"),
-    "get_operation_status": _read("Check confirmation token"),
-    # Runs whatever was proposed, so it is annotated like the worst of them;
-    # it *is* the confirmation step and therefore not gated itself.
-    "confirm_operation": _destructive("Confirm proposed operation", gated=False),
-}
+TOOLS: dict[str, ToolSpec] = {name: replace(spec, group=group) for group, rows in _TABLE.items() for name, spec in rows.items()}
+if len(TOOLS) != sum(len(rows) for rows in _TABLE.values()):  # pragma: no cover - a mistake in the table above
+    raise RuntimeError("safety._TABLE lists a tool name in two groups.")
+
+#: The two tools of the token flow; they exist only where a token can be issued (:func:`token_tools_enabled`).
+TOKEN_TOOLS = frozenset({"confirm_operation", "get_operation_status"})
 
 
 def tool_spec(name: str) -> ToolSpec:
@@ -293,7 +323,7 @@ def annotations_for(spec: ToolSpec) -> ToolAnnotations:
 _CLASSIFICATION_HEAD = """# Tool classification
 
 Generated from `arcane_mcp.safety.TOOLS`, the one table that decides each tool's title, its MCP
-annotations and whether it asks for confirmation. Do not edit: `tests/test_classification.py`
+annotations, whether it asks for confirmation and which tool sets it is in. Do not edit: `tests/test_classification.py`
 fails when this file and the table differ. Regenerate with
 
     uv run python -c "from arcane_mcp.safety import classification_document as d; print(d(), end='')" > docs/tool-classification.md
@@ -313,6 +343,12 @@ the agent, not approval by a person; `none` runs at once, for clients that ask t
 every tool call. Every destructive tool asks, and so do the few writes that hit many containers at
 once or store a compose file. A tool with a `dry_run` argument only reports while that is true
 (the default). Every change is written to the audit log in every mode.
+
+"Group" is the tool's module and "core" marks the default tool set. `ARCANE_MCP_TOOLSET` selects
+`core` (default), `readonly` (every tool of class read), `full` (every row) or `none`;
+`ARCANE_MCP_TOOLS_INCLUDE` then adds and `ARCANE_MCP_TOOLS_EXCLUDE` removes tool names, groups,
+classes or tool sets, and `ARCANE_MCP_READ_ONLY=1` leaves only class read. A tool that is not
+selected is not registered.
 """
 
 
@@ -322,15 +358,17 @@ def classification_document() -> str:
     summary = ", ".join(f"{count} {cls.value}" for cls, count in counts.items())
     lines = [
         _CLASSIFICATION_HEAD,
-        f"{len(TOOLS)} tools: {summary}; {sum(1 for spec in TOOLS.values() if spec.gated)} ask for confirmation.",
+        f"{len(TOOLS)} tools: {summary}; {sum(1 for spec in TOOLS.values() if spec.gated)} ask for confirmation; "
+        f"{sum(1 for spec in TOOLS.values() if spec.core)} are in `core`.",
         "",
-        "| tool | title | class | asks | readOnlyHint | destructiveHint | idempotentHint |",
-        "|---|---|---|:-:|:-:|:-:|:-:|",
+        "| tool | title | group | class | core | asks | readOnlyHint | destructiveHint | idempotentHint |",
+        "|---|---|---|---|:-:|:-:|:-:|:-:|:-:|",
     ]
     for name, spec in TOOLS.items():
         hints = annotations_for(spec)
-        flags = (spec.gated, hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint)
-        lines.append(f"| `{name}` | {spec.title} | {spec.cls.value} | " + " | ".join("yes" if flag else "no" for flag in flags) + " |")
+        flags = (spec.core, spec.gated, hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint)
+        cells = " | ".join("yes" if flag else "no" for flag in flags)
+        lines.append(f"| `{name}` | {spec.title} | {spec.group} | {spec.cls.value} | {cells} |")
     return "\n".join(lines) + "\n"
 
 
@@ -914,6 +952,14 @@ async def propose_operation(
                 "target": target,
                 "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
             }
+        if not _confirm_operation_served():
+            # A token would be a dead end: confirm_operation is not among this server's tools (ARCANE_MCP_TOOLS_EXCLUDE ...).
+            _audit("operation_declined", operation, mode.value, reason="the client cannot elicit and confirm_operation is not served")
+            raise ToolFailure(
+                f"{action} needs the user's confirmation, but the MCP client does not support elicitation and this server "
+                "does not serve confirm_operation. Nothing was changed.",
+                hint="Tell the user; the operator can use a client with elicitation or change the server's tool selection.",
+            )
         note = FALLBACK_NOTE
         operation.token_mode = "elicit (token fallback)"
 
@@ -1062,6 +1108,45 @@ def _own_secrets(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any
     return wrapper
 
 
+#: ``server -> the only tool names it may register`` (:func:`serve_only`).  A server without an entry registers every tool.
+_SERVED: weakref.WeakKeyDictionary[FastMCP, frozenset[str]] = weakref.WeakKeyDictionary()
+#: ``server -> names registered on it through`` :func:`tool`.
+_REGISTERED: weakref.WeakKeyDictionary[FastMCP, set[str]] = weakref.WeakKeyDictionary()
+
+
+def serve_only(mcp: FastMCP, names: Iterable[str]) -> None:
+    """Limit ``mcp`` to the tools in ``names``: :func:`tool` registers no other one on it.
+
+    Call it before the tool modules' ``register(mcp)``.  A tool that is not
+    registered is not listed and cannot be called, whatever the client asks
+    for.  The limit can be replaced only before the first registration.
+    """
+    selected = frozenset(names)
+    unknown = sorted(selected - set(TOOLS))
+    if unknown:
+        raise ConfigurationError(f"serve_only: not in safety.TOOLS: {', '.join(unknown)}.")
+    if _REGISTERED.get(mcp):
+        raise RuntimeError("serve_only must be called before any tool is registered on the server.")
+    _SERVED[mcp] = selected
+
+
+def served_tools(mcp: FastMCP) -> frozenset[str] | None:
+    """The limit set with :func:`serve_only`, or ``None`` for a server without one."""
+    return _SERVED.get(mcp)
+
+
+def registered_tools(mcp: FastMCP) -> frozenset[str]:
+    """The names :func:`tool` has registered on ``mcp`` so far."""
+    return frozenset(_REGISTERED.get(mcp, ()))
+
+
+def _confirm_operation_served() -> bool:
+    """Can the agent redeem a confirmation token on the server that runs this call?  (Unknown server: yes.)"""
+    context = _current_context()
+    served = _SERVED.get(context.fastmcp) if context is not None else None
+    return served is None or "confirm_operation" in served
+
+
 def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, Awaitable[Any]]]:
     """Register a tool function on ``mcp`` — the only way a tool module registers one.
 
@@ -1079,13 +1164,20 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
     tool that sends a changing request without going through
     :func:`propose_operation` is audited here: one ``operation_result`` entry
     with ``mode: "direct"`` per call.
+
+    On a server limited with :func:`serve_only` a tool outside the selection
+    is not registered at all (``ARCANE_MCP_TOOLSET`` and friends).
     """
 
     def decorate(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
         spec = tool_spec(fn.__name__)
+        served = _SERVED.get(mcp)
+        if served is not None and fn.__name__ not in served:
+            return fn
         inner = fn if spec.cls is ToolClass.READ else _audited_directly(fn, spec)
         wrapped = _own_secrets(handle_api_errors(_masked(inner)))
         mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
+        _REGISTERED.setdefault(mcp, set()).add(fn.__name__)
         return wrapped
 
     return decorate

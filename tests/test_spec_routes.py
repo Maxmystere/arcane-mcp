@@ -359,11 +359,12 @@ def test_tables_only_name_registered_tools() -> None:
         assert not stale, f"{table_name} names tools that are not registered: {stale}"
 
 
-def test_every_tool_module_is_registered_by_the_server() -> None:
-    """The guard's server and the real server expose the same tools."""
-    from arcane_mcp.server import mcp as real_server
+def test_every_tool_module_is_registered_by_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard's server and the real server (with every tool selected) expose the same tools."""
+    from arcane_mcp.server import build_server
 
-    real = {tool.name for tool in asyncio.run(real_server.list_tools())}
+    monkeypatch.setenv("ARCANE_MCP_TOOLSET", "full")
+    real = {tool.name for tool in asyncio.run(build_server().list_tools())}
     assert real == set(TOOL_SCHEMAS)
 
 

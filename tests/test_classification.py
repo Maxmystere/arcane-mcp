@@ -102,9 +102,9 @@ def test_the_documented_table_is_the_table() -> None:
     """``docs/tool-classification.md`` is generated from the table; a changed row must be regenerated, not hand-edited."""
     document = Path(__file__).resolve().parents[1] / "docs" / "tool-classification.md"
     assert document.read_text(encoding="utf-8") == safety.classification_document(), safety.classification_document.__doc__
-    assert f"| `remove_volume` | {TOOLS['remove_volume'].title} | destructive | yes | no | yes | yes |" in document.read_text(
-        encoding="utf-8"
-    )
+    text = document.read_text(encoding="utf-8")
+    assert f"| `remove_volume` | {TOOLS['remove_volume'].title} | volumes | destructive | no | yes | no | yes | yes |" in text
+    assert "| `list_projects` | List projects | projects | read | yes | no | yes | no | yes |" in text
 
 
 def test_titles_are_unique() -> None:

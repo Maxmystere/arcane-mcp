@@ -175,7 +175,7 @@ _LIST_DEFAULTS = (
 
 def _start_server(value: str | None, tmp_path: Path) -> subprocess.CompletedProcess[str]:
     env = {key: item for key, item in os.environ.items() if key != DEFAULT_ENV_VAR}
-    env.update(ARCANE_MCP_AUDIT_LOG="stderr", ARCANE_MCP_CONFIRM="none")
+    env.update(ARCANE_MCP_AUDIT_LOG="stderr", ARCANE_MCP_CONFIRM="none", ARCANE_MCP_TOOLSET="full")
     if value is not None:
         env[DEFAULT_ENV_VAR] = value
     # cwd without a .env file: load_dotenv() must not supply the variable

@@ -19,7 +19,7 @@ import re
 
 import pytest
 
-from arcane_mcp import safety
+from arcane_mcp import toolsets
 from tests.conftest import build_full_server
 from tests.hermes_report import HERMES_TOOLS, schema_sizes
 from tests.test_list_tools import MAX_LIST_DESCRIPTION, MAX_PARAMETER_DESCRIPTION, build_tool_descriptions
@@ -86,35 +86,28 @@ def test_env_id_carries_no_description_and_shows_its_default() -> None:
 
 # ── total size per tool set ────────────────────────────────────────────
 
-#: The ``core`` tool set as the brief's Phase 7 lists it (the ones that exist today).
-CORE_TO_BE = (
-    "find_project list_projects get_project projects_with_updates update_project_images redeploy_project restart_project "
-    "project_down get_project_compose update_project list_containers inspect_container start_container stop_container "
-    "restart_container get_container_logs list_images get_updater_status get_updater_history list_events list_activities "
-    "get_activity read_audit_log confirm_operation"
-).split()
-
 
 def tool_sets() -> dict[str, list[str]]:
-    return {
-        "full": sorted(TOOL_SCHEMAS),
-        "readonly": sorted(name for name in TOOL_SCHEMAS if safety.TOOLS[name].cls is safety.ToolClass.READ),
-        "core": sorted(name for name in CORE_TO_BE if name in TOOL_SCHEMAS),
-        "hermes": sorted(HERMES_TOOLS),
+    """The tool sets of ``ARCANE_MCP_TOOLSET`` (from the table, see ``tests/test_toolsets.py``) and the Hermes deployment's 30 tools."""
+    sets = {
+        toolset.value: toolsets.toolset_members(toolset)
+        for toolset in (toolsets.Toolset.FULL, toolsets.Toolset.READONLY, toolsets.Toolset.CORE)
     }
+    return {**{name: sorted(members) for name, members in sets.items()}, "hermes": sorted(HERMES_TOOLS)}
 
 
 #: Ceiling per tool set: characters of compact JSON of ``{name, description, inputSchema}`` of all its tools.
 #: Measured after Phase 5 (before: with ``agent_token`` on 120 tools) and again after Phase 6 part A (six stubs
-#: removed, ``get_container_logs`` real): see NOTES.md.
-MAX_SCHEMA = {"full": 69_000, "readonly": 40_000, "core": 19_000, "hermes": 24_500}
+#: removed, ``get_container_logs`` real) and in Phase 7 (``core`` as the table defines it: 26 tools): see NOTES.md.
+MAX_SCHEMA = {"full": 69_000, "readonly": 40_000, "core": 20_500, "hermes": 24_500}
 
 
 def test_total_schema_size_per_tool_set() -> None:
     sizes = schema_sizes(build_full_server())
     measured = {name: sum(sizes[tool] for tool in tools) for name, tools in tool_sets().items()}
     counts = {name: len(tools) for name, tools in tool_sets().items()}
-    assert counts == {"full": 121, "readonly": 56, "core": 24, "hermes": 30}, counts
+    assert counts == {"full": 121, "readonly": 56, "core": 26, "hermes": 30}, counts
+    assert measured["core"] < 0.3 * measured["full"], measured
     for name, total in measured.items():
         assert total <= MAX_SCHEMA[name], f"{name}: {total} chars (ceiling {MAX_SCHEMA[name]}); all: {measured}"
         assert total >= MAX_SCHEMA[name] * 0.9, f"{name}: {total} chars - lower the ceiling ({MAX_SCHEMA[name]}) to keep it meaningful"
