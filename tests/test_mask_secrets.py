@@ -275,3 +275,34 @@ def test_secrets_inside_ordinary_strings_and_below_secret_keys() -> None:
         {"env": ["PWD=/app", "PATH=/usr/bin"]},
     ):
         assert mask_secrets(value) == (value, 0), value
+
+
+# ── credentials the call itself sent (Phase 5) ─────────────────────────
+
+
+def test_a_sent_credential_is_replaced_by_value_until_the_call_ends() -> None:
+    """Names cannot find a password a server quotes back in a sentence; the value can."""
+    prose = 'login failed: hunter2-x9 rejected ("hunter2-x9"), 1 retry left for ci'
+    with audit.sent_secrets_scope():
+        assert audit.redact_inline(prose) == prose  # nothing sent yet
+        audit.remember_sent_secrets({"url": "r.example", "username": "ci", "token": "hunter2-x9", "auth": {"nested": ["tok-abcdef"]}})
+        assert audit.redact_inline(prose) == 'login failed: [redacted] rejected ("[redacted]"), 1 retry left for ci'
+        assert audit.redact_text(f"line one\nvalue tok-abcdef here\n{prose}").count("[redacted]") == 3
+        assert audit.summarize({"error": prose})["error"].count("hunter2") == 0
+        assert audit.mask_secrets({"message": prose})[0]["message"].count("hunter2") == 0
+    assert audit.redact_inline(prose) == prose  # the next call knows nothing about it
+
+
+def test_short_and_non_secret_sent_values_are_not_searched_for() -> None:
+    with audit.sent_secrets_scope():
+        audit.remember_sent_secrets({"token": "abc", "password": "", "name": "registry", "secret": None, "apiKey": "[redacted]"})
+        text = "abc registry [redacted] ok"
+        assert audit.redact_inline(text) == text
+
+
+def test_a_sent_credential_that_contains_another_goes_as_a_whole() -> None:
+    with audit.sent_secrets_scope():
+        audit.remember_sent_secrets({"token": "s3cr3t", "password": "s3cr3t-long-form"})
+        assert audit.redact_inline("got s3cr3t-long-form and s3cr3t") == "got [redacted] and [redacted]"
+        audit.remember_sent_secrets({"token": 'quo"te\\d'})
+        assert audit.redact_inline(r'{"value": "quo\"te\\d"}') == '{"value": "[redacted]"}'

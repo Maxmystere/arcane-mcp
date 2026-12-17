@@ -1,7 +1,7 @@
 """Phase 4 for the registry tools: no credential in a result, a proposal, the confirmation text or the audit log.
 
 ``create_registry`` / ``update_registry`` have to take the password as an
-argument (Phase 5 deals with that); what this file pins is that it goes to
+argument (there is no other way to set it); what this file pins is that it goes to
 Arcane and nowhere else, and that ``delete_registry`` says which registry it
 means before anything is asked or sent.
 """
@@ -14,10 +14,12 @@ from typing import Any
 import pytest
 from fastmcp import Client, FastMCP
 
+from arcane_mcp.audit import is_secret_key
 from arcane_mcp.safety import get_token_store
 from arcane_mcp.tools import registries
 from tests.conftest import PROPOSAL_KEYS, audit_entries, build_full_server, call_tool, call_tool_error, register_operations
 from tests.test_confirmation import User
+from tests.test_spec_routes import TOOL_SCHEMAS
 
 URL = "http://localhost:3552/api/registries"
 PASSWORD = "hunter2-do-not-leak"
@@ -191,3 +193,95 @@ async def test_the_user_is_asked_with_the_registry_and_no_credential(monkeypatch
     assert "registry.example.com (user ci)" in user.messages[0]
     assert_clean(user.messages)
     assert [request.method for request in httpx_mock.get_requests()] == ["GET"]
+
+
+# ── Phase 5: the password argument goes to Arcane and nowhere else ─────
+
+#: Huma's validation error for a body field quotes the offending value.
+ECHO = {
+    "title": "Unprocessable Entity",
+    "status": 422,
+    "detail": f"validation failed: token {PASSWORD} rejected",
+    "errors": [{"message": "unexpected value", "location": "body.token", "value": PASSWORD}],
+}
+
+
+def _password_arguments() -> dict[str, list[str]]:
+    schemas = {name: registries_schema for name, registries_schema in TOOL_SCHEMAS.items() if name.endswith("_registry")}
+    return {name: [arg for arg in schema["properties"] if is_secret_key(arg)] for name, schema in schemas.items()}
+
+
+def test_password_is_an_argument_of_the_two_tools_that_store_it_and_is_described() -> None:
+    assert _password_arguments() == {
+        "create_registry": ["password"],
+        "update_registry": ["password"],
+        "get_registry": [],
+        "delete_registry": [],
+        "test_registry": [],
+    }
+    for name in ("create_registry", "update_registry"):
+        assert "never returned or logged" in TOOL_SCHEMAS[name]["properties"]["password"]["description"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["none", "token", "elicit"])
+async def test_update_registry_password_in_every_mode(mode: str, monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
+    """Proposal, confirmation text, status, result and audit log of each mode — and over the wire, both representations."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", mode)
+    httpx_mock.add_response(url=f"{URL}/reg-1", method="GET", json=ANSWER, is_optional=True)
+    httpx_mock.add_response(url=f"{URL}/reg-1", method="PATCH", json=ANSWER)
+    user = User("yes")
+    seen: list[Any] = []
+    async with Client(build_full_server(), elicitation_handler=user) as session:
+        first = await session.call_tool("update_registry", {"registry_id": "reg-1", "username": "ci2", "password": PASSWORD})
+        seen += [first.data, first.structured_content, [block.text for block in first.content]]
+        if mode == "token":
+            token = first.data["confirmation_token"]
+            assert get_token_store().peek(token).body == {"username": "ci2", "token": PASSWORD}  # in memory only, to be sent
+            for tool_name in ("get_operation_status", "confirm_operation"):
+                later = await session.call_tool(tool_name, {"token": token})
+                seen += [later.data, later.structured_content, [block.text for block in later.content]]
+    patch = [request for request in httpx_mock.get_requests() if request.method == "PATCH"]
+    assert [json.loads(request.content) for request in patch] == [{"username": "ci2", "token": PASSWORD}]  # sent exactly once
+    assert_clean(seen, user.messages, audit_entries())
+    assert len(user.messages) == (1 if mode == "elicit" else 0)
+    results = audit_entries("operation_result")
+    assert len(results) == 1 and results[0]["success"] is True
+    assert audit_entries("operation_proposed")[0]["arguments"] == {"username": "ci2", "token": "[redacted]"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["create_registry", "update_registry"])
+async def test_a_password_arcane_echoes_in_its_error_is_not_passed_on(
+    reg_mcp: FastMCP, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tool_name: str
+) -> None:
+    """Regression: a validation error that quotes the rejected value put the password into the MCP error, the log and the audit log."""
+    monkeypatch.setenv("ARCANE_MCP_CONFIRM", "none")
+    httpx_mock.add_response(status_code=422, json=ECHO)
+    arguments = {"name": "x", "url": "r.example"} if tool_name == "create_registry" else {"registry_id": "reg-1"}
+    error = await call_tool_error(reg_mcp, tool_name, password=PASSWORD, **arguments)
+    assert "HTTP 422" in error and "validation failed: token [redacted] rejected" in error
+    assert_clean(error, audit_entries(), caplog.text)
+    assert audit_entries("operation_result")[-1]["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_confirmation_does_not_reveal_the_stored_password(reg_mcp: FastMCP, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=f"{URL}/reg-1", method="GET", json=ANSWER)
+    httpx_mock.add_response(url=f"{URL}/reg-1", method="PATCH", status_code=422, json=ECHO)
+    proposal = await call_tool(reg_mcp, "update_registry", registry_id="reg-1", password=PASSWORD)
+    error = await call_tool_error(reg_mcp, "confirm_operation", token=proposal["confirmation_token"])
+    assert "HTTP 422" in error
+    assert_clean(proposal, error, audit_entries())
+
+
+@pytest.mark.asyncio
+async def test_credentials_inside_a_url_argument_are_not_shown(reg_mcp: FastMCP, httpx_mock: Any) -> None:
+    httpx_mock.add_response(url=f"{URL}/reg-1", method="GET", json=ANSWER)
+    httpx_mock.add_response(url=URL, method="POST", json=ANSWER)
+    url = f"https://ci:{PASSWORD}@registry.example.com"
+    proposal = await call_tool(reg_mcp, "update_registry", registry_id="reg-1", url=url)
+    assert "registry.example.com" in proposal["warning"]
+    created = await call_tool(reg_mcp, "create_registry", name="x", url=url)
+    assert json.loads(httpx_mock.get_requests()[-1].content)["url"] == url
+    assert_clean(proposal, created, audit_entries())

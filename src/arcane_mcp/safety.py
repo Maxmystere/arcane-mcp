@@ -50,7 +50,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, summarize
+from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, sent_secrets_scope, summarize
 from .budget import fit_to_budget
 from .client import (
     DEFAULT_ENV_ID,
@@ -1057,6 +1057,17 @@ def _masked(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
     return wrapper
 
 
+def _own_secrets(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
+    """The outermost layer of a tool: credentials it sends are known by value for this call only (``audit.sent_secrets_scope``)."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+        with sent_secrets_scope():
+            return await fn(*args, **kwargs)
+
+    return wrapper
+
+
 def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, Awaitable[Any]]]:
     """Register a tool function on ``mcp`` — the only way a tool module registers one.
 
@@ -1079,7 +1090,7 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
     def decorate(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
         spec = tool_spec(fn.__name__)
         inner = fn if spec.cls is ToolClass.READ else _audited_directly(fn, spec)
-        wrapped = handle_api_errors(_masked(inner))
+        wrapped = _own_secrets(handle_api_errors(_masked(inner)))
         mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
         return wrapped
 

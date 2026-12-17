@@ -30,7 +30,7 @@ import httpx
 from dotenv import load_dotenv
 from fastmcp.exceptions import ToolError
 
-from .audit import redact_inline, redact_text
+from .audit import redact_inline, redact_text, remember_sent_secrets
 from .budget import fit_error_text, fit_to_budget
 
 logger = logging.getLogger(__name__)
@@ -376,6 +376,7 @@ async def api_request(
         kwargs["params"] = params
     if json is not None:
         kwargs["json"] = json
+        remember_sent_secrets(json)  # so that an answer quoting one back is cleaned (error text, log, audit entry)
     if files is not None:
         kwargs["files"] = files
     resp = await client.request(method.upper(), path, **kwargs)

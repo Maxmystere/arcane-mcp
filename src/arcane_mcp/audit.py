@@ -18,6 +18,9 @@ case, at any depth), the value of ``KEY=VALUE`` / ``KEY: VALUE`` assignments
 with such a name inside strings (compose files, ``.env`` content, container
 ``env`` lists) including the lines a value continues on, PEM private-key
 blocks, and the user-info part of URLs (``user:pw@``, ``:pw@``, ``token@``).
+A credential the current tool call itself sent to Arcane (a registry password)
+is also replaced by value, wherever Arcane quotes it back
+(:func:`remember_sent_secrets`).
 Confirmation tokens are not logged either; events of one operation are tied
 together by ``op``, a random id that grants nothing.
 
@@ -48,6 +51,9 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -142,6 +148,50 @@ def is_secret_key(name: object) -> bool:
     return isinstance(name, str) and name not in _PLAIN_KEYS and _SECRET_KEY.search(name) is not None
 
 
+#: A sent value shorter than this is not searched for: replacing every "ci" or "1" would shred the
+#: text around it without protecting anything.
+MIN_SENT_SECRET = 4
+
+#: The exact values the current tool call has sent to Arcane under a secret-looking name (the
+#: ``token`` of a registry body).  Names cannot find these once a server quotes one back in a
+#: sentence — "token hunter2 rejected" — so every text this call produces is searched for the values.
+_sent_secrets: ContextVar[tuple[str, ...]] = ContextVar("arcane_mcp_sent_secrets", default=())
+
+
+def _secret_values(value: Any, secret: bool = False) -> list[str]:
+    if isinstance(value, dict):
+        return [found for key, item in value.items() for found in _secret_values(item, secret or is_secret_key(key))]
+    if isinstance(value, (list, tuple)):
+        return [found for item in value for found in _secret_values(item, secret)]
+    if secret and isinstance(value, str) and len(value) >= MIN_SENT_SECRET and value != REDACTED:
+        return [value]
+    return []
+
+
+def remember_sent_secrets(body: Any) -> None:
+    """Note the credentials in a request body that is about to be sent (``client.api_request`` calls this).
+
+    From here to the end of the tool call (:func:`sent_secrets_scope`) they
+    are replaced wherever they turn up as text: Arcane's error message, the
+    log line about it, the audit entry, the result.
+    """
+    values = _secret_values(body)
+    if values:
+        known = {*_sent_secrets.get(), *values}
+        # Longest first: a value that contains another must go as a whole.
+        _sent_secrets.set(tuple(sorted(known, key=len, reverse=True)))
+
+
+@contextmanager
+def sent_secrets_scope() -> Iterator[None]:
+    """One tool call: what it sends is forgotten when it ends (``safety.tool`` wraps every tool in this)."""
+    token = _sent_secrets.set(())
+    try:
+        yield
+    finally:
+        _sent_secrets.reset(token)
+
+
 def _is_bare_word(name: str) -> bool:
     """A name that is one plain word ("token", "Password"), as it occurs in prose before a colon."""
     return re.search(r"[_.\-0-9]|[a-z][A-Z]", name) is None
@@ -203,7 +253,13 @@ class _Redactor:
         return self._hit(f"{named.group('name')}={REDACTED}")
 
     def common(self, text: str) -> str:
-        """URL credentials and PEM blocks: the same in a file and in a line of prose."""
+        """Values this call sent as credentials, URL credentials and PEM blocks: the same in a file and in a line of prose."""
+        for value in _sent_secrets.get():
+            if value in text:
+                text = text.replace(value, self._hit(REDACTED))
+            escaped = json.dumps(value)[1:-1]
+            if escaped != value and escaped in text:
+                text = text.replace(escaped, self._hit(REDACTED))
         if "://" in text:
             text = _URL_USERINFO.sub(lambda match: self._hit(f"{match.group('scheme')}{REDACTED}@"), text)
         if "-----BEGIN " in text:
