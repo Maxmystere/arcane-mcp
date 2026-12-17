@@ -442,8 +442,20 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def create_volume_backup(name: VolumeName, env_id: str = DEFAULT_ENV_ID) -> Any:
-        """Create a new backup of a volume and return the collected progress log."""
-        return await api_request("POST", agent_path(env_id, "volumes", name, "backups"), stream=True)
+        """Start a backup of a volume; returns the new backup record (id, status running) and its activityId.
+
+        The backup runs in the background: list_volume_backups shows when it has succeeded or failed.
+        """
+        # 202 with a plain {success, data: VolumeBackupEntry} document (volume/children/backup/handler.go
+        # CreateBackup -> StartBackup): the backup is queued as an activity, the answer is not a stream.
+        body = await api_request("POST", agent_path(env_id, "volumes", name, "backups"))
+        entry = nested(body, "data")
+        if not isinstance(entry, dict) or not entry.get("id"):
+            return body
+        result: dict[str, Any] = {"started": True, "backup": _backup_summary(entry)}
+        result.update(pick(entry, "activityId"))
+        result["note"] = "The backup runs in the background; list_volume_backups shows its status (get_activity its log)."
+        return result
 
     @tool(mcp)
     async def restore_volume_backup(

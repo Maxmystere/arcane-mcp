@@ -10,6 +10,7 @@ from fastmcp import Client
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import audit_entries, build_full_server, call_tool, call_tool_error, register_operations
+from tests.spec_utils import load_spec
 from tests.test_confirmation import User
 
 BASE = "http://localhost:3552/api/agents/0/volumes"
@@ -452,26 +453,47 @@ async def test_list_volume_backups(mcp: Any, httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_volume_backup_parses_stream(mcp: Any, httpx_mock: Any) -> None:
-    """create_volume_backup reads the streamed action log instead of json()."""
-    body = "\n".join(
-        [
-            '{"activityId":"act-1","type":"activity"}',
-            '{"log":"backing up"}',
-            '{"done":true}',
-        ]
-    )
-    httpx_mock.add_response(
-        url=f"{BASE}/data-vol/backups",
-        method="POST",
-        status_code=202,
-        content=body.encode(),
-        headers={"content-type": "application/x-json-stream"},
-    )
+async def test_create_volume_backup_returns_the_backup_record(mcp: Any, httpx_mock: Any) -> None:
+    """The endpoint answers 202 with one JSON document; read as an action stream (1.x) the record was lost.
+
+    ``{"success": true, "logs": []}`` was all the caller got: no backup id, no activity to follow.
+    """
+    entry = {
+        "id": "bk-7",
+        "volumeName": "data-vol",
+        "createdAt": "2026-12-17T03:00:00Z",
+        "status": "running",
+        "trigger": "manual",
+        "destination": "local",
+        "format": "rustic",
+        "type": "volume",
+        "size": 0,
+        "activityId": "act-1",
+    }
+    httpx_mock.add_response(url=f"{BASE}/data-vol/backups", method="POST", status_code=202, json={"success": True, "data": entry})
     result = await call_tool(mcp, "create_volume_backup", name="data-vol")
-    assert result["activityId"] == "act-1"
-    assert result["logs"] == ["backing up"]
-    assert result["done"] is True
+    assert result["started"] is True
+    assert result["backup"] == {
+        "id": "bk-7",
+        "volumeName": "data-vol",
+        "createdAt": "2026-12-17T03:00:00Z",
+        "status": "running",
+        "size": 0,
+        "type": "volume",
+    }
+    assert result["activityId"] == "act-1" and "list_volume_backups" in result["note"]
+    (request,) = httpx_mock.get_requests()
+    assert request.content == b""  # every body field is optional; none is sent
+    assert load_spec().response_content_types("POST", "/agents/{id}/volumes/{volumeName}/backups", "202") == {"application/json"}
+
+
+@pytest.mark.asyncio
+async def test_create_volume_backup_failure_is_an_error(mcp: Any, httpx_mock: Any) -> None:
+    httpx_mock.add_response(
+        method="POST", status_code=409, json={"title": "Conflict", "detail": "a backup of this volume is already running"}
+    )
+    error = await call_tool_error(mcp, "create_volume_backup", name="data-vol")
+    assert "HTTP 409" in error and "already running" in error
 
 
 @pytest.mark.asyncio
