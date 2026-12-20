@@ -104,10 +104,39 @@ async def test_uppercase_uuid_is_lowercased(httpx_mock: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_verified_uuid_costs_one_get_and_learns_the_name(httpx_mock: Any) -> None:
+async def test_verified_uuid_costs_one_list_request_and_learns_the_name(httpx_mock: Any) -> None:
     httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
     assert await resolve_project(RADARR.upper(), verify=True) == ProjectRef(id=RADARR, name="radarr", matched="uuid")
-    assert [r.url.path for r in httpx_mock.get_requests()] == [f"/api/agents/0/projects/{RADARR}"]
+    (request,) = httpx_mock.get_requests()
+    assert request.url.path == "/api/agents/0/projects"
+    assert dict(request.url.params) == {"archived": "all", "start": "0", "limit": "100"}
+
+
+@pytest.mark.asyncio
+async def test_verify_never_reads_the_project_record(httpx_mock: Any) -> None:
+    """Regression: the check was ``GET /projects/{id}``, whose answer carries the compose and .env files.
+
+    A deployment that filters Arcane routes refuses that route, so ``redeploy_project(<uuid>)`` failed.
+    """
+    httpx_mock.add_callback(arcane(PROJECTS), is_reusable=True)
+    await resolve_project(RADARR, verify=True)
+    with pytest.raises(ProjectResolutionError):
+        await resolve_project("99999999-9999-4999-8999-999999999999", verify=True)
+    assert all(not r.url.path.startswith("/api/agents/0/projects/") for r in httpx_mock.get_requests())
+
+
+@pytest.mark.asyncio
+async def test_verify_refuses_an_id_beyond_the_rows_it_can_read(httpx_mock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """More projects than the scan reads and the ID not among them: unknown, so not guessed either way."""
+    monkeypatch.setattr(resolve, "_MAX_PAGES", 1)
+    rows = many_projects(122)
+    httpx_mock.add_callback(arcane(rows), is_reusable=True)
+    beyond = str(rows[110]["id"])
+    with pytest.raises(ProjectResolutionError) as caught:
+        await resolve_project(beyond, verify=True)
+    result = parts(caught.value)
+    assert "could not be checked" in result["error"] and "name" in result["hint"]
+    assert await resolve_project(str(rows[5]["id"]), verify=True) == ProjectRef(id=str(rows[5]["id"]), name=rows[5]["name"], matched="uuid")
 
 
 @pytest.mark.asyncio
@@ -134,9 +163,9 @@ async def test_project_named_like_a_uuid_is_found_by_name_when_verified(httpx_mo
 @pytest.mark.asyncio
 async def test_verify_surfaces_a_server_error_instead_of_guessing(httpx_mock: Any) -> None:
     httpx_mock.add_response(status_code=502, text="bad gateway")
-    with pytest.raises(ToolFailure) as caught:
+    with pytest.raises(httpx.HTTPStatusError) as caught:  # a tool turns it into an MCP error (handle_api_errors)
         await resolve_project(RADARR, verify=True)
-    assert caught.value.status_code == 502
+    assert caught.value.response.status_code == 502
     assert len(httpx_mock.get_requests()) == 1
 
 

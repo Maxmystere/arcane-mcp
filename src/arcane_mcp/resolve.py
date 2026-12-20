@@ -7,8 +7,10 @@ documents (``docs/api-notes.md`` §1.1, §1.2):
 
 1. a UUID is used as is, lower-cased (Arcane IDs are lower-case and
    ``WHERE id = ?`` is case-sensitive) — no request, unless the caller asks
-   for verification (``verify=True``: one ``GET /projects/{id}``; a 404 falls
-   through to the name lookups, for the project that is *named* like a UUID);
+   for verification (``verify=True``: the ID is looked up in the paged project
+   list — never ``GET /projects/{id}``, whose answer carries the compose and
+   .env files; not found falls through to the name lookups, for the project
+   that is *named* like a UUID);
 2. ``GET /projects?name=<ref>`` (exact, case-sensitive ``name`` column) — an
    exact ``name`` hit wins;
 3. ``GET /projects?search=<ref>`` (substring over name, path, status, dir name,
@@ -61,7 +63,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, encode_segment, try_api_request
+from .client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, encode_segment
 from .listing import nested, pick
 
 #: Seconds a successful resolution stays cached.
@@ -317,10 +319,11 @@ async def resolve_project(ref: str, env_id: str = DEFAULT_ENV_ID, *, fresh: bool
         passes this: a name must never act on the project it meant a minute
         ago.
     verify:
-        Check a UUID with ``GET /projects/{id}`` instead of passing it
-        through (gated tools: the proposal then names the project, and a
-        mistyped ID fails here instead of producing a token for nothing).
-        A 404 falls back to the name lookups.
+        Check a UUID against the project list (``GET /projects``, paged)
+        instead of passing it through (gated tools: the proposal then names
+        the project, and a mistyped ID fails here instead of producing a token
+        for nothing).  Not found falls back to the name lookups; a list too
+        long to read completely is an error that asks for the name.
 
     Raises
     ------
@@ -340,13 +343,21 @@ async def resolve_project(ref: str, env_id: str = DEFAULT_ENV_ID, *, fresh: bool
         project_id = ref.lower()
         if not verify:
             return ProjectRef(id=project_id, name=None, matched="uuid")
-        body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id))
-        if error is None:
-            record = body.get("data", body) if isinstance(body, Mapping) else {}
-            name = record.get("name") if isinstance(record, Mapping) else None
-            return ProjectRef(id=project_id, name=str(name) if name else None, matched="uuid")
-        if error.status_code != 404:
-            raise error
+        # Checked against the project *list*, not GET /projects/{id}: the detail record carries the
+        # project's compose and .env files, which a verification has no business fetching (and which
+        # deployments that filter Arcane routes refuse).  The list has no ID filter, so it is scanned.
+        rows, complete = await _query(env_id)
+        for row in rows:
+            if str(row.get("id", "")).lower() == project_id:
+                name = row.get("name")
+                return ProjectRef(id=project_id, name=str(name) if name else None, matched="uuid")
+        if not complete:
+            raise ProjectResolutionError(
+                f"The project ID {project_id!r} is not among the first {_MAX_PAGES * _LOOKUP_LIMIT} projects of "
+                f"environment {env_id}; it could not be checked.",
+                candidates=[],
+                hint="Call the tool again with the project's name instead of its ID.",
+            )
         # No project has this ID; one may still be *named* like a UUID.
 
     key = (env_id, ref)

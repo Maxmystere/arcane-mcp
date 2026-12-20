@@ -144,7 +144,6 @@ async def test_failed_redeploy_is_an_mcp_error_with_the_log_tail_and_is_audited_
 @pytest.mark.asyncio
 async def test_redeploy_of_an_unknown_uuid_proposes_nothing(mcp: Any, httpx_mock: Any) -> None:
     ghost = "99999999-9999-4999-8999-999999999999"
-    httpx_mock.add_response(url=f"{BASE}/projects/{ghost}", status_code=404, json={"detail": "project not found"})
     httpx_mock.add_response(json={"success": True, "data": [], "pagination": {"totalItems": 0, "hasNextPage": False}}, is_reusable=True)
     text = await call_tool_error(mcp, "redeploy_project", project=ghost)
     assert text.startswith("redeploy_project failed: No project matches") and "Hint: " in text

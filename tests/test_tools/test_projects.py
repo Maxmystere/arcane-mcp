@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from arcane_mcp.safety import get_token_store
 from tests.conftest import PROJECT_ID as P1
-from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, parse_multipart, project_lookup, register_operations
+from tests.conftest import PROPOSAL_KEYS, call_tool, call_tool_error, parse_multipart, project_listed, project_lookup, register_operations
 from tests.spec_utils import load_spec
 
 BASE = "http://localhost:3552/api/agents/0"
@@ -48,8 +48,8 @@ def ops_mcp(mcp: Any) -> Any:
 
 
 def exists(httpx_mock: Any, name: str = "myapp") -> None:
-    """Answer the ``GET /projects/{id}`` with which a gated tool verifies a UUID before it hands out a token."""
-    httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="GET", json={"success": True, "data": {"id": P1, "name": name}})
+    """Answer the project-list lookup with which a gated tool verifies a UUID before it hands out a token."""
+    project_listed(httpx_mock, P1, name)
 
 
 def sent(httpx_mock: Any) -> list[Any]:
@@ -657,11 +657,15 @@ async def test_agent_token_is_not_an_argument(mcp: Any, httpx_mock: Any, tool_na
 @pytest.mark.asyncio
 async def test_a_remote_environment_is_reached_with_the_api_key_alone(ops_mcp: Any, httpx_mock: Any) -> None:
     """Arcane attaches the agent's own token when it proxies (docs/api-notes.md §1.6); the replay sends none either."""
-    httpx_mock.add_response(json={"success": True, "data": {"id": P1, "name": "myapp"}}, is_reusable=True)
+    project_listed(httpx_mock, P1, env_id="env-remote")
+    httpx_mock.add_response(method="POST", json={"success": True, "data": {"id": P1, "name": "myapp"}})
     proposal = await call_tool(ops_mcp, "project_down", project=P1, env_id="env-remote")
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     requests = httpx_mock.get_requests()
-    assert [r.url.path for r in requests] == [f"/api/agents/env-remote/projects/{P1}"] * 2  # verification and replay
+    assert [r.url.path for r in requests] == [
+        "/api/agents/env-remote/projects",
+        f"/api/agents/env-remote/projects/{P1}",
+    ]  # verification and replay
     assert all(r.headers["X-Api-Key"] == "test-key-abc123" and "X-Arcane-Agent-Token" not in r.headers for r in requests)
 
 
@@ -687,7 +691,7 @@ async def test_list_projects_http_error_shape(mcp: Any, httpx_mock: Any) -> None
 @pytest.mark.asyncio
 async def test_proposal_shapes(mcp: Any, httpx_mock: Any) -> None:
     """The shared propose_operation() keeps each tool's response keys."""
-    httpx_mock.add_response(url=f"{BASE}/projects/{P1}", method="GET", json={"success": True, "data": {"id": P1}}, is_reusable=True)
+    project_listed(httpx_mock, P1, None, reusable=True)  # a record without a name: the proposal has no project_name
     current = COMPOSE.replace("hello-world", "busybox")
     httpx_mock.add_response(url=f"{BASE}/projects/{P1}/compose", json={"data": {"composeContent": current}})
     plain = await call_tool(mcp, "project_down", project=P1)

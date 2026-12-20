@@ -6,6 +6,7 @@ import asyncio
 import functools
 import importlib
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -262,3 +263,28 @@ def parse_multipart(request: Any) -> dict[str, str]:
             body = body[:-2]
         parts[name] = body.decode()
     return parts
+
+
+def project_listed(
+    httpx_mock: Any,
+    project_id: str | None = None,
+    name: str | None = "myapp",
+    *,
+    env_id: str = "0",
+    reusable: bool = False,
+) -> None:
+    """Answer the project-list lookup with which a gated tool verifies a project UUID.
+
+    ``resolve_project(..., verify=True)`` looks the ID up in ``GET /projects`` (paged), never in
+    ``GET /projects/{id}``: that answer carries the compose and .env files.
+    """
+    httpx_mock.add_response(
+        url=re.compile(re.escape(f"http://localhost:3552/api/agents/{env_id}/projects") + r"\?.*"),
+        method="GET",
+        json={
+            "success": True,
+            "data": [{"id": project_id or PROJECT_ID, **({"name": name} if name is not None else {})}],
+            "pagination": {"totalItems": 1, "hasNextPage": False},
+        },
+        is_reusable=reusable,
+    )

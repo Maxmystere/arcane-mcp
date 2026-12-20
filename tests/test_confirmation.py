@@ -23,7 +23,7 @@ from mcp.types import ErrorData
 from arcane_mcp import safety
 from arcane_mcp.safety import FALLBACK_NOTE, Operation, confirmation_message, get_token_store, register_executor
 from arcane_mcp.workflows import UPDATE_PROJECT_IMAGES
-from tests.conftest import PROJECT_ID, audit_entries, build_full_server, call_tool, call_tool_error
+from tests.conftest import PROJECT_ID, audit_entries, build_full_server, call_tool, call_tool_error, project_listed
 
 BASE = "http://localhost:3552/api/agents/0"
 OK = {"success": True, "data": {"message": "done"}}
@@ -227,9 +227,7 @@ async def test_ungated_and_read_tools_never_ask(monkeypatch: pytest.MonkeyPatch,
 
 @pytest.mark.asyncio
 async def test_message_names_the_project_by_name_and_id_and_shows_the_plan(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
-    httpx_mock.add_response(
-        url=f"{BASE}/projects/{PROJECT_ID}", method="GET", json={"success": True, "data": {"id": PROJECT_ID, "name": "radarr"}}
-    )
+    project_listed(httpx_mock, PROJECT_ID, "radarr")
     user = User("decline")
     async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
         await session.call_tool("remove_project", {"project": PROJECT_ID, "remove_volumes": True})
@@ -306,8 +304,8 @@ def test_model_supplied_text_cannot_displace_or_forge_the_risk_lines() -> None:
 @pytest.mark.asyncio
 async def test_update_project_shows_its_risks_whatever_the_new_name_is(monkeypatch: pytest.MonkeyPatch, httpx_mock: Any) -> None:
     """The reported case: a filler ``project_name`` hid "3 HIGH-RISK settings" from the user, who then said yes."""
-    current = {"success": True, "data": {"id": PROJECT_ID, "name": "radarr", "composeContent": ""}}
-    httpx_mock.add_response(method="GET", json=current, is_reusable=True)
+    project_listed(httpx_mock, PROJECT_ID, "radarr", reusable=True)
+    httpx_mock.add_response(url=f"{BASE}/projects/{PROJECT_ID}/compose", json={"success": True, "data": {"composeContent": ""}})
     user = User("no")
     async with Client(server(monkeypatch, "elicit"), elicitation_handler=user) as session:
         filler = "radarr " + "(routine maintenance, no functional change) " * 45

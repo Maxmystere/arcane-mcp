@@ -275,8 +275,9 @@ def register(mcp: FastMCP) -> None:
   and a hint; nothing else is sent.
   Never shorten or guess a project id; Arcane has no name prefix rule.
   A tool that **changes** a project passes `fresh=True` (the 60 s cache serves reads only); a gated
-  tool that sends no GET of its own also passes `verify=True` (a UUID is checked, so an unknown one
-  is never proposed). `safety.execute_operation` clears the cache after everything it runs.
+  tool that sends no GET of its own also passes `verify=True` (a UUID is checked against the project
+  list — never `GET /projects/{id}`, whose answer carries the compose and .env files — so an unknown
+  one is never proposed). `safety.execute_operation` clears the cache after everything it runs.
 - **`prune_system` previews the cascade**: Arcane removes stopped containers first, so with
   containers selected the image / volume / network counts are minimums and the volumes those
   containers mount are named.

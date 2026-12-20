@@ -26,7 +26,7 @@ from fastmcp import FastMCP
 import arcane_mcp.tools as tools_pkg
 from arcane_mcp import client, resolve, safety, workflows
 from arcane_mcp.client import DEFAULT_ENV_VAR, DefaultEnvironmentError, read_default_env_id
-from tests.conftest import PROJECT_ID, audit_entries, call_tool, call_tool_any, call_tool_error, register_operations
+from tests.conftest import PROJECT_ID, audit_entries, call_tool, call_tool_any, call_tool_error, project_listed, register_operations
 from tests.test_path_traversal import PAYLOADS
 from tests.test_spec_routes import TOOL_SCHEMAS, _catch_all, dummy_arguments
 
@@ -143,13 +143,17 @@ async def test_requests_go_to_the_default_environment(remote_default_mcp: FastMC
 
 @pytest.mark.asyncio
 async def test_gated_operations_and_executors_use_the_default_environment(remote_default_mcp: FastMCP, httpx_mock: Any) -> None:
-    httpx_mock.add_response(method="GET", json={"success": True, "data": {"id": PROJECT_ID, "name": "radarr", "status": "running"}})
-    httpx_mock.add_response(method="POST", json={"success": True})
+    project_listed(httpx_mock, PROJECT_ID, "radarr", env_id=REMOTE, reusable=True)
+    httpx_mock.add_response(method="POST", json={"success": True}, is_reusable=True)
     for tool_name in ("restart_project", "redeploy_project"):  # one plain request, one executor
         proposal = await call_tool(remote_default_mcp, tool_name, project=PROJECT_ID)
         await call_tool(remote_default_mcp, "confirm_operation", token=proposal["confirmation_token"])
     paths = {request.url.path for request in httpx_mock.get_requests()}
-    assert paths == {f"/api/agents/{REMOTE}/projects/{PROJECT_ID}", f"/api/agents/{REMOTE}/projects/{PROJECT_ID}/deploy"}
+    assert paths == {
+        f"/api/agents/{REMOTE}/projects",  # the UUID check (the project list, never the project record)
+        f"/api/agents/{REMOTE}/projects/{PROJECT_ID}",
+        f"/api/agents/{REMOTE}/projects/{PROJECT_ID}/deploy",
+    }
     assert {entry["env_id"] for entry in audit_entries()} == {REMOTE}
 
 

@@ -2588,6 +2588,20 @@ but only `redeploy_project` of the four action tools was gated.
 - Not verified: Hermes' clarify prompt with this form (`{"value": "yes" | "no"}` enum), and whether
   Hermes' `approvals.approvers` limits who may answer a clarify prompt.
 
+## A project UUID is checked against the project list (after Phase 7)
+
+Reported from the Hermes deployment: `redeploy_project(<uuid>)` failed because its route guard
+refuses `GET /projects/{id}` — on purpose, since that answer carries the project's
+`composeContent` and `envContent`. `resolve_project(..., verify=True)` used exactly that route to
+check a UUID before proposing. It now looks the ID up in the paged project list
+(`GET /projects?archived=all`, up to `_MAX_PAGES` × `_LOOKUP_LIMIT` rows), which the name lookups
+already use; not found still falls through to the name lookups (a project *named* like a UUID).
+When the list is longer than what is read and the ID is not among the rows, the check refuses
+with a hint to pass the name — it cannot tell. Affects the gated project tools that verify a UUID
+(`redeploy_project`, `remove_project`, `update_project`, `project_down`, `restart_project`,
+`update_project_services`). A by-name call is unchanged. Tests: `tests/test_resolve.py`
+(`test_verify_never_reads_the_project_record`, `test_verify_refuses_an_id_beyond_the_rows_it_can_read`).
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
