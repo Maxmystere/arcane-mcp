@@ -72,6 +72,7 @@ def isolated_safety_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any
 
     monkeypatch.setenv(audit.ENV_VAR, str(tmp_path / "audit.log"))
     monkeypatch.setenv(safety.CONFIRM_ENV_VAR, "token")
+    monkeypatch.delenv(safety.CONFIRM_WRITES_ENV_VAR, raising=False)  # a developer's shell must not turn it on
     audit.reset_audit_log()
     monkeypatch.setattr(safety, "_token_store", None)
     yield

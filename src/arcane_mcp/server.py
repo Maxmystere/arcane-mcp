@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 from arcane_mcp import toolsets, transport
 from arcane_mcp.budget import install_response_budget
 from arcane_mcp.client import check_api_key_config
-from arcane_mcp.safety import ConfigurationError, confirm_mode, registered_tools, serve_only
+from arcane_mcp.safety import ConfigurationError, confirm_mode, confirm_writes, registered_tools, serve_only
 from arcane_mcp.secretfile import SecretError
 from arcane_mcp.tools import (
     activities,
@@ -62,6 +62,7 @@ def build_server() -> FastMCP:
     open network service.
     """
     mode = confirm_mode()
+    writes_asked = confirm_writes()  # ARCANE_MCP_CONFIRM_WRITES: an unreadable value or a mode other than elicit stops here
     try:
         check_api_key_config()  # a key file that is named but unreadable, or a key given twice
     except SecretError as exc:
@@ -88,7 +89,8 @@ def build_server() -> FastMCP:
     install_response_budget(server)
 
     # stderr (logging's default stream): stdout belongs to the stdio transport.
-    logger.info("%s: %s; confirmation mode: %s; transport: %s", SERVER_NAME, selection.describe(), mode.value, serving)
+    confirmation = f"{mode.value} (every write asks)" if writes_asked else mode.value
+    logger.info("%s: %s; confirmation mode: %s; transport: %s", SERVER_NAME, selection.describe(), confirmation, serving)
     return server
 
 

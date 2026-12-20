@@ -341,8 +341,9 @@ fails when this file and the table differ. Regenerate with
 explicit yes; `token` returns a `confirmation_token` for `confirm_operation` — a second look for
 the agent, not approval by a person; `none` runs at once, for clients that ask their user before
 every tool call. Every destructive tool asks, and so do the few writes that hit many containers at
-once or store a compose file. A tool with a `dry_run` argument only reports while that is true
-(the default). Every change is written to the audit log in every mode.
+once or store a compose file. With `ARCANE_MCP_CONFIRM_WRITES=1` (only with `elicit`) every
+other write asks the user the same way before it runs. A tool with a `dry_run` argument only
+reports while that is true (the default). Every change is written to the audit log in every mode.
 
 "Group" is the tool's module and "core" marks the default tool set. `ARCANE_MCP_TOOLSET` selects
 `core` (default), `readonly` (every tool of class read), `full` (every row) or `none`;
@@ -403,6 +404,36 @@ def confirm_mode() -> ConfirmMode:
     except ValueError:
         allowed = ", ".join(mode.value for mode in ConfirmMode)
         raise ConfigurationError(f"{CONFIRM_ENV_VAR}={raw!r} is not a confirmation mode; use one of: {allowed}.") from None
+
+
+CONFIRM_WRITES_ENV_VAR = "ARCANE_MCP_CONFIRM_WRITES"
+_SWITCH_ON = frozenset({"1", "true", "yes", "on"})
+_SWITCH_OFF = frozenset({"", "0", "false", "no", "off"})
+
+
+def confirm_writes() -> bool:
+    """Must every changing tool ask the user first, not only the gated ones?  (``ARCANE_MCP_CONFIRM_WRITES``)
+
+    Off by default.  On, a ``write`` tool that is not gated (``restart_container``,
+    ``pull_project_images`` ...) asks through MCP elicitation before it runs
+    (:func:`_asked_first`).  It needs ``ARCANE_MCP_CONFIRM=elicit``: those tools
+    have no token path, so with any other mode the switch could not be honoured.
+    Fails closed: an unreadable value, or the switch with another mode, raises
+    :class:`ConfigurationError` (the server does not start).
+    """
+    raw = os.environ.get(CONFIRM_WRITES_ENV_VAR, "")
+    value = raw.strip().lower()
+    if value in _SWITCH_OFF:
+        return False
+    if value not in _SWITCH_ON:
+        raise ConfigurationError(f"{CONFIRM_WRITES_ENV_VAR}={raw!r} is not a switch; use 1 or 0.")
+    mode = confirm_mode()
+    if mode is not ConfirmMode.ELICIT:
+        raise ConfigurationError(
+            f"{CONFIRM_WRITES_ENV_VAR}=1 needs {CONFIRM_ENV_VAR}=elicit (it is {mode.value!r}): "
+            "the tools it adds a question to can only ask through elicitation."
+        )
+    return True
 
 
 def token_tools_enabled() -> bool:
@@ -520,6 +551,8 @@ class Operation:
     expires: float = 0.0
     #: How the audit log names the mode when the operation is confirmed with its token.
     token_mode: str = ConfirmMode.TOKEN.value
+    #: Shown instead of a request line: the tool call a write tool will make (:func:`_asked_first`).
+    call: str = ""
 
     @property
     def classification(self) -> str:
@@ -531,6 +564,8 @@ class Operation:
 
     def request_line(self) -> str:
         """``DELETE /api/agents/0/volumes/data`` or ``steps: update_project_images`` — never the body."""
+        if self.call:
+            return self.call
         if self.executor:
             return f"steps: {self.executor}"
         return request_line(self.method, self.endpoint, self.params)
@@ -595,6 +630,8 @@ def get_token_store() -> TokenStore:
 #: Set while the confirmation path handles the running tool call: its audit
 #: entries are written there, not by the wrapper in :func:`tool`.
 _accounted: ContextVar[bool] = ContextVar("arcane_mcp_accounted", default=False)
+#: ``(mode, operation id)`` for the ``operation_result`` of a write tool the user approved first.
+_direct_mode: ContextVar[tuple[str, str | None]] = ContextVar("arcane_mcp_direct_mode", default=("direct", None))
 
 
 def _audit(event: str, operation: Operation, mode: str, **fields: Any) -> None:
@@ -1039,13 +1076,15 @@ def _audited_directly(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Calla
             sent_changes.reset(collecting)
             if changes and not handled:
                 failed = error is not None or _reports_failure(result)
+                mode, op = _direct_mode.get()
                 get_audit_log().write(
                     "operation_result",
+                    op=op,
                     outcome="unknown" if cancelled else None,
                     action=fn.__name__,
                     env_id=kwargs.get("env_id"),
                     classification=spec.cls.value,
-                    mode="direct",
+                    mode=mode,
                     request=changes[0] if len(changes) == 1 else changes,
                     arguments=summarize({key: value for key, value in kwargs.items() if key != "env_id" and value is not None}),
                     success=not failed,
@@ -1053,6 +1092,85 @@ def _audited_directly(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Calla
                     result=summarize(result) if error is None else None,
                     error=summarize(error) if error is not None else None,
                 )
+
+    return wrapper
+
+
+#: Arguments that name what a tool acts on, in the order they are looked for.
+_TARGET_ARGUMENTS = ("container", "project", "image", "name", "volume", "network", "repository", "activity_id", "registry_id", "webhook_id")
+
+
+def _call_target(kwargs: Mapping[str, Any]) -> str:
+    for key in _TARGET_ARGUMENTS:
+        value = kwargs.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return "(see arguments)"
+
+
+def _asked_first(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Callable[_P, Awaitable[Any]]:
+    """With ``ARCANE_MCP_CONFIRM_WRITES=1``: ask the user before an ungated write tool runs.
+
+    The question is the same elicitation as for a gated operation
+    (:func:`confirmation_message`): the tool, its target, the call with its
+    (redacted) arguments.  Yes runs the tool (its changing requests are audited
+    with ``mode: "elicit"`` and the same ``op`` id); no / cancel returns
+    ``{"status": "declined" | "cancelled", "executed": false}`` and sends
+    nothing.  There is no token fallback for these tools: a client that cannot
+    be asked, or whose answer cannot be read, gets an MCP error and nothing is
+    sent.  The switch is read per call, like ``ARCANE_MCP_CONFIRM``.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+        if not confirm_writes():
+            return await fn(*args, **kwargs)
+        shown = {key: value for key, value in kwargs.items() if key != "env_id" and value is not None}
+        target = _call_target(kwargs)
+        env_id = kwargs.get("env_id")
+        operation = Operation(
+            action=fn.__name__,
+            target=target,
+            env_id=env_id if isinstance(env_id, str) else None,
+            call=f"{fn.__name__}({redact_inline(_compact_json(summarize(shown)))})",
+        )
+        operation.warning = _DEFAULT_WARNINGS[spec.cls.value]
+        mode = ConfirmMode.ELICIT.value
+        _audit("operation_proposed", operation, mode, request=operation.call, arguments=summarize(shown))
+        try:
+            answer = await _ask_user(operation)
+        except ElicitationFailed as exc:
+            _audit("operation_declined", operation, mode, reason=f"elicitation failed: {exc}")
+            raise ToolFailure(
+                f"The user could not be asked to confirm {fn.__name__} on {_one_line(target, 80)}: {exc}. Nothing was changed.",
+                hint="Do not retry on your own and do not look for another way to run it; tell the user that the confirmation failed.",
+            ) from exc
+        except BaseException:
+            _audit("operation_declined", operation, mode, reason="the call ended before the user answered")
+            raise
+        if answer == "unsupported":
+            _audit("operation_declined", operation, mode, reason="the client cannot elicit (ARCANE_MCP_CONFIRM_WRITES needs it)")
+            raise ToolFailure(
+                f"{fn.__name__} needs the user's confirmation (ARCANE_MCP_CONFIRM_WRITES=1), but the MCP client "
+                "does not support elicitation. Nothing was changed.",
+                hint="Tell the user; the operator can use a client with elicitation or turn ARCANE_MCP_CONFIRM_WRITES off.",
+            )
+        if answer != "accept":
+            status = "cancelled" if answer == "cancel" else "declined"
+            _audit("operation_declined", operation, mode, reason=f"user {status} the elicitation")
+            return {
+                "status": status,
+                "executed": False,
+                "action": fn.__name__,
+                "target": target,
+                "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
+            }
+        _audit("operation_approved", operation, mode, approved_by="user (elicitation)")
+        labelled = _direct_mode.set((mode, operation.id))
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _direct_mode.reset(labelled)
 
     return wrapper
 
@@ -1175,6 +1293,8 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
         if served is not None and fn.__name__ not in served:
             return fn
         inner = fn if spec.cls is ToolClass.READ else _audited_directly(fn, spec)
+        if spec.cls is not ToolClass.READ and not spec.gated and fn.__name__ not in TOKEN_TOOLS:
+            inner = _asked_first(inner, spec)  # asks only when ARCANE_MCP_CONFIRM_WRITES=1
         wrapped = _own_secrets(handle_api_errors(_masked(inner)))
         mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
         _REGISTERED.setdefault(mcp, set()).add(fn.__name__)
