@@ -199,6 +199,15 @@ confirmation but without `confirm_operation`. With `ARCANE_MCP_CONFIRM=none` the
 excluding `confirm_operation` rules out the token fallback: a client that cannot ask its user then
 gets an error instead of a token.
 
+`ARCANE_MCP_CONFIRM` only applies to the tools that ask for confirmation (every destructive one and
+a few risky writes). To have the user approve **every** change, set `ARCANE_MCP_CONFIRM_WRITES=1`
+together with `ARCANE_MCP_CONFIRM=elicit`: then each other write tool (`restart_container`,
+`start_container`, `pull_project_images`, `create_volume` ...) asks through MCP elicitation before it
+sends anything — the question names the tool, its target and its arguments (credentials masked).
+Read tools never ask. These tools have no token fallback, so a client without elicitation gets an
+error and nothing is sent; with any other confirmation mode the server does not start. The startup
+line then says `confirmation mode: elicit (every write asks)`.
+
 ## HTTP transport (optional)
 
 By default the server speaks MCP over stdio. `ARCANE_MCP_TRANSPORT=http` makes it a Streamable HTTP

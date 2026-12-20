@@ -2562,6 +2562,32 @@ comparison is skipped (both tried). `test_credential_arguments` now pins that
 * A failed start is still a traceback ending in the `ConfigurationError` line
   (see "Open after Phase 7").
 
+## ARCANE_MCP_CONFIRM_WRITES — every write asks (after Phase 7)
+
+Asked for by the operator of the Hermes deployment: Hermes ignores `readOnlyHint` on untrusted
+servers (its own prompt says so), so the read / write split cannot come from Hermes. Hermes does
+support MCP form elicitation and shows it as a clarify prompt, so the server can do the asking —
+but only `redeploy_project` of the four action tools was gated.
+
+- `ARCANE_MCP_CONFIRM_WRITES` = `1` / `true` / `yes` / `on`, or off (unset, empty, `0` / `false` /
+  `no` / `off`). Anything else, or on with `ARCANE_MCP_CONFIRM` other than `elicit`, is a
+  `ConfigurationError` at startup (`server.build_server`) and again per call.
+- On: every tool of class `write` / `destructive` that is not gated (31 rows today, minus the token
+  tools) asks before it runs, through the same elicitation and `confirmation_message` as a gated
+  operation. The request line is the tool call with its arguments (`summarize` + `redact_inline`;
+  `env_id` left out), the target is the first of `container`, `project`, `image`, `name` ... .
+- Yes: the tool runs as usual; audit `operation_proposed` / `operation_approved` /
+  `operation_result`, all `mode: "elicit"`, one `op` id. No / cancel: the declined dict, nothing sent.
+  A client that cannot be asked or answers unusably: an MCP error, nothing sent, no token.
+- Decisions: asked **before** the tool runs, so `pull_project_images` does not even resolve the
+  project name before the answer (the question shows the name as given, not the UUID); the
+  warning line is the generic one of the class; gated tools are not wrapped (one question, not two);
+  the switch is read per call like `ARCANE_MCP_CONFIRM`, the startup line says
+  `confirmation mode: elicit (every write asks)`.
+- Not breaking: off by default, nothing changes without the variable.
+- Not verified: Hermes' clarify prompt with this form (`{"value": "yes" | "no"}` enum), and whether
+  Hermes' `approvals.approvers` limits who may answer a clarify prompt.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:

@@ -19,8 +19,9 @@ fails when this file and the table differ. Regenerate with
 explicit yes; `token` returns a `confirmation_token` for `confirm_operation` — a second look for
 the agent, not approval by a person; `none` runs at once, for clients that ask their user before
 every tool call. Every destructive tool asks, and so do the few writes that hit many containers at
-once or store a compose file. A tool with a `dry_run` argument only reports while that is true
-(the default). Every change is written to the audit log in every mode.
+once or store a compose file. With `ARCANE_MCP_CONFIRM_WRITES=1` (only with `elicit`) every
+other write asks the user the same way before it runs. A tool with a `dry_run` argument only
+reports while that is true (the default). Every change is written to the audit log in every mode.
 
 "Group" is the tool's module and "core" marks the default tool set. `ARCANE_MCP_TOOLSET` selects
 `core` (default), `readonly` (every tool of class read), `full` (every row) or `none`;

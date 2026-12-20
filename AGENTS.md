@@ -532,6 +532,15 @@ A gated tool does nothing mutating itself. It builds the request and ends with
 
 - An unknown value fails closed: `server.py` refuses to start, and a gated tool reached anyway
   raises before anything is stored, asked or sent.
+- **`ARCANE_MCP_CONFIRM_WRITES=1`** (off by default; only with `elicit`, otherwise
+  `safety.confirm_writes()` raises and the server does not start): every *ungated* non-read tool
+  (except the token tools) asks too. `@tool(mcp)` wraps those in `safety._asked_first`, which reads
+  the switch per call and, when on, builds an `Operation` with `call="tool({args})"` (redacted) for
+  `confirmation_message`, asks with `_ask_user`, and on yes runs the tool; its changing requests are
+  audited with `mode: "elicit"` and the same `op` id (`_direct_mode`). No / cancel returns the
+  declined dict; a client that cannot be asked gets a `ToolFailure` — there is no token path for a
+  tool that builds its own requests. Gated tools are not wrapped, so they still ask once.
+  `tests/test_confirm_writes.py`.
 - `confirm_operation` / `get_operation_status` are registered only when a token can be issued
   (not in `none` mode). There is no `operation_hash`: the token alone identifies the stored operation.
 - `safety.execute_operation` is the one place a gated operation runs (request or named executor,
