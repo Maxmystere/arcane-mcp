@@ -26,3 +26,6 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+# Go build output
+/arcane-mcp
+/arcane-mcp.exe

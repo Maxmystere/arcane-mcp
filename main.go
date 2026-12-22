@@ -1,0 +1,83 @@
+// Command arcane-mcp serves Arcane to AI agents over MCP.
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Maxmystere/arcane-mcp/internal/arcane"
+	"github.com/Maxmystere/arcane-mcp/internal/server"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+var version = "3.0.0-trial"
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil))) // standard output belongs to MCP
+	if err := run(); err != nil {
+		slog.Error("stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	base, err := setting("ARCANE_BASE_URL")
+	if err != nil {
+		return err
+	}
+	key, err := setting("ARCANE_API_KEY")
+	if err != nil {
+		return err
+	}
+	s := server.New(arcane.New(base, key), version)
+	address := os.Getenv("ARCANE_MCP_LISTEN") // such as :8000
+	if address == "" {
+		return s.Run(ctx, &mcp.StdioTransport{})
+	}
+	token, err := setting("ARCANE_MCP_HTTP_TOKEN")
+	if err != nil {
+		return err
+	}
+	handler, err := server.Handler(s, token)
+	if err != nil {
+		return err
+	}
+	web := &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = web.Close()
+	}()
+	slog.Info("listening", "address", address, "path", "/mcp", "version", version)
+	if err := web.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+// setting reads NAME, or the file NAME_FILE names.
+func setting(name string) (string, error) {
+	value := os.Getenv(name)
+	if file := os.Getenv(name + "_FILE"); value == "" && file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		value = strings.TrimSpace(string(raw))
+	}
+	if value == "" {
+		return "", &missing{name}
+	}
+	return value, nil
+}
+
+type missing struct{ name string }
+
+func (m *missing) Error() string { return m.name + " (or " + m.name + "_FILE) is not set" }
