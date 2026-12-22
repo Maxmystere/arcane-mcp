@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Maxmystere/arcane-mcp/internal/arcane"
@@ -72,11 +73,21 @@ func Handler(s *mcp.Server, token string) (http.Handler, error) {
 	// MCP 2026-07-28 has no sessions; older clients need one to be asked for approval.
 	current := mcp.NewStreamableHTTPHandler(same, &mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
 	older := mcp.NewStreamableHTTPHandler(same, &mcp.StreamableHTTPOptions{SessionTimeout: time.Hour})
-	want := sha256.Sum256([]byte("Bearer " + token))
+	want := sha256.Sum256([]byte(token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+		scheme, sent, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		got := sha256.Sum256([]byte(strings.TrimSpace(sent)))
 		switch {
-		case subtle.ConstantTimeCompare(got[:], want[:]) != 1:
+		case !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(got[:], want[:]) != 1:
+			reason := "wrong token"
+			if scheme == "" {
+				reason = "no Authorization header"
+			} else if !strings.EqualFold(scheme, "Bearer") {
+				reason = "the Authorization header does not start with Bearer"
+			} else if strings.HasPrefix(sent, "${") {
+				reason = "the client sent a ${VARIABLE} instead of its value"
+			}
+			slog.Warn("refused", "reason", reason, "client", r.RemoteAddr)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		case r.URL.Path != "/mcp":

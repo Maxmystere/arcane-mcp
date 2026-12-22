@@ -245,7 +245,7 @@ func TestHTTPNeedsTheToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for header, want := range map[string]int{"": 401, "Bearer wrong": 401, "a-long-enough-token": 401, "Bearer a-long-enough-token": 404} {
+	for header, want := range map[string]int{"": 401, "Bearer wrong": 401, "a-long-enough-token": 401, "Basic a-long-enough-token": 401, "Bearer ": 401, "Bearer a-long-enough-token": 404, "bearer a-long-enough-token": 404} {
 		r := httptest.NewRequest("GET", "/other", nil)
 		r.Header.Set("Authorization", header)
 		w := httptest.NewRecorder()
