@@ -36,7 +36,7 @@ No SSHing into boxes. One query.
 list_environments              → find the env ID
 list_containers(env_id=...)    → see what's stopped
 list_projects(env_id=...)      → check compose projects
-redeploy_project(project_id=...) → redeploy each one
+redeploy_project(project=...) → redeploy each one
 ```
 
 **Tools used:** `list_containers` → `list_projects` → `redeploy_project` → `start_container`
@@ -50,9 +50,9 @@ No `docker-compose up -d` needed. OpenCode handles it.
 ```text
 list_images(env_id=...)        → find old/unused images
 list_volumes(env_id=...)       → find orphaned volumes
-remove_image(image_id, confirm=True)   → clean images
-remove_volume(name, confirm=True)      → clean volumes
-prune_system(volumes=True, confirm=True) → nuke everything unused
+remove_image(image_id)   → clean images
+remove_volume(name)      → clean volumes
+prune_system(images="all", volumes="all", dry_run=False) → nuke everything unused
 ```
 
 **Tools used:** `list_images` → `list_volumes` → `remove_image` → `remove_volume` → `prune_system`
@@ -65,9 +65,7 @@ prune_system(volumes=True, confirm=True) → nuke everything unused
 
 ```text
 create_environment(
-    name="new-vps",
-    api_url="http://10.0.0.5:3553",
-    agent_token="arc_..."
+    name="new-vps"
 )
 ```
 
@@ -86,10 +84,10 @@ list_containers(env_id="<new-uuid>")
 **Scenario:** You noticed `updateInfo.hasUpdate` on a project.
 
 ```text
-get_project(project_id="...", env_id="...")
+get_project(project="...", env_id="...")
 → sees hasUpdate: true
 
-redeploy_project(project_id="...", env_id="...")
+redeploy_project(project="...", env_id="...")
 → pulls new image, recreates container
 ```
 
@@ -120,21 +118,12 @@ Live CPU / memory statistics and exec are websocket-only in Arcane and have no t
 
 ---
 
-## 7. Rename or Relocate a Remote Agent — "Server moved to a new IP"
+## 7. Rename a Remote Agent
 
 ```text
 update_environment(
     env_id="<uuid>",
-    api_url="http://new-ip:3553"
-)
-```
-
-Or rotate the token:
-
-```text
-update_environment(
-    env_id="<uuid>",
-    agent_token="arc_new_token_..."
+    name="new-name"
 )
 ```
 
@@ -153,13 +142,13 @@ deploy_project(
 
 # Later...
 list_projects(env_id="0")
-get_project(project_id="...")
+get_project(project="...")
 
 # Update config
-update_project(project_id="...", compose_content="...")
+update_project(project="...", compose_content="...")
 
 # Tear down
-remove_project(project_id="...", confirm=True)
+remove_project(project="...")
 ```
 
 **Tools used:** `deploy_project` → `list_projects` → `get_project` → `update_project` → `remove_project`

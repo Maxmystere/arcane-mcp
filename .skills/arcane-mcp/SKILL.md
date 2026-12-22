@@ -18,7 +18,7 @@ Claude Code, Claude Desktop, Cursor, VS Code.
 
 ## Requirements
 
-**Arcane v3.0.0 or newer** (developed against v3.1.1). The v2 API was dropped in `arcane-mcp` 1.0.0:
+**Arcane v3.0.0 or newer** (built against the v3.1.1 API, tested on v3.4.2). The v2 API was dropped in `arcane-mcp` 1.0.0:
 v3 renamed `/api/environments` to `/api/agents`, moved resource actions onto query parameters, and
 paginates every list. On Arcane 2.x, pin `arcane-mcp==0.4.0` — the last release that speaks v2.
 
@@ -91,14 +91,13 @@ import — and reads `ARCANE_BASE_URL` / `ARCANE_API_KEY`.
   `container` (name or ID, full or the 12-character one the lists show); volumes go by `name`.
 - **Tool descriptions are one or two sentences**; per-parameter guidance is a pydantic
   `Field(description=...)` on the argument (it lands in the input schema).
-- **Error handling** — always returns a dict, never raises: `{"error", "status_code", "detail"}`
+- **Error handling** — a failed call is an MCP error (`isError`) with one short text and a hint
 - **Destructive safety (three layers):**
-  1. **Confirmation tokens** — destructive tools return a short-lived `confirmation_token` instead
-     of acting. The agent must call `confirm_operation(token, operation_hash)` as a separate call.
-     Tokens live in memory, expire in 120 s, and are bound to the operation hash (action, target,
-     body, params) — changing an argument invalidates them.
+  1. **Confirmation** — a risky tool asks the user through MCP elicitation and runs on "yes" (default).
+     `ARCANE_MCP_CONFIRM=token` returns a token for `confirm_operation(token)` instead (once, within
+     120 s); `none` runs at once.
   2. **Dry-run mode** — prune tools default to `dry_run=True`.
-  3. **Audit log** — every confirmed operation writes three events to `~/.arcane-mcp-audit.log`
+  3. **Audit log** — every change is recorded in `~/.arcane-mcp-audit.log`
      (or `$ARCANE_MCP_AUDIT_LOG`); read it with `read_audit_log()`.
 
 ## Quick Commands

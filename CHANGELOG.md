@@ -3,6 +3,69 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [2.0.0] — 2026-12-23
+
+A safer server with smaller answers. Almost every tool's result changed, so read this before upgrading.
+The complete list, with the reasons, is in `NOTES.md` ("Breaking changes for CHANGELOG").
+
+**Tested against a real Arcane v3.4.2**, on its local Docker host and through a remote agent: the life of a
+Compose project (create, read, start, restart, update, stop, remove), image updates, container and log
+reading, prune, monitoring lists, the approval prompt, secret masking. **Not tested on a real server**, only
+against the v3.1.1 API description: every other tool (registries, webhooks, volume backups, image builds,
+networks, the updater ...), an actual Arcane upgrade, vulnerability data from a real scan, and the HTTP
+transport.
+
+### Upgrade in short
+
+- **You see 26 tools instead of all.** Set `ARCANE_MCP_TOOLSET=full` for all 121, or pick your own.
+- **Risky actions ask you first**, through your client's MCP elicitation prompt. `ARCANE_MCP_CONFIRM=none`
+  runs them at once; `token` keeps the confirmation-token flow.
+- **`project_id` is now `project`, `container_id` is now `container`**: a name or an ID.
+- **Lists** return `{total, returned, start, limit, has_more, items}` with short items, 50 at most.
+- **A failed call is an MCP error** (`isError`), no longer a result with an `error` key.
+
+### Breaking
+
+- **Tool sets.** `ARCANE_MCP_TOOLSET` (`core` | `readonly` | `full` | `none`), `ARCANE_MCP_TOOLS_INCLUDE`,
+  `ARCANE_MCP_TOOLS_EXCLUDE`, `ARCANE_MCP_READ_ONLY`. An unknown name stops the server at start.
+- **Confirmation.** `ARCANE_MCP_CONFIRM` (`elicit` | `token` | `none`). `operation_hash` is gone. Redeploying
+  and updating projects and containers now ask too.
+- **Removed tools:** `classify_tool`, `exec_in_container`, `get_container_stats`, `trigger_webhook`,
+  `create_volume_directory`, `upload_to_volume`, `delete_volume_file`, `upload_image`, `get_image_export`,
+  `download_volume_backup`. Except for `classify_tool`, none of them could work.
+- **No credentials in arguments:** `agent_token` is removed everywhere; `create_environment(name, enabled)` and
+  `update_environment` also lose `api_url`, since Arcane pairs the agent itself; the registry tools take no `env_id`.
+- **Renamed or changed arguments:** `search_images(term)`, `pull_image(image)`,
+  `build_image(context_dir, tags, ...)`, `commit_container(repository)`, `create_container` (lists and
+  mappings), `get_project_file(path)`; `stop_container` / `restart_container` lose `timeout`.
+- **Safer defaults:** `remove_project` keeps files and volumes unless asked; `prune_images` and
+  `prune_system` take only dangling images by default; every prune tool starts as a dry run; `run_updater`
+  leaves containers excluded from updates alone.
+- **Shorter results** for deployments, pulls, builds, prunes and `run_updater`: a summary with an
+  `activityId` for `get_activity`. `prune_system` returns `{started, activityId, note}`, since the prune
+  has only started by then. Anything above `ARCANE_MCP_MAX_RESPONSE_CHARS` (20000) is shortened.
+- **IDs and names** with `..`, surrounding spaces or control characters are refused.
+
+### Added
+
+- `find_project`, `projects_with_updates`, `update_project_images`, `project_up`, a working
+  `get_container_logs`, and `update_project(env_content=...)` for the `.env` file.
+- Secrets are masked in every result, prompt, error and log; `reveal_secrets=true` shows them and is logged.
+- Compose files are checked before saving; the prompt shows risky settings and a diff.
+- Optional HTTP transport behind a bearer token (`ARCANE_MCP_TRANSPORT=http`), and secrets from files
+  (`ARCANE_API_KEY_FILE`, `ARCANE_MCP_HTTP_TOKEN_FILE`).
+- `ARCANE_MCP_DEFAULT_ENV`, `ARCANE_MCP_CONFIRM_WRITES`, `ARCANE_MCP_MAX_LOG_BYTES`,
+  `ARCANE_MCP_UPDATE_TIMEOUT`, `ARCANE_MCP_UPDATE_POLL_INTERVAL`.
+- An audit log that rotates and holds no secrets.
+- Opt-in live tests (`tests/live/`).
+
+### Fixed
+
+- Path traversal: an ID such as `../containers/abc` could reach another Arcane route.
+- `create_network`, `create_container`, `commit_container`, `create_volume_backup`, `prune_system` and
+  `remove_image(force=true)` sent requests Arcane rejects or ignores.
+- Invalid arguments and failures no longer put their values in the log.
+
 ## [1.0.0] — 2026-11-19
 
 Targets **Arcane v3** only. Everything below was verified against a live v3.1.1 instance and its
