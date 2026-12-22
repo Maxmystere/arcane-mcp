@@ -18,13 +18,13 @@ Not on PyPI. Install directly from GitHub:
 
 ```bash
 # pip
-pip install git+https://github.com/MikeCase/arcane-mcp.git
+pip install git+https://github.com/Maxmystere/arcane-mcp.git
 
 # uv
-uv tool install git+https://github.com/MikeCase/arcane-mcp.git
+uv tool install git+https://github.com/Maxmystere/arcane-mcp.git
 
 # or clone and install locally
-git clone https://github.com/MikeCase/arcane-mcp.git
+git clone https://github.com/Maxmystere/arcane-mcp.git
 cd arcane-mcp
 uv sync
 ```
@@ -307,8 +307,8 @@ run_updater, get_updater_status, get_updater_history
 ### Ports (1)
 list_ports
 
-### Operations / Safety (4)
-confirm_operation, read_audit_log, get_operation_status, classify_tool
+### Operations / Safety (3)
+confirm_operation, read_audit_log, get_operation_status
 
 ## Usage
 
@@ -318,46 +318,51 @@ No tool takes a credential for Arcane: the server authenticates with `ARCANE_API
 
 ## Safety
 
-Destructive operations use a **three-layer safety system**:
+### 1. Confirmation
 
-### 1. Confirmation tokens (two-step handshake)
-Every tool that removes, prunes, kills, restores, or overwrites returns a short-lived `confirmation_token` instead of executing. The agent must call `confirm_operation(token)` as a separate tool call to proceed. Tokens expire after 120 seconds.
+Every destructive tool, and a few writes that reach many containers or store a compose file, asks
+before it changes anything. `ARCANE_MCP_CONFIRM` decides how:
 
-```
-remove_container("my-app")
-→ {"warning": "...", "confirmation_token": "a1b2c3d4e5f6", "target": "my-app"}
+| `ARCANE_MCP_CONFIRM` | What happens | Who approves |
+|---|---|---|
+| `elicit` (default) | Your MCP client shows you a question naming the action, its target and the risks found; the operation runs in the same call if you accept. | you |
+| `token` | The tool returns a `confirmation_token`; the agent must call `confirm_operation(token)` within 120 seconds. | the agent itself |
+| `none` | The operation runs at once. | your MCP client, if it asks before each tool call |
 
-confirm_operation(token="a1b2c3d4e5f6")
-→ {"success": true, ...}
-```
+**If your client does not support MCP elicitation, `elicit` falls back to the token flow**, where the
+agent can confirm its own request: a second look, not human approval. To get an error instead, set
+`ARCANE_MCP_TOOLS_EXCLUDE=confirm_operation`.
 
-This prevents an agent from blasting through a safety gate in one call — it must stop, process the warning, and make a second call.
+Other writes (`restart_container`, `stop_container`, ...) run without asking unless
+`ARCANE_MCP_CONFIRM_WRITES=1` is set. [docs/tool-classification.md](docs/tool-classification.md)
+lists which tools ask; see also [Tool sets](#tool-sets).
 
-### 2. Dry-run mode (prune/cleanup tools)
-Prune operations (`prune_images`, `prune_volumes`, `prune_networks`, `prune_system`, `clear_activity_history`) default to `dry_run=True`, showing what would be affected without making changes:
+### 2. Dry run
 
-```
-prune_images()
-→ {"dry_run": true, "warning": "Dry-run. Set dry_run=False to proceed.", "target": "all"}
+`prune_images`, `prune_volumes`, `prune_networks`, `prune_system` and `clear_activity_history` default
+to `dry_run=true`: they report what would be removed and change nothing. With `dry_run=false` they
+ask for confirmation as above.
 
-prune_images(dry_run=False)
-→ {"warning": "...", "confirmation_token": "..."}
-```
+### 3. Secrets and incomplete files
 
-### 3. Audit log
-Every confirmed destructive operation is recorded to a structured JSON-lines audit log. Read it anytime:
+Secret-looking values are replaced by `[redacted]` in every result, unless a read tool is called with
+`reveal_secrets=true` (which is logged). Detection goes by names and patterns, so it can miss some.
 
-```
-read_audit_log(lines=10)
-→ [{"timestamp": "2026-06-29T...", "action": "remove_container", "target": "my-app", "env_id": "0"}]
-```
+Results longer than `ARCANE_MCP_MAX_RESPONSE_CHARS` (default 20000, `0` = no limit) are shortened.
+`update_project` and `deploy_project` refuse a file that still contains a `[redacted]` or
+`[N chars truncated]` marker, because saving it would destroy the real content. To edit a project
+larger than the limit, raise the limit.
 
-Set `ARCANE_MCP_AUDIT_LOG` environment variable to change the log file path (default: `~/.arcane-mcp-audit.log`).
+### 4. Audit log
+
+Every change made through this server, confirmed or not, is recorded as JSON lines, without request
+bodies and with secrets redacted. Read it with `read_audit_log`. The file is `~/.arcane-mcp-audit.log`;
+`ARCANE_MCP_AUDIT_LOG` names another one, or `stderr`.
 
 ## Development
 
 ```bash
-git clone https://github.com/MikeCase/arcane-mcp.git
+git clone https://github.com/Maxmystere/arcane-mcp.git
 cd arcane-mcp
 uv sync
 uv run fastmcp run src/arcane_mcp/server.py

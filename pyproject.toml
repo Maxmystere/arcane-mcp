@@ -61,7 +61,7 @@ disable_error_code = ["type-arg"]
 
 [project.urls]
 Homepage = "https://github.com/getarcaneapp/arcane"
-Repository = "https://github.com/splaq/arcane-mcp"
+Repository = "https://github.com/Maxmystere/arcane-mcp"
 
 [project.scripts]
 arcane-mcp = "arcane_mcp.server:main"
