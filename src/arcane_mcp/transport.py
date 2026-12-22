@@ -206,11 +206,11 @@ def read_http_settings(environ: Mapping[str, str] | None = None) -> HTTPSettings
     return HTTPSettings(host=host, port=port, token=token, allowed_hosts=unique)
 
 
-def describe_transport(environ: Mapping[str, str] | None = None) -> str:
+def describe_transport() -> str:
     """Validate the transport configuration and say what it is (``arcane_mcp.server`` calls this at start)."""
-    if read_transport(environ) == "stdio":
+    if read_transport() == "stdio":
         return "stdio"
-    return read_http_settings(environ).describe()
+    return read_http_settings().describe()
 
 
 def _digest(value: bytes) -> bytes:

@@ -51,7 +51,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, sent_secrets_scope, summarize
+from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, summarize
 from .budget import ENV_VAR as BUDGET_ENV_VAR
 from .budget import fit_to_budget, is_cut
 from .client import (
@@ -321,59 +321,6 @@ def annotations_for(spec: ToolSpec) -> ToolAnnotations:
     )
 
 
-_CLASSIFICATION_HEAD = """# Tool classification
-
-Generated from `arcane_mcp.safety.TOOLS`, the one table that decides each tool's title, its MCP
-annotations, whether it asks for confirmation and which tool sets it is in. Do not edit: `tests/test_classification.py`
-fails when this file and the table differ. Regenerate with
-
-    uv run python -c "from arcane_mcp.safety import classification_document as d; print(d(), end='')" > docs/tool-classification.md
-
-* **read** — changes nothing on the Arcane side: only `GET` / `HEAD` requests, or a local helper.
-  `readOnlyHint` is true for these tools and for no other.
-* **write** — changes state without deleting anything (start, stop, create, pull, settings).
-* **destructive** — removes or replaces something the API cannot bring back (containers, volumes,
-  images, records, a running deployment). `destructiveHint` is true.
-
-`openWorldHint` is false for every tool: the server only talks to the configured Arcane instance.
-
-"Asks" means the tool goes through `propose_operation`. What happens then depends on
-`ARCANE_MCP_CONFIRM`: `elicit` (default) asks the user through MCP elicitation and runs on an
-explicit yes; `token` returns a `confirmation_token` for `confirm_operation` — a second look for
-the agent, not approval by a person; `none` runs at once, for clients that ask their user before
-every tool call. Every destructive tool asks, and so do the few writes that hit many containers at
-once or store a compose file. With `ARCANE_MCP_CONFIRM_WRITES=1` (only with `elicit`) every
-other write asks the user the same way before it runs. A tool with a `dry_run` argument only
-reports while that is true (the default). Every change is written to the audit log in every mode.
-
-"Group" is the tool's module and "core" marks the default tool set. `ARCANE_MCP_TOOLSET` selects
-`core` (default), `readonly` (every tool of class read), `full` (every row) or `none`;
-`ARCANE_MCP_TOOLS_INCLUDE` then adds and `ARCANE_MCP_TOOLS_EXCLUDE` removes tool names, groups,
-classes or tool sets, and `ARCANE_MCP_READ_ONLY=1` leaves only class read. A tool that is not
-selected is not registered.
-"""
-
-
-def classification_document() -> str:
-    """:data:`TOOLS` as the Markdown document ``docs/tool-classification.md`` (a test keeps the file in step)."""
-    counts = {cls: sum(1 for spec in TOOLS.values() if spec.cls is cls) for cls in ToolClass}
-    summary = ", ".join(f"{count} {cls.value}" for cls, count in counts.items())
-    lines = [
-        _CLASSIFICATION_HEAD,
-        f"{len(TOOLS)} tools: {summary}; {sum(1 for spec in TOOLS.values() if spec.gated)} ask for confirmation; "
-        f"{sum(1 for spec in TOOLS.values() if spec.core)} are in `core`.",
-        "",
-        "| tool | title | group | class | core | asks | readOnlyHint | destructiveHint | idempotentHint |",
-        "|---|---|---|---|:-:|:-:|:-:|:-:|:-:|",
-    ]
-    for name, spec in TOOLS.items():
-        hints = annotations_for(spec)
-        flags = (spec.core, spec.gated, hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint)
-        cells = " | ".join("yes" if flag else "no" for flag in flags)
-        lines.append(f"| `{name}` | {spec.title} | {spec.group} | {spec.cls.value} | {cells} |")
-    return "\n".join(lines) + "\n"
-
-
 # ── Confirmation mode ──
 
 CONFIRM_ENV_VAR = "ARCANE_MCP_CONFIRM"
@@ -412,6 +359,16 @@ _SWITCH_ON = frozenset({"1", "true", "yes", "on"})
 _SWITCH_OFF = frozenset({"", "0", "false", "no", "off"})
 
 
+def read_switch(variable: str, raw: str) -> bool:
+    """An on/off variable's value; anything that is neither stops the server."""
+    value = raw.strip().lower()
+    if value in _SWITCH_ON:
+        return True
+    if value in _SWITCH_OFF:
+        return False
+    raise ConfigurationError(f"{variable}={raw!r} is not a switch; use 1 or 0.")
+
+
 def confirm_writes() -> bool:
     """Must every changing tool ask the user first, not only the gated ones?  (``ARCANE_MCP_CONFIRM_WRITES``)
 
@@ -422,12 +379,8 @@ def confirm_writes() -> bool:
     Fails closed: an unreadable value, or the switch with another mode, raises
     :class:`ConfigurationError` (the server does not start).
     """
-    raw = os.environ.get(CONFIRM_WRITES_ENV_VAR, "")
-    value = raw.strip().lower()
-    if value in _SWITCH_OFF:
+    if not read_switch(CONFIRM_WRITES_ENV_VAR, os.environ.get(CONFIRM_WRITES_ENV_VAR, "")):
         return False
-    if value not in _SWITCH_ON:
-        raise ConfigurationError(f"{CONFIRM_WRITES_ENV_VAR}={raw!r} is not a switch; use 1 or 0.")
     mode = confirm_mode()
     if mode is not ConfirmMode.ELICIT:
         raise ConfigurationError(
@@ -479,10 +432,6 @@ def register_executor(name: str, fn: Executor) -> None:
     reloads, tests).
     """
     _executors[name] = fn
-
-
-def get_executor(name: str) -> Executor | None:
-    return _executors.get(name)
 
 
 #: Receives one human-readable line per stage of a long operation.
@@ -696,7 +645,6 @@ async def execute_operation(operation: Operation, *, mode: str) -> Any:
                 params=operation.params,
                 json=json_body,
                 files=files,
-                stream=operation.encoding == "stream",
             )
     except Exception as exc:
         clear_cache()  # the request may have been applied before it failed
@@ -802,7 +750,7 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
 
 
-class ElicitationFailed(Exception):  # noqa: N818 — an outcome of asking, caught in propose_operation
+class ElicitationFailed(Exception):  # noqa: N818 — an outcome of asking, caught in _ask_and_audit
     """The client supports elicitation, was asked, and gave no usable answer (an error, a malformed form)."""
 
 
@@ -852,6 +800,41 @@ async def _ask_user(operation: Operation) -> Literal["accept", "decline", "cance
             return "decline"
         raise ElicitationFailed("the client accepted without choosing yes or no")
     return "cancel" if answer.action == "cancel" else "decline"
+
+
+async def _ask_and_audit(operation: Operation) -> dict[str, Any] | Literal["accept", "unsupported"]:
+    """:func:`_ask_user` with the answer in the audit log; a dict is the result of a tool whose user said no.
+
+    ``"unsupported"`` is left to the caller, audit entry included.
+    """
+    mode = ConfirmMode.ELICIT.value
+    try:
+        answer = await _ask_user(operation)
+    except ElicitationFailed as exc:
+        # Fail closed: no token, nothing the agent could confirm by itself.
+        _audit("operation_declined", operation, mode, reason=f"elicitation failed: {exc}")
+        raise ToolFailure(
+            f"The user could not be asked to confirm {operation.action} on {_one_line(operation.target, 80)}: {exc}. Nothing was changed.",
+            hint="Do not retry on your own and do not look for another way to run it; tell the user that the confirmation failed.",
+        ) from exc
+    except BaseException:
+        # Cancelled (client timeout, dropped session) while the question was open.
+        _audit("operation_declined", operation, mode, reason="the call ended before the user answered")
+        raise
+    if answer == "unsupported":
+        return answer
+    if answer == "accept":
+        _audit("operation_approved", operation, mode, approved_by="user (elicitation)")
+        return answer
+    status = "cancelled" if answer == "cancel" else "declined"
+    _audit("operation_declined", operation, mode, reason=f"user {status} the elicitation")
+    return {
+        "status": status,
+        "executed": False,
+        "action": operation.action,
+        "target": operation.target,
+        "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
+    }
 
 
 # ── propose_operation: what every gated tool ends with ──
@@ -910,9 +893,8 @@ async def propose_operation(
     env_id:
         Environment the operation belongs to (``None`` for global routes).
     encoding:
-        ``"json"`` (default), ``"multipart"`` (``body`` is a flat dict of
-        already serialised form fields) or ``"stream"`` (the reply is an
-        NDJSON action log).
+        ``"json"`` (default) or ``"multipart"`` (``body`` is a flat dict of
+        already serialised form fields).
     warning:
         One or two sentences on what is lost or changed.  Shown to the user
         and returned in a proposal.  Do not put instructions for confirming in
@@ -930,11 +912,11 @@ async def propose_operation(
     _accounted.set(True)  # from here on this call's audit entries are written by the confirmation path
     if action not in TOOLS:
         raise ValueError(f"propose_operation(action={action!r}): the action must be the tool's name as listed in safety.TOOLS.")
-    if encoding not in ("json", "multipart", "stream"):
-        raise ValueError(f"encoding must be 'json', 'multipart' or 'stream', got {encoding!r}")
+    if encoding not in ("json", "multipart"):
+        raise ValueError(f"encoding must be 'json' or 'multipart', got {encoding!r}")
     if bool(executor) == bool(endpoint):
         raise ValueError("a gated operation needs exactly one of endpoint= (one request) or executor= (named multi-step executor)")
-    if executor is not None and get_executor(executor) is None:
+    if executor is not None and executor not in _executors:
         raise ValueError(f"No executor named {executor!r} is registered.")
     mode = confirm_mode()  # raises on an unknown value: nothing is stored, asked or sent
     operation = Operation(
@@ -964,32 +946,11 @@ async def propose_operation(
 
     note: str | None = None
     if mode is ConfirmMode.ELICIT:
-        try:
-            answer = await _ask_user(operation)
-        except ElicitationFailed as exc:
-            # Fail closed: no token, nothing the agent could confirm by itself.
-            _audit("operation_declined", operation, mode.value, reason=f"elicitation failed: {exc}")
-            raise ToolFailure(
-                f"The user could not be asked to confirm {action} on {_one_line(target, 80)}: {exc}. Nothing was changed.",
-                hint="Do not retry on your own and do not look for another way to run it; tell the user that the confirmation failed.",
-            ) from exc
-        except BaseException:
-            # Cancelled (client timeout, dropped session) while the question was open.
-            _audit("operation_declined", operation, mode.value, reason="the call ended before the user answered")
-            raise
+        answer = await _ask_and_audit(operation)
+        if isinstance(answer, dict):
+            return answer
         if answer == "accept":
-            _audit("operation_approved", operation, mode.value, approved_by="user (elicitation)")
             return await execute_operation(operation, mode=mode.value)
-        if answer != "unsupported":
-            status = "cancelled" if answer == "cancel" else "declined"
-            _audit("operation_declined", operation, mode.value, reason=f"user {status} the elicitation")
-            return {
-                "status": status,
-                "executed": False,
-                "action": action,
-                "target": target,
-                "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
-            }
         if not _confirm_operation_served():
             # A token would be a dead end: confirm_operation is not among this server's tools (ARCANE_MCP_TOOLS_EXCLUDE ...).
             _audit("operation_declined", operation, mode.value, reason="the client cannot elicit and confirm_operation is not served")
@@ -1127,28 +1088,19 @@ def _asked_first(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Callable[_
         if not confirm_writes():
             return await fn(*args, **kwargs)
         shown = {key: value for key, value in kwargs.items() if key != "env_id" and value is not None}
-        target = _call_target(kwargs)
         env_id = kwargs.get("env_id")
         operation = Operation(
             action=fn.__name__,
-            target=target,
+            target=_call_target(kwargs),
             env_id=env_id if isinstance(env_id, str) else None,
             call=f"{fn.__name__}({redact_inline(_compact_json(summarize(shown)))})",
         )
         operation.warning = _DEFAULT_WARNINGS[spec.cls.value]
         mode = ConfirmMode.ELICIT.value
         _audit("operation_proposed", operation, mode, request=operation.call, arguments=summarize(shown))
-        try:
-            answer = await _ask_user(operation)
-        except ElicitationFailed as exc:
-            _audit("operation_declined", operation, mode, reason=f"elicitation failed: {exc}")
-            raise ToolFailure(
-                f"The user could not be asked to confirm {fn.__name__} on {_one_line(target, 80)}: {exc}. Nothing was changed.",
-                hint="Do not retry on your own and do not look for another way to run it; tell the user that the confirmation failed.",
-            ) from exc
-        except BaseException:
-            _audit("operation_declined", operation, mode, reason="the call ended before the user answered")
-            raise
+        answer = await _ask_and_audit(operation)
+        if isinstance(answer, dict):
+            return answer
         if answer == "unsupported":
             _audit("operation_declined", operation, mode, reason="the client cannot elicit (ARCANE_MCP_CONFIRM_WRITES needs it)")
             raise ToolFailure(
@@ -1156,17 +1108,6 @@ def _asked_first(fn: Callable[_P, Awaitable[Any]], spec: ToolSpec) -> Callable[_
                 "does not support elicitation. Nothing was changed.",
                 hint="Tell the user; the operator can use a client with elicitation or turn ARCANE_MCP_CONFIRM_WRITES off.",
             )
-        if answer != "accept":
-            status = "cancelled" if answer == "cancel" else "declined"
-            _audit("operation_declined", operation, mode, reason=f"user {status} the elicitation")
-            return {
-                "status": status,
-                "executed": False,
-                "action": fn.__name__,
-                "target": target,
-                "message": f"The user {status} the confirmation; nothing was changed. Do not try again unless the user asks for it.",
-            }
-        _audit("operation_approved", operation, mode, approved_by="user (elicitation)")
         labelled = _direct_mode.set((mode, operation.id))
         try:
             return await fn(*args, **kwargs)
@@ -1216,17 +1157,6 @@ def _masked(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
     return wrapper
 
 
-def _own_secrets(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitable[Any]]:
-    """The outermost layer of a tool: credentials it sends are known by value for this call only (``audit.sent_secrets_scope``)."""
-
-    @functools.wraps(fn)
-    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
-        with sent_secrets_scope():
-            return await fn(*args, **kwargs)
-
-    return wrapper
-
-
 #: ``server -> the only tool names it may register`` (:func:`serve_only`).  A server without an entry registers every tool.
 _SERVED: weakref.WeakKeyDictionary[FastMCP, frozenset[str]] = weakref.WeakKeyDictionary()
 #: ``server -> names registered on it through`` :func:`tool`.
@@ -1247,11 +1177,6 @@ def serve_only(mcp: FastMCP, names: Iterable[str]) -> None:
     if _REGISTERED.get(mcp):
         raise RuntimeError("serve_only must be called before any tool is registered on the server.")
     _SERVED[mcp] = selected
-
-
-def served_tools(mcp: FastMCP) -> frozenset[str] | None:
-    """The limit set with :func:`serve_only`, or ``None`` for a server without one."""
-    return _SERVED.get(mcp)
 
 
 def registered_tools(mcp: FastMCP) -> frozenset[str]:
@@ -1296,7 +1221,7 @@ def tool(mcp: FastMCP) -> Callable[[Callable[_P, Awaitable[Any]]], Callable[_P, 
         inner = fn if spec.cls is ToolClass.READ else _audited_directly(fn, spec)
         if spec.cls is not ToolClass.READ and not spec.gated and fn.__name__ not in TOKEN_TOOLS:
             inner = _asked_first(inner, spec)  # asks only when ARCANE_MCP_CONFIRM_WRITES=1
-        wrapped = _own_secrets(handle_api_errors(_masked(inner)))
+        wrapped = handle_api_errors(_masked(inner))
         mcp.tool(title=spec.title, annotations=annotations_for(spec))(wrapped)
         _REGISTERED.setdefault(mcp, set()).add(fn.__name__)
         return wrapped

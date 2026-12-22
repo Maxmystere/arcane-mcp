@@ -106,23 +106,25 @@ def clip(value: Any, length: int = 200) -> Any:
     return value
 
 
-def pick(item: Mapping[str, Any], *fields: str, **renamed: str) -> dict[str, Any]:
+def pick(item: Mapping[str, Any], *fields: str) -> dict[str, Any]:
     """Copy the named fields that are present and not ``None``/empty-string.
 
-    ``pick(item, "id", "name", update="updateStrategy")`` ->
-    ``{"id": ..., "name": ..., "update": item["updateStrategy"]}``.  Missing
-    keys are skipped, never an error: a compact projector must tolerate
-    records from other Arcane versions.
+    Missing keys are skipped, never an error: a compact projector must
+    tolerate records from other Arcane versions.
     """
     out: dict[str, Any] = {}
     for field in fields:
         value = item.get(field)
         if value is not None and value != "":
             out[field] = value
-    for name, field in renamed.items():
-        value = item.get(field)
-        if value is not None and value != "":
-            out[name] = value
+    return out
+
+
+def pick_docker(item: Mapping[str, Any], *fields: str) -> dict[str, Any]:
+    """:func:`pick` for a Docker record: its ``id`` first, shortened (:func:`short_id`), then ``fields``."""
+    out = pick(item, "id", *fields)
+    if "id" in out:
+        out["id"] = short_id(out["id"])
     return out
 
 
@@ -134,6 +136,18 @@ def nested(item: Any, *path: str) -> Any:
             return None
         current = current.get(key)
     return current
+
+
+def data_record(body: Any) -> dict[str, Any]:
+    """The object inside Arcane's ``{success, data}`` envelope (or the body itself); ``{}`` for anything else."""
+    record = body.get("data", body) if isinstance(body, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def data_rows(body: Any) -> list[Any]:
+    """The list inside Arcane's envelope (or the body itself); ``[]`` for anything else."""
+    rows = body.get("data") if isinstance(body, Mapping) else body
+    return list(rows) if isinstance(rows, list) else []
 
 
 def labels_to_dict(labels: str | Mapping[str, str] | None) -> dict[str, str] | None:
@@ -180,11 +194,6 @@ def clean_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 # ── the list helper ────────────────────────────────────────────────────
-
-
-def _rows(body: Any) -> list[Any]:
-    rows = body.get("data") if isinstance(body, Mapping) else body
-    return list(rows) if isinstance(rows, list) else []
 
 
 async def fetch_list(
@@ -272,7 +281,7 @@ async def fetch_list(
 
     if not paginated:
         body = await api_request("GET", path, params=query or None)
-        rows = _rows(body)
+        rows = data_rows(body)
         items = rows[start : start + limit]
         total = len(rows) if total_exact else None
         has_more = len(rows) > start + limit
@@ -285,7 +294,7 @@ async def fetch_list(
             if include_total and first:
                 page_query["includeTotal"] = "true"
             body = await api_request("GET", path, params=page_query)
-            rows = _rows(body)
+            rows = data_rows(body)
             pagination = body.get("pagination") if isinstance(body, Mapping) else None
             pagination = pagination if isinstance(pagination, Mapping) else {}
             if first:

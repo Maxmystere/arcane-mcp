@@ -342,29 +342,6 @@ async def test_json_operation_is_sent_as_json(ops_mcp: FastMCP, httpx_mock: Any)
     assert json.loads(request.content) == {"environmentIds": ["0"]}
 
 
-@pytest.mark.asyncio
-async def test_stream_operation_is_parsed_and_its_failure_is_an_error(ops_mcp: FastMCP, httpx_mock: Any) -> None:
-    ok = b'{"activityId":"a1","type":"activity"}\n{"log":"working"}\n{"done":true}\n'
-    httpx_mock.add_response(method="POST", content=ok)
-    first = await propose_operation(action="trigger_upgrade", target="system:0", endpoint="/api/agents/0/system/upgrade", encoding="stream")
-    result = await call_tool(ops_mcp, "confirm_operation", token=first["confirmation_token"])
-    assert result == {"success": True, "logs": ["working"], "activityId": "a1", "done": True}
-
-    httpx_mock.add_response(method="POST", content=b'{"log":"pulling"}\n{"error":"upgrade failed"}\n{"done":true}\n')
-    second = await propose_operation(
-        action="trigger_upgrade", target="system:0", endpoint="/api/agents/0/system/upgrade", encoding="stream"
-    )
-    error = await call_tool_error(ops_mcp, "confirm_operation", token=second["confirmation_token"])
-    assert error.startswith(
-        "trigger_upgrade failed: POST /api/agents/0/system/upgrade: Arcane reported that the action failed: upgrade failed."
-    )
-
-    results = audit_entries("operation_result")
-    assert [entry["success"] for entry in results] == [True, False]
-    assert results[0]["result"]["activityId"] == "a1" and "error" not in results[0]
-    assert "upgrade failed" in results[1]["error"] and "result" not in results[1]
-
-
 # ── audit trail of the token flow ──────────────────────────────────────
 
 
@@ -412,8 +389,7 @@ async def test_failed_operation_is_audited_with_its_error_and_duration(ops_mcp: 
 @pytest.mark.asyncio
 async def test_audit_holds_summaries_not_bodies_or_logs(ops_mcp: FastMCP, httpx_mock: Any) -> None:
     """Regression (review finding 3): ``log_result`` wrote whole responses — entire build logs — to the file."""
-    lines = [json.dumps({"log": f"step {i} " + "x" * 300}) for i in range(3000)] + ['{"done":true}']
-    httpx_mock.add_response(method="POST", content="\n".join(lines).encode())
+    httpx_mock.add_response(method="POST", json={"success": True, "logs": [f"step {i} " + "x" * 300 for i in range(3000)]})
     compose = "services:\n  app:\n    image: nginx\n    environment:\n      DB_PASSWORD: hunter2\n" + "# pad\n" * 5000
     proposal = await propose_operation(
         action="update_project",
@@ -421,7 +397,6 @@ async def test_audit_holds_summaries_not_bodies_or_logs(ops_mcp: FastMCP, httpx_
         endpoint="/api/agents/0/projects/p1",
         method="POST",
         body={"composeContent": compose, "registryToken": "tok-123"},
-        encoding="stream",
     )
     await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
     entries = audit_entries()

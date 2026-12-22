@@ -40,15 +40,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .safety import TOKEN_TOOLS, TOOLS, ConfigurationError, ConfirmMode, ToolClass, confirm_mode
+from .safety import TOKEN_TOOLS, TOOLS, ConfigurationError, ConfirmMode, ToolClass, confirm_mode, read_switch
 
 TOOLSET_ENV_VAR = "ARCANE_MCP_TOOLSET"
 INCLUDE_ENV_VAR = "ARCANE_MCP_TOOLS_INCLUDE"
 EXCLUDE_ENV_VAR = "ARCANE_MCP_TOOLS_EXCLUDE"
 READ_ONLY_ENV_VAR = "ARCANE_MCP_READ_ONLY"
-
-_ON = frozenset({"1", "true", "yes", "on"})
-_OFF = frozenset({"", "0", "false", "no", "off"})
 
 
 class Toolset(StrEnum):
@@ -105,15 +102,6 @@ def _entries(raw: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
 
 
-def _flag(variable: str, raw: str) -> bool:
-    value = raw.strip().lower()
-    if value in _ON:
-        return True
-    if value in _OFF:
-        return False
-    raise ConfigurationError(f"{variable}={raw!r} is not a switch; use 1 or 0.")
-
-
 def _expand(variable: str, entries: tuple[str, ...], known_tags: Mapping[str, frozenset[str]]) -> tuple[frozenset[str], frozenset[str]]:
     """``(tools named one by one, tools brought in by a tag)``; an entry that is neither stops the server."""
     unknown = [entry for entry in entries if entry not in TOOLS and entry not in known_tags]
@@ -153,7 +141,7 @@ def resolve(environ: Mapping[str, str] | None = None, mode: ConfirmMode | None =
         raise ConfigurationError(f"{TOOLSET_ENV_VAR}={raw_toolset!r} is not a tool set; use one of: {allowed}.") from None
     include = _entries(env.get(INCLUDE_ENV_VAR, ""))
     exclude = _entries(env.get(EXCLUDE_ENV_VAR, ""))
-    read_only = _flag(READ_ONLY_ENV_VAR, env.get(READ_ONLY_ENV_VAR, ""))
+    read_only = read_switch(READ_ONLY_ENV_VAR, env.get(READ_ONLY_ENV_VAR, ""))
 
     included_by_name, included_by_tag = _expand(INCLUDE_ENV_VAR, include, known_tags)
     excluded = frozenset().union(*_expand(EXCLUDE_ENV_VAR, exclude, known_tags))

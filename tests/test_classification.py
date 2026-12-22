@@ -31,6 +31,7 @@ from fastmcp import FastMCP
 
 from arcane_mcp import safety
 from arcane_mcp.safety import TOOLS, ToolClass, annotations_for
+from tests.classification_doc import classification_document
 from tests.conftest import build_full_server, call_tool_any
 from tests.hermes_report import ACTION_TOOLS, READ_TOOLS
 from tests.test_spec_routes import NO_REQUEST_TOOLS, TOOL_SCHEMAS, _catch_all, dummy_arguments
@@ -101,7 +102,7 @@ def test_every_tool_has_a_title_and_all_four_hints_from_its_row(name: str) -> No
 def test_the_documented_table_is_the_table() -> None:
     """``docs/tool-classification.md`` is generated from the table; a changed row must be regenerated, not hand-edited."""
     document = Path(__file__).resolve().parents[1] / "docs" / "tool-classification.md"
-    assert document.read_text(encoding="utf-8") == safety.classification_document(), safety.classification_document.__doc__
+    assert document.read_text(encoding="utf-8") == classification_document(), classification_document.__doc__
     text = document.read_text(encoding="utf-8")
     assert f"| `remove_volume` | {TOOLS['remove_volume'].title} | volumes | destructive | no | yes | no | yes | yes |" in text
     assert "| `list_projects` | List projects | projects | read | yes | no | yes | no | yes |" in text

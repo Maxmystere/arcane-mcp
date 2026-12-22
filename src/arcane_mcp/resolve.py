@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, encode_segment
-from .listing import nested, pick
+from .listing import fetch_list, nested, pick
 
 #: Seconds a successful resolution stays cached.
 CACHE_TTL = 60.0
@@ -181,23 +181,16 @@ def _unique(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 async def _query(env_id: str, **filters: str) -> tuple[list[dict[str, Any]], bool]:
     """``(rows, complete)`` of one project lookup, following ``pagination.hasNextPage``.
 
-    ``complete`` is false when :data:`_MAX_PAGES` pages were read and Arcane
-    still reported more: the rows are then only part of the answer.
+    ``complete`` is false when :data:`_MAX_PAGES` pages' worth of rows were read
+    and Arcane still reported more: the rows are then only part of the answer.
     """
-    found: list[dict[str, Any]] = []
-    for page in range(_MAX_PAGES):
-        # archived=all: an archived project must be resolvable too (unarchive_project).
-        body = await api_request(
-            "GET",
-            agent_path(env_id, "projects"),
-            params={**filters, "archived": "all", "start": page * _LOOKUP_LIMIT, "limit": _LOOKUP_LIMIT},
-        )
-        rows = body.get("data") if isinstance(body, Mapping) else body
-        page_rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-        found.extend(page_rows)
-        if not page_rows or nested(body, "pagination", "hasNextPage") is not True:
-            return _unique(found), True
-    return _unique(found), False
+    found = await fetch_list(
+        agent_path(env_id, "projects"),
+        params={**filters, "archived": "all"},  # an archived project must be resolvable too (unarchive_project)
+        limit=_MAX_PAGES * _LOOKUP_LIMIT,
+        apply_budget=False,
+    )
+    return _unique([row for row in found["items"] if isinstance(row, dict)]), not found["has_more"]
 
 
 @dataclass(frozen=True)
@@ -299,7 +292,6 @@ def check_reference(ref: str) -> None:
     if ref.startswith(DISCOVERED_PREFIX):
         raise ProjectResolutionError(
             f"{ref!r} is an untracked compose project, not an Arcane project; the project tools cannot act on it.",
-            candidates=[],
             hint="Arcane lists compose projects it found on the Docker host but does not manage as 'compose:<name>' "
             "(isDiscovered). Use the container tools for its containers, run_updater(scope='project', targets=['compose:<name>']) "
             "to update its images, or import it as a project in Arcane first.",
@@ -355,7 +347,6 @@ async def resolve_project(ref: str, env_id: str = DEFAULT_ENV_ID, *, fresh: bool
             raise ProjectResolutionError(
                 f"The project ID {project_id!r} is not among the first {_MAX_PAGES * _LOOKUP_LIMIT} projects of "
                 f"environment {env_id}; it could not be checked.",
-                candidates=[],
                 hint="Call the tool again with the project's name instead of its ID.",
             )
         # No project has this ID; one may still be *named* like a UUID.

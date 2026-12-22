@@ -4,7 +4,7 @@ The Phase 2 refactor removed ~127 hand-written ``try / raise_for_status /
 except`` blocks and every f-string URL.  These checks read the tool modules'
 source (no import side effects) so the old patterns cannot creep back in:
 
-* no ``httpx`` / ``require_client`` / ``get_client`` in a tool module — only
+* no ``httpx`` / ``require_client`` in a tool module — only
   ``client.api_request`` talks to the HTTP client;
 * no ``raise_for_status`` and no ``try`` block (``@tool(mcp)`` does it);
 * every path handed to ``api_request`` / ``fetch_list`` / ``propose_operation``
@@ -53,7 +53,6 @@ HELPERS = PATH_BUILDERS | PATH_SECOND | PATH_FIRST | {"propose_operation", "reso
 FORBIDDEN_NAMES = {
     "httpx",
     "require_client",
-    "get_client",
     "get_token_store",
     "TokenStore",
     "execute_operation",

@@ -185,7 +185,7 @@ def test_serve_only_refuses_unknown_names_and_late_calls() -> None:
     server = FastMCP("limits")
     with pytest.raises(ConfigurationError, match="no_such_tool"):
         safety.serve_only(server, {"list_ports", "no_such_tool"})
-    assert safety.served_tools(server) is None
+    assert safety._SERVED.get(server) is None
 
     safety.serve_only(server, {"list_ports"})
     from arcane_mcp.tools import ports, volumes
@@ -202,7 +202,7 @@ def test_a_server_without_a_limit_registers_everything() -> None:
 
     server = FastMCP("no-limit")
     ports.register(server)
-    assert safety.served_tools(server) is None and safety.registered_tools(server) == {"list_ports"}
+    assert safety._SERVED.get(server) is None and safety.registered_tools(server) == {"list_ports"}
 
 
 # ── include / exclude / read-only ──────────────────────────────────────

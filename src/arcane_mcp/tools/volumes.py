@@ -40,17 +40,32 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, agent_path, api_request, try_api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, labels_to_dict, nested, pick, short_id
+from ..listing import (
+    DEFAULT_LIMIT,
+    Detail,
+    Limit,
+    Order,
+    Start,
+    clip,
+    data_record,
+    data_rows,
+    fetch_list,
+    labels_to_dict,
+    nested,
+    pick,
+    short_id,
+)
 from ..previews import (
     ESTIMATE_NOTE,
     PREVIEW_SCAN,
-    REPORT_ITEMS,
+    DryRun,
     byte_count,
     category,
     container_name,
     counted,
     human_size,
     is_anonymous_volume,
+    prune_report,
     scan,
 )
 from ..safety import (
@@ -100,9 +115,8 @@ def _volume_summary(item: dict[str, Any]) -> dict[str, Any]:
 async def _computed_sizes(env_id: str) -> dict[str, int]:
     """``{volume name: bytes}`` from ``GET .../volumes/sizes``; empty when that (slow, optional) call fails."""
     body, _ = await try_api_request("GET", agent_path(env_id, "volumes", "sizes"))
-    rows = nested(body, "data")
     sizes: dict[str, int] = {}
-    for row in rows if isinstance(rows, list) else []:
+    for row in data_rows(body):
         if isinstance(row, dict) and isinstance(row.get("name"), str):
             size = byte_count(row.get("size"))
             if size is not None:
@@ -157,22 +171,7 @@ async def _run_prune_volumes(args: dict[str, Any]) -> dict[str, Any]:
     """Executor of ``prune_volumes``: one POST, answered with how many volumes went and the space freed."""
     await report_progress("Pruning unused anonymous volumes")
     body = await api_request("POST", agent_path(args["env_id"], "volumes", "prune"))
-    report = nested(body, "data")
-    report = report if isinstance(report, dict) else {}
-    deleted = [name for name in report.get("volumesDeleted") or [] if isinstance(name, str)]
-    result: dict[str, Any] = {"success": True, "deleted_count": len(deleted)}
-    reclaimed = byte_count(report.get("spaceReclaimed"))
-    if reclaimed is not None:
-        result["space_reclaimed_bytes"] = reclaimed
-        result["space_reclaimed"] = human_size(reclaimed)
-    result["deleted"] = [clip(name, 80) for name in deleted[:REPORT_ITEMS]]
-    if len(deleted) > REPORT_ITEMS:
-        result["deleted_omitted"] = len(deleted) - REPORT_ITEMS
-    if report.get("activityId"):
-        result["activity_id"] = report["activityId"]
-    if "volumesDeleted" not in report:
-        result["note"] = "Arcane's answer carried no prune report; check list_volumes(in_use=false)."
-    return result
+    return prune_report(body, "volumesDeleted", "list_volumes(in_use=false)")
 
 
 register_executor(PRUNE_VOLUMES, _run_prune_volumes)
@@ -181,9 +180,8 @@ register_executor(PRUNE_VOLUMES, _run_prune_volumes)
 async def _container_names(ids: list[str], env_id: str) -> list[str]:
     """Names for the container IDs a volume reports as its users (one optional request; an unknown ID stays a short ID)."""
     body, _ = await try_api_request("GET", agent_path(env_id, "containers"), params={"start": 0, "limit": _CONTAINER_LOOKUP})
-    rows = nested(body, "data")
     known: dict[str, str] = {}
-    for row in rows if isinstance(rows, list) else []:
+    for row in data_rows(body):
         name = container_name(row) if isinstance(row, dict) else None
         if name and isinstance(row.get("id"), str):
             known[row["id"]] = name
@@ -197,8 +195,7 @@ async def _removal_preview(name: str, env_id: str) -> dict[str, Any]:
     error and nothing is proposed.  Size and container names are best effort.
     """
     body = await api_request("GET", agent_path(env_id, "volumes", name))
-    volume = nested(body, "data")
-    volume = volume if isinstance(volume, dict) else {}
+    volume = data_record(body)
     preview: dict[str, Any] = {"name": clip(volume.get("name") if isinstance(volume.get("name"), str) else name, 80)}
     preview.update(pick(volume, "driver"))
     size = _volume_size(volume)
@@ -311,7 +308,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def remove_volume(
-        name: Annotated[str, Field(description="Volume name, as list_volumes shows it.")],
+        name: VolumeName,
         force: Annotated[
             bool, Field(description="Passed to Docker's volume remove; it does not detach the volume from a container.")
         ] = False,
@@ -339,9 +336,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def prune_volumes(
         env_id: str = DEFAULT_ENV_ID,
-        dry_run: Annotated[
-            bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
-        ] = True,
+        dry_run: DryRun = True,
     ) -> Any:
         """Remove unused anonymous volumes; by default a dry run that lists them and the space they hold.
 
@@ -491,7 +486,6 @@ def register(mcp: FastMCP) -> None:
             action="restore_volume_backup",
             target=f"volume:{volume_name}/backup:{backup_id}",
             endpoint=endpoint,
-            method="POST",
             params={"action": "restore"},
             env_id=env_id,
             warning=warning,

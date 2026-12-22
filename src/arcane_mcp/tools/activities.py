@@ -21,7 +21,7 @@ from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, agent_path, api_path, api_request
 from ..events import fetch_events
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, data_record, fetch_list, pick
 from ..safety import preview_wanted, propose_operation, tool
 
 _ACTIVITY_FILTERS_HINT = "Filters: status, activity_type, resource_type, search."
@@ -161,8 +161,7 @@ def register(mcp: FastMCP) -> None:
         body = await api_request("GET", agent_path(env_id, "activities", activity_id), params={"limit": tail})
         if detail:
             return body
-        data = nested(body, "data")
-        data = data if isinstance(data, dict) else {}
+        data = data_record(body)
         activity = data.get("activity")
         messages = data.get("messages")
         messages = messages if isinstance(messages, list) else []

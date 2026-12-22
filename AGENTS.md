@@ -515,7 +515,7 @@ The compose text lives in `composeContent` **inside the `project` part** — the
 `compose` field on any version. Optional `files` parts are real uploads referenced by
 `manifest.fileChanges[].uploadIndex`. Success is `200`, not `201`.
 
-A gated operation carries an `encoding` (`"json"`, `"multipart"` or `"stream"`) so it is sent
+A gated operation carries an `encoding` (`"json"` or `"multipart"`) so it is sent
 correctly once approved; `multipart` bodies must be a flat `dict[str, str]`.
 
 

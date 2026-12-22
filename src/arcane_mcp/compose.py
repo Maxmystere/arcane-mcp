@@ -42,6 +42,7 @@ import yaml
 
 from .audit import redact_text
 from .client import ToolFailure
+from .listing import clip
 
 #: Most services / entries per list a plan spells out; the rest is counted.
 MAX_SERVICES = 30
@@ -230,10 +231,6 @@ def _as_list(value: Any) -> list[Any]:
     return [value]
 
 
-def clip(text: str, length: int) -> str:
-    return text if len(text) <= length else text[:length] + "..."
-
-
 def one_line(value: Any) -> str:
     """``value`` as text on one line: line breaks, tabs and control characters become single spaces.
 
@@ -244,7 +241,7 @@ def one_line(value: Any) -> str:
 
 
 def _text(value: Any) -> str:
-    return clip(one_line(value), 120)
+    return str(clip(one_line(value), 120))
 
 
 def _truthy(value: Any) -> bool:
@@ -436,7 +433,7 @@ def _service_plan(
     name: str,
     service: Mapping[str, Any],
     named_volume_devices: Mapping[str, str],
-    host_files: Mapping[str, Mapping[str, str]] | None = None,
+    host_files: Mapping[str, Mapping[str, str]],
 ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """``(compact service entry, [(level, risk text)])``.
 
@@ -557,7 +554,7 @@ def _service_plan(
             if risk is not None:
                 flag(risk[0], f"mounts {risk[1]} through volume {_text(mount['source'])}{mode}")
     # File-based secrets and configs are bind mounts of host files under another name.
-    for kind, defined in (host_files or {}).items():
+    for kind, defined in host_files.items():
         for raw in _as_list(service.get(kind)):
             used = str(raw.get("source") or "") if isinstance(raw, Mapping) else str(raw)
             if used not in defined:
@@ -696,7 +693,7 @@ def risks_text(plan: Mapping[str, Any]) -> str:
         found = "none found (no privileged settings, host namespaces, sensitive host mounts or published ports)"
         if plan.get("notes"):
             # Never "nothing found" without saying what was not looked at.
-            return found + " — but not everything could be checked: " + clip(" ".join(str(note) for note in plan["notes"]), 300)
+            return found + " — but not everything could be checked: " + str(clip(" ".join(str(note) for note in plan["notes"]), 300))
         return found
     return _joined(risks)
 
@@ -717,9 +714,7 @@ def _joined(items: list[str]) -> str:
 # ── the diff ───────────────────────────────────────────────────────────
 
 
-def _try_load(text: str | None) -> dict[str, Any] | None:
-    if not text:
-        return None
+def _try_load(text: str) -> dict[str, Any] | None:
     try:
         return load_compose(text)
     except ToolFailure:
@@ -733,9 +728,8 @@ def _changed(diff: list[str]) -> int:
 def unified_diff(old: str, new: str) -> dict[str, Any]:
     """A bounded unified diff (one line of context) of the two files **with their secrets already redacted**.
 
-    ``{"diff": "<text>", "lines": <total diff lines>, "omitted": <lines not shown>,
-    "secret_values_changed": true}``; ``diff`` is ``""`` when the redacted texts
-    are equal.
+    ``{"diff": "<text>", "diff_lines": <total diff lines>, "diff_omitted": <lines not shown>,
+    "secret_values_changed": true}``; empty parts are left out.
 
     Each file is redacted whole and the diff is computed on the results:
     redacting the diff line by line showed the body of a changed multi-line
@@ -746,10 +740,12 @@ def unified_diff(old: str, new: str) -> dict[str, Any]:
     """
     raw = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "current", "new", n=1, lineterm=""))
     lines = list(difflib.unified_diff(redact_text(old).splitlines(), redact_text(new).splitlines(), "current", "new", n=1, lineterm=""))
-    shown = [clip(line, MAX_DIFF_LINE_CHARS) for line in lines[:MAX_DIFF_LINES]]
-    out: dict[str, Any] = {"diff": "\n".join(shown), "lines": len(lines)}
+    out: dict[str, Any] = {}
+    if lines:
+        out["diff"] = "\n".join(clip(line, MAX_DIFF_LINE_CHARS) for line in lines[:MAX_DIFF_LINES])
+        out["diff_lines"] = len(lines)
     if len(lines) > MAX_DIFF_LINES:
-        out["omitted"] = len(lines) - MAX_DIFF_LINES
+        out["diff_omitted"] = len(lines) - MAX_DIFF_LINES
     if _changed(raw) > _changed(lines):
         out["secret_values_changed"] = True
     return out
@@ -802,14 +798,7 @@ def compose_diff(old_text: str | None, new_text: str) -> dict[str, Any]:
         other = sorted(str(key) for key in {*old, *new} if key != "services" and old.get(key) != new.get(key))
         if other:
             out["other"] = _bounded(other)
-    text = unified_diff(old_text, new_text)
-    if text["diff"]:
-        out["diff"] = text["diff"]
-        out["diff_lines"] = text["lines"]
-        if text.get("omitted"):
-            out["diff_omitted"] = text["omitted"]
-    if text.get("secret_values_changed"):
-        out["secret_values_changed"] = True
+    out.update(unified_diff(old_text, new_text))
     return out
 
 
@@ -881,14 +870,7 @@ def env_diff(old_text: str | None, new_text: str) -> dict[str, Any]:
     ):
         if names:
             out[key] = _bounded([_text(name) for name in sorted(names)])
-    text = unified_diff(old_text, new_text)
-    if text["diff"]:
-        out["diff"] = text["diff"]
-        out["diff_lines"] = text["lines"]
-        if text.get("omitted"):
-            out["diff_omitted"] = text["omitted"]
-    if text.get("secret_values_changed"):
-        out["secret_values_changed"] = True
+    out.update(unified_diff(old_text, new_text))
     return out
 
 

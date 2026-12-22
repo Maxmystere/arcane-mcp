@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from arcane_mcp import budget, workflows
-from arcane_mcp.safety import get_executor, get_token_store
+from arcane_mcp.safety import _executors, get_token_store
 from arcane_mcp.workflows import UPDATE_PROJECT_IMAGES, run_update_project_images, service_images
 from tests import test_spec_routes
 from tests.conftest import PROJECT_ID, audit_entries, call_tool, call_tool_error, project_lookup, register_operations
@@ -621,7 +621,7 @@ def test_service_images_tolerates_missing_data() -> None:
 
 
 def test_update_executor_is_registered_on_import() -> None:
-    assert get_executor(UPDATE_PROJECT_IMAGES) is run_update_project_images
+    assert _executors[UPDATE_PROJECT_IMAGES] is run_update_project_images
 
 
 # Executors in general (a failing one, a raising one, validation): tests/test_safety.py.

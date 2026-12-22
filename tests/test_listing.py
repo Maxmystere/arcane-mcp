@@ -252,13 +252,12 @@ def test_short_id(value: Any, expected: Any) -> None:
     assert short_id(value) == expected
 
 
-def test_pick_tolerates_missing_keys_and_renames() -> None:
+def test_pick_tolerates_missing_keys() -> None:
     item = {"id": "1", "name": "", "state": None, "updateStrategy": "auto", "zero": 0, "flag": False}
-    assert pick(item, "id", "name", "state", "missing", "zero", "flag", update="updateStrategy", gone="nope") == {
+    assert pick(item, "id", "name", "state", "missing", "zero", "flag") == {
         "id": "1",
         "zero": 0,
         "flag": False,
-        "update": "auto",
     }
     assert pick({}, "id") == {}
 

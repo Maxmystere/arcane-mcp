@@ -49,7 +49,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from .client import DEFAULT_ENV_ID, STREAM_INCOMPLETE, ToolFailure, agent_path, api_request, try_api_request
-from .listing import clip, nested, short_id
+from .listing import clip, data_record, nested, short_id
 from .safety import register_executor, report_progress
 
 logger = logging.getLogger(__name__)
@@ -101,14 +101,6 @@ def update_timeout() -> float:
 def poll_interval() -> float:
     """Seconds between polls (``ARCANE_MCP_UPDATE_POLL_INTERVAL``, default 5, clamped to 1..60)."""
     return _env_seconds("ARCANE_MCP_UPDATE_POLL_INTERVAL", DEFAULT_POLL_INTERVAL, MIN_POLL_INTERVAL, MAX_POLL_INTERVAL)
-
-
-def _data(body: Any) -> dict[str, Any]:
-    """Unwrap Arcane's ``{"success": ..., "data": {...}}`` envelope."""
-    if isinstance(body, Mapping):
-        inner = body.get("data")
-        return dict(inner) if isinstance(inner, Mapping) else dict(body)
-    return {}
 
 
 def _short_digest(value: Any) -> Any:
@@ -223,7 +215,7 @@ async def _snapshot(project_id: str, env_id: str) -> tuple[dict[str, Any], list[
     updates_body, error = await try_api_request("GET", agent_path(env_id, "projects", project_id, "updates"))
     if error is not None:
         problems.append(f"could not read project update info: {clip(error.message, 200)}")
-    runtime, updates = _data(runtime_body), _data(updates_body)
+    runtime, updates = data_record(runtime_body), data_record(updates_body)
     has_update = nested(updates, "updateInfo", "hasUpdate")
     return (
         {
@@ -234,6 +226,16 @@ async def _snapshot(project_id: str, env_id: str) -> tuple[dict[str, Any], list[
         },
         problems,
     )
+
+
+def _log_excerpt(result: Mapping[str, Any], *, tail: int, chars: int, warning_chars: int, max_warnings: int) -> dict[str, Any]:
+    """``{"log_lines", "log_tail", "warnings"}`` of a parsed action stream."""
+    logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
+    out: dict[str, Any] = {"log_lines": len(logs), "log_tail": [clip(line, chars) for line in logs[-tail:]]}
+    warnings = [clip(line, warning_chars) for line in logs if _PULL_WARNING in line or line.lstrip().upper().startswith("WARNING")]
+    if warnings:
+        out["warnings"] = warnings[:max_warnings]
+    return out
 
 
 def _stream_step(body: Any, error: ToolFailure | None) -> dict[str, Any]:
@@ -250,9 +252,6 @@ def _stream_step(body: Any, error: ToolFailure | None) -> dict[str, Any]:
             step["status_code"] = error.status_code
         return step
     result = (error.result if error is not None else body) or {}
-    if not isinstance(result, Mapping):
-        result = {}
-    logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
     # Arcane ends a stream with {"done": true} or {"error": ...}.  Anything
     # else (cut connection, empty body, a proxy's HTML page with status 200)
     # is an unknown outcome, never a success.
@@ -265,13 +264,7 @@ def _stream_step(body: Any, error: ToolFailure | None) -> dict[str, Any]:
         step["error"] = STREAM_INCOMPLETE
     elif result.get("error"):
         step["error"] = clip(str(result["error"]), 300)
-    elif not step["success"]:
-        step["error"] = "the stream ended without reporting success"
-    step["log_lines"] = len(logs)
-    step["log_tail"] = [clip(line, _LOG_LINE_CHARS) for line in logs[-_LOG_TAIL_LINES:]]
-    warnings = [clip(line, 300) for line in logs if _PULL_WARNING in line or line.lstrip().upper().startswith("WARNING")]
-    if warnings:
-        step["warnings"] = warnings[:5]
+    step.update(_log_excerpt(result, tail=_LOG_TAIL_LINES, chars=_LOG_LINE_CHARS, warning_chars=300, max_warnings=5))
     return step
 
 
@@ -284,25 +277,15 @@ def stream_summary(action: str, result: Any, **subject: Any) -> dict[str, Any]:
     ``get_activity(activityId)``).  ``subject`` says what was acted on
     (``image="nginx:1.27"``, ``project={...}``).
 
-    ``api_request(stream=True)`` raises for a stream that failed or was cut
-    off, so this only sees what it accepted as a success; anything else is
-    raised here as a :class:`ToolFailure` rather than summarised as a result.
+    ``result`` is what ``api_request(stream=True)`` returned: it raises for a
+    stream that failed or was cut off, so this only sees a success.
     """
-    if not isinstance(result, Mapping) or not result.get("success"):
-        error = result.get("error") if isinstance(result, Mapping) else None
-        raise ToolFailure(
-            f"{action}: {clip(str(error), 300) if error else 'the action did not report success'}",
-            result=result if isinstance(result, Mapping) else None,
-        )
-    logs = [line for line in result.get("logs") or [] if isinstance(line, str) and line.strip()]
     summary: dict[str, Any] = {"success": True, "action": action, **subject}
     if result.get("activityId"):
         summary["activityId"] = result["activityId"]
-    summary["log_lines"] = len(logs)
-    summary["log_tail"] = [clip(line, _ACTION_LINE_CHARS) for line in logs[-_ACTION_TAIL_LINES:]]
-    warnings = [clip(line, _ACTION_LINE_CHARS) for line in logs if _PULL_WARNING in line or line.lstrip().upper().startswith("WARNING")]
-    if warnings:
-        summary["warnings"] = warnings[:3]
+    summary.update(
+        _log_excerpt(result, tail=_ACTION_TAIL_LINES, chars=_ACTION_LINE_CHARS, warning_chars=_ACTION_LINE_CHARS, max_warnings=3)
+    )
     return summary
 
 
@@ -386,11 +369,6 @@ def _service_changes(before: Mapping[str, dict[str, Any]], after: Mapping[str, d
     return changes
 
 
-def _unique(messages: list[str]) -> list[str]:
-    """``messages`` without repeats, order kept (the same failed read is reported once, not once per poll)."""
-    return list(dict.fromkeys(messages))
-
-
 async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
     """Pull a project's images, redeploy it, and wait until it has settled.
 
@@ -439,9 +417,9 @@ async def run_update_project_images(args: dict[str, Any]) -> dict[str, Any]:
 
     def finish() -> dict[str, Any]:
         if notes:
-            summary["note"] = " ".join(_unique(notes))
+            summary["note"] = " ".join(dict.fromkeys(notes))
         if errors:
-            summary["errors"] = _unique(errors)
+            summary["errors"] = list(dict.fromkeys(errors))  # a failed read is reported once, not once per poll
         return summary
 
     before, problems = await _snapshot(project_id, env_id)

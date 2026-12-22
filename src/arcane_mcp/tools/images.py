@@ -23,8 +23,8 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
-from ..previews import ESTIMATE_NOTE, PREVIEW_SCAN, REPORT_ITEMS, byte_count, category, counted, human_size, image_tags, scan
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, data_record, data_rows, fetch_list, nested, pick, short_id
+from ..previews import ESTIMATE_NOTE, PREVIEW_SCAN, DryRun, byte_count, category, counted, image_row, image_tags, prune_report, scan
 from ..resolve import resolve_image_id
 from ..safety import (
     RevealSecrets,
@@ -41,18 +41,6 @@ from ..workflows import stream_summary
 USED_BY_ITEMS = 10
 
 _UPPER_BOUND = "The size is the sum of the listed images' sizes: layers they share with images that stay are not freed."
-
-
-def _image_row(item: dict[str, Any]) -> dict[str, Any]:
-    """One image of a preview: short id, up to three tags, size in bytes."""
-    out: dict[str, Any] = {}
-    if item.get("id"):
-        out["id"] = short_id(item["id"])
-    tags = image_tags(item)
-    if tags:
-        out["tags"] = tags[:3]
-    out.update(pick(item, "size"))
-    return out
 
 
 async def _prune_preview(mode: str, env_id: str) -> dict[str, Any]:
@@ -77,7 +65,7 @@ async def _prune_preview(mode: str, env_id: str) -> dict[str, Any]:
         if selected:
             notes.append(_UPPER_BOUND)
 
-    preview = category([_image_row(item) for item in selected], incomplete=incomplete, size=size, mode=mode)
+    preview = category([image_row(item) for item in selected], incomplete=incomplete, size=size, mode=mode)
     if incomplete:
         notes.append(f"More than {PREVIEW_SCAN} unused images: only the {PREVIEW_SCAN} largest were looked at.")
     if mode == "dangling" and len(unused) > len(selected):
@@ -104,20 +92,7 @@ async def _run_prune_images(args: dict[str, Any]) -> dict[str, Any]:
         agent_path(args["env_id"], "images", "prune"),
         json={"mode": mode},
     )
-    report = nested(body, "data")
-    report = report if isinstance(report, dict) else {}
-    deleted = [ref for ref in report.get("imagesDeleted") or [] if isinstance(ref, str)]
-    result: dict[str, Any] = {"success": True, "mode": mode, "deleted_count": len(deleted)}
-    reclaimed = byte_count(report.get("spaceReclaimed"))
-    if reclaimed is not None:
-        result["space_reclaimed_bytes"] = reclaimed
-        result["space_reclaimed"] = human_size(reclaimed)
-    result["deleted"] = [short_id(ref) for ref in deleted[:REPORT_ITEMS]]
-    if len(deleted) > REPORT_ITEMS:
-        result["deleted_omitted"] = len(deleted) - REPORT_ITEMS
-    if "spaceReclaimed" not in report:
-        result["note"] = "Arcane's answer carried no prune report; check list_images."
-    return result
+    return prune_report(body, "imagesDeleted", "list_images", show=short_id, mode=mode)
 
 
 register_executor(PRUNE_IMAGES, _run_prune_images)
@@ -141,9 +116,8 @@ async def _removal_preview(image: str, env_id: str) -> dict[str, Any]:
     says that usage is unknown rather than "unused".
     """
     body = await api_request("GET", agent_path(env_id, "images", image))
-    details = nested(body, "data")
-    details = details if isinstance(details, dict) else {}
-    preview: dict[str, Any] = _image_row(details)
+    details = data_record(body)
+    preview: dict[str, Any] = image_row(details)
     full_id = details.get("id")
     if not isinstance(full_id, str) or not full_id:
         preview["removes"] = "image"
@@ -386,9 +360,7 @@ def register(mcp: FastMCP) -> None:
             Literal["dangling", "all"],
             Field(description="dangling: only untagged unused images. all: every image no container uses, tagged ones included."),
         ] = "dangling",
-        dry_run: Annotated[
-            bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
-        ] = True,
+        dry_run: DryRun = True,
     ) -> Any:
         """Remove unused images; by default a dry run that lists what would be removed and how much space it frees.
 
@@ -460,8 +432,7 @@ def register(mcp: FastMCP) -> None:
             raise ToolFailure("term must not be empty.", hint=_NOTHING_SENT)
         # GET .../images/search reads ``term`` (image/handler.go SearchImagesInput); Docker returns at most 25 results.
         body = await api_request("GET", agent_path(env_id, "images", "search"), params={"term": wanted})
-        found = nested(body, "data")
-        items = [_search_result(item) for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+        items = [_search_result(item) for item in data_rows(body) if isinstance(item, dict)]
         return {"term": wanted, "count": len(items), "items": items}
 
     @tool(mcp)

@@ -106,60 +106,7 @@ def test_single_oversized_item_is_kept_and_shortened() -> None:
     assert "detail=False" in out["hint"]
 
 
-# ── stream results ────────────────────────────────────────────────────
-
-
-def test_logs_keep_head_and_tail() -> None:
-    logs = [f"line {i:05d} " + "x" * 40 for i in range(2000)]
-    result = {"success": True, "done": True, "activityId": "a1", "logs": logs}
-    out = fit_to_budget(result, max_chars=4000)
-    assert serialized_size(out) <= 4000
-    assert out["truncated"] is True
-    assert out["success"] is True and out["done"] is True and out["activityId"] == "a1"
-    dropped = out["logs_dropped"]
-    kept = [line for line in out["logs"] if "log lines dropped" not in line]
-    assert dropped + len(kept) == 2000
-    assert out["logs"][0] == logs[0]
-    assert out["logs"][-1] == logs[-1]
-    marker = out["logs"].index(f"... [{dropped} log lines dropped] ...")
-    assert 0 < marker < len(out["logs"]) - 1
-    assert str(dropped) in out["hint"] or "log lines" in out["hint"]
-
-
-def test_failed_stream_keeps_error_and_log_tail() -> None:
-    logs = [f"step {i}" + "y" * 60 for i in range(1000)]
-    out = fit_to_budget({"success": False, "error": "pull access denied", "logs": logs}, max_chars=2000)
-    assert serialized_size(out) <= 2000
-    assert out["error"] == "pull access denied"
-    assert out["success"] is False
-    assert out["logs"][-1] == logs[-1]
-    assert out["logs_dropped"] > 0
-
-
-def test_one_giant_log_line_is_shortened_not_lost() -> None:
-    out = fit_to_budget({"success": True, "logs": ["a" * 30000, "done"]}, max_chars=2000)
-    assert serialized_size(out) <= 2000
-    assert "chars truncated" in out["logs"][0]
-    assert out["logs"][-1] == "done"
-
-
 # ── errors ────────────────────────────────────────────────────────────
-
-
-def test_error_result_keeps_error_and_status_and_trims_detail() -> None:
-    result = {
-        "error": "Server error '500 Internal Server Error' for url 'http://x/api'",
-        "status_code": 500,
-        "detail": "<html>" + "z" * 90000,
-    }
-    out = fit_to_budget(result, max_chars=1500)
-    assert serialized_size(out) <= 1500
-    assert out["error"] == result["error"]
-    assert out["status_code"] == 500
-    assert out["detail"].startswith("<html>zzz")
-    assert "chars truncated" in out["detail"]
-    assert out["truncated"] is True
-    assert "hint" in out
 
 
 def test_error_with_candidates_fits() -> None:
@@ -491,7 +438,7 @@ async def test_middleware_covers_tools_without_the_decorator(monkeypatch: pytest
     limited = await server.call_tool("big_dict", {})
     assert len(limited.content[0].text) <= 1000
     assert limited.structured_content == json.loads(limited.content[0].text)
-    assert limited.structured_content["logs_dropped"] > 0
+    assert limited.structured_content["truncated"] is True
 
     assert (await call_tool(server, "small")) == {"ok": True}
 

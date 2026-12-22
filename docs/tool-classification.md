@@ -4,7 +4,7 @@ Generated from `arcane_mcp.safety.TOOLS`, the one table that decides each tool's
 annotations, whether it asks for confirmation and which tool sets it is in. Do not edit: `tests/test_classification.py`
 fails when this file and the table differ. Regenerate with
 
-    uv run python -c "from arcane_mcp.safety import classification_document as d; print(d(), end='')" > docs/tool-classification.md
+    uv run python -m tests.classification_doc > docs/tool-classification.md
 
 * **read** — changes nothing on the Arcane side: only `GET` / `HEAD` requests, or a local helper.
   `readOnlyHint` is true for these tools and for no other.

@@ -19,8 +19,8 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, agent_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested, pick, short_id
-from ..previews import ESTIMATE_NOTE, PREVIEW_SCAN, REPORT_ITEMS, category, counted, is_predefined_network, scan
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, data_record, fetch_list, pick_docker, short_id
+from ..previews import ESTIMATE_NOTE, PREVIEW_SCAN, DryRun, category, counted, is_predefined_network, prune_report, scan
 from ..safety import preview_wanted, propose_operation, register_executor, report_progress, tool
 
 _FILTERS_HINT = "Filters: search, in_use, label."
@@ -37,15 +37,7 @@ async def _prune_preview(env_id: str) -> dict[str, Any]:
     """What ``POST .../networks/prune`` would remove right now.  GET requests only; networks hold no disk space."""
     found, incomplete = await scan(agent_path(env_id, "networks"), {"inUse": "false", "sort": "name", "order": "asc"})
     notes = [ESTIMATE_NOTE, _STOPPED_ONLY]
-    rows: list[dict[str, Any]] = []
-    for item in found:
-        if is_predefined_network(item):
-            continue
-        row: dict[str, Any] = {}
-        if item.get("id"):
-            row["id"] = short_id(item["id"])
-        row.update(pick(item, "name", "driver"))
-        rows.append(row)
+    rows = [pick_docker(item, "name", "driver") for item in found if not is_predefined_network(item)]
     preview = category(rows, incomplete=incomplete)
     if incomplete:
         notes.append(f"More than {PREVIEW_SCAN} unused networks: only the first {PREVIEW_SCAN} were looked at.")
@@ -60,18 +52,7 @@ async def _run_prune_networks(args: dict[str, Any]) -> dict[str, Any]:
     """Executor of ``prune_networks``: one POST, answered with how many networks went and their names."""
     await report_progress("Pruning unused networks")
     body = await api_request("POST", agent_path(args["env_id"], "networks", "prune"))
-    report = nested(body, "data")
-    report = report if isinstance(report, dict) else {}
-    deleted = [name for name in report.get("networksDeleted") or [] if isinstance(name, str)]
-    result: dict[str, Any] = {"success": True, "deleted_count": len(deleted)}
-    result["deleted"] = [clip(name, 80) for name in deleted[:REPORT_ITEMS]]
-    if len(deleted) > REPORT_ITEMS:
-        result["deleted_omitted"] = len(deleted) - REPORT_ITEMS
-    if report.get("activityId"):
-        result["activity_id"] = report["activityId"]
-    if "networksDeleted" not in report:
-        result["note"] = "Arcane's answer carried no prune report; check list_networks(in_use=false)."
-    return result
+    return prune_report(body, "networksDeleted", "list_networks(in_use=false)", sized=False)  # networks hold no disk space
 
 
 register_executor(PRUNE_NETWORKS, _run_prune_networks)
@@ -101,12 +82,8 @@ async def _removal_preview(network_id: str, env_id: str) -> dict[str, Any]:
     error and nothing is proposed.
     """
     body = await api_request("GET", agent_path(env_id, "networks", network_id))
-    network = nested(body, "data")
-    network = network if isinstance(network, dict) else {}
-    preview: dict[str, Any] = {}
-    if network.get("id"):
-        preview["id"] = short_id(network["id"])
-    preview.update(pick(network, "name", "driver"))
+    network = data_record(body)
+    preview = pick_docker(network, "name", "driver")
     connected = _connected(network)
     preview["connected_containers"] = len(connected)
     if connected:
@@ -137,10 +114,7 @@ def _removal_warning(network_id: str, preview: dict[str, Any]) -> str:
 
 def _network_summary(item: dict[str, Any]) -> dict[str, Any]:
     """Compact ``NetworkSummary``: short id, name, driver, scope, inUse (isDefault only when true)."""
-    out: dict[str, Any] = {}
-    if item.get("id"):
-        out["id"] = short_id(item["id"])
-    out.update(pick(item, "name", "driver", "scope", "inUse"))
+    out = pick_docker(item, "name", "driver", "scope", "inUse")
     if item.get("isDefault") is True:
         out["isDefault"] = True
     return out
@@ -243,9 +217,7 @@ def register(mcp: FastMCP) -> None:
     @tool(mcp)
     async def prune_networks(
         env_id: str = DEFAULT_ENV_ID,
-        dry_run: Annotated[
-            bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")
-        ] = True,
+        dry_run: DryRun = True,
     ) -> Any:
         """Remove networks no container uses; by default a dry run that lists them. Docker's built-in networks always stay."""
         agent_path(env_id, "networks", "prune")  # a bad env_id is refused here, before anything is fetched or proposed

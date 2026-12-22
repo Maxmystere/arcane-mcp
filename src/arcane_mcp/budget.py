@@ -10,9 +10,6 @@ characters; ``0`` disables the budget) and says so in the result:
 * list results (``items``, or the legacy ``data`` envelope key) lose items from
   the end: ``"truncated": true``, ``"returned"`` and a ``"hint"`` naming
   ``limit`` / ``start`` / filters;
-* stream results (``logs``) keep the first and last lines; ``"logs_dropped"``
-  says how many lines went missing in between;
-* error results keep ``error`` and ``status_code`` and shorten ``detail``;
 * anything else (inspect output, compose content, ...) has its largest string
   and list fields shortened, largest first; if that is not enough, dicts and
   lists lose trailing entries (``"...": "N more keys omitted"``).  The fields
@@ -69,7 +66,6 @@ MIN_BUDGET = 400
 #: Arcane's own envelope key, still returned by tools that pass a list through.
 LIST_KEYS = ("items", "data")
 
-_MAX_LOG_LINE = 500
 _MIN_STRING = 64
 _KEEP_STRING = 32
 _MAX_TRUNCATED_FIELDS = 10
@@ -88,16 +84,21 @@ def _effective(value: int) -> int:
     return max(value, MIN_BUDGET)
 
 
+def env_int(name: str, default: int) -> int:
+    """The integer in the environment variable ``name``; ``default`` when it is unset or (with a warning) not an integer."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("%s=%r is not an integer; using the default %d", name, raw, default)
+        return default
+
+
 def max_response_chars() -> int:
     """The configured budget in characters; ``0`` means "no budget"."""
-    raw = os.environ.get(ENV_VAR, "").strip()
-    if not raw:
-        return DEFAULT_MAX_RESPONSE_CHARS
-    try:
-        return _effective(int(raw))
-    except ValueError:
-        logger.warning("%s=%r is not an integer; using the default %d", ENV_VAR, raw, DEFAULT_MAX_RESPONSE_CHARS)
-        return DEFAULT_MAX_RESPONSE_CHARS
+    return _effective(env_int(ENV_VAR, DEFAULT_MAX_RESPONSE_CHARS))
 
 
 def serialize(value: Any) -> str:
@@ -443,21 +444,6 @@ def _last_resort(work: dict[str, Any], budget: int) -> dict[str, Any]:
     return out
 
 
-def _fit_error(work: dict[str, Any], budget: int) -> dict[str, Any]:
-    """Keep ``error`` / ``status_code``; shorten ``detail`` to what fits."""
-    detail = work.get("detail")
-    if detail is None:
-        return work
-    text = detail if isinstance(detail, str) else serialize(detail)
-    work["hint"] = f"Error detail shortened to fit {budget} chars ({ENV_VAR})."
-
-    def build(keep: int) -> dict[str, Any]:
-        return {**work, "detail": _shorten(text, keep)}
-
-    keep = _largest_fitting(0, len(text), lambda n: serialized_size(build(n)) <= budget)
-    return build(max(keep, 0))
-
-
 def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None, keep: str = "head") -> dict[str, Any]:
     """Drop items from the end of ``work[key]`` (``keep="tail"``: from the start) until the result fits."""
     items: list[Any] = work[key]
@@ -510,34 +496,6 @@ def _fit_list(work: dict[str, Any], key: str, budget: int, hint: str | None, kee
     return out
 
 
-def _fit_logs(work: dict[str, Any], budget: int) -> dict[str, Any]:
-    """Keep the head and the tail of ``logs``; report how many lines were dropped."""
-    logs: list[Any] = [
-        _shorten(line, _MAX_LOG_LINE) if isinstance(line, str) and len(line) > _MAX_LOG_LINE + 40 else line for line in work["logs"]
-    ]
-    total = len(logs)
-
-    def build(kept: int) -> dict[str, Any]:
-        head = (kept + 1) // 2
-        tail = kept // 2
-        dropped = total - kept
-        out = {name: value for name, value in work.items() if name != "logs"}
-        if dropped:
-            out["logs_dropped"] = dropped
-            out["hint"] = (
-                f"Response exceeded {budget} chars ({ENV_VAR}): kept the first {head} and last {tail} of {total} log lines. "
-                "The activity log has the full output (get_activity with the activityId, when present)."
-            )
-            out["logs"] = [*logs[:head], f"... [{dropped} log lines dropped] ...", *logs[total - tail : total]]
-        else:
-            out["hint"] = f"Response exceeded {budget} chars ({ENV_VAR}): log lines longer than {_MAX_LOG_LINE} chars were shortened."
-            out["logs"] = logs
-        return out
-
-    kept = _largest_fitting(0, total, lambda n: serialized_size(build(n)) <= budget)
-    return build(max(kept, 0))
-
-
 # ── public entry point ─────────────────────────────────────────────────
 
 
@@ -587,10 +545,6 @@ def fit_to_budget(result: Any, *, max_chars: int | None = None, hint: str | None
     list_key = next((key for key in LIST_KEYS if isinstance(work.get(key), list)), None)
     if list_key is not None:
         work = _fit_list(work, list_key, budget, hint, keep)
-    if isinstance(work.get("logs"), list) and serialized_size(work) > budget:
-        work = _fit_logs(work, budget)
-    if "error" in work and serialized_size(work) > budget:
-        work = _fit_error(work, budget)
 
     if serialized_size(work) > budget:
         work.setdefault(

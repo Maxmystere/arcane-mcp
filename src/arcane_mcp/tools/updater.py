@@ -8,7 +8,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
-from ..listing import DEFAULT_LIMIT, MAX_LIMIT, Detail, Limit, Start, clip, fetch_list, nested, pick, short_id
+from ..listing import DEFAULT_LIMIT, MAX_LIMIT, Detail, Limit, Start, clip, data_record, fetch_list, nested, pick, short_id
 from ..resolve import DISCOVERED_PREFIX, resolve_project
 from ..safety import propose_operation, register_executor, report_progress, tool
 
@@ -32,14 +32,6 @@ HISTORY_NOTE = (
     "Records name containers, not projects; a record id is not an activity id "
     '(the activities are list_activities(activity_type="auto_update")).'
 )
-
-
-def _unwrap(body: Any) -> dict[str, Any]:
-    """``body["data"]`` when Arcane wrapped the object in its envelope, else ``body``."""
-    if not isinstance(body, dict):
-        return {}
-    inner = body.get("data")
-    return inner if isinstance(inner, dict) else body
 
 
 def _find_job(jobs: Any, job_id: str) -> dict[str, Any] | None:
@@ -194,7 +186,7 @@ async def _run_updater(args: dict[str, Any]) -> dict[str, Any]:
         params=args.get("params"),
         json=args.get("body"),
     )
-    return _run_summary(_unwrap(body))
+    return _run_summary(data_record(body))
 
 
 register_executor(RUN_UPDATER, _run_updater)
@@ -271,7 +263,7 @@ def register(mcp: FastMCP) -> None:
             scoped = {"type": scope, "resourceIds": await _resource_ids(scope, targets, env_id)}
         if dry_run:
             body = await api_request("POST", path, params=params, json={"dryRun": True, **scoped})
-            return _dry_run_summary(_unwrap(body))
+            return _dry_run_summary(data_record(body))
         what = (
             f"the {scope}(s) {', '.join(clip(target, 60) for target in targets)}"
             if scope is not None and targets
@@ -305,13 +297,13 @@ def register(mcp: FastMCP) -> None:
         schedule: dict[str, Any] = {}
         notes: list[str] = []
         if schedules_error is None:
-            cron = _unwrap(schedules).get("autoUpdateInterval")
+            cron = data_record(schedules).get("autoUpdateInterval")
             if cron:
                 schedule["cron"] = cron
         else:
             notes.append(f"Could not read the job schedules: {clip(schedules_error.message, 200)}")
         if jobs_error is None:
-            job = _find_job(_unwrap(jobs).get("jobs"), AUTO_UPDATE_JOB)
+            job = _find_job(data_record(jobs).get("jobs"), AUTO_UPDATE_JOB)
             if job is None:
                 notes.append(f"The scheduler lists no '{AUTO_UPDATE_JOB}' job.")
             else:

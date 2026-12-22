@@ -18,7 +18,7 @@ from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request, try_api_request
 from ..compose import changes_text, compose_diff, compose_plan, env_changes_text, env_diff, risks_text
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, nested
+from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, data_record, data_rows, fetch_list, nested
 from ..resolve import (
     MAX_CANDIDATES,
     ProjectRef,
@@ -58,12 +58,6 @@ def _update_summary(item: dict[str, Any]) -> dict[str, Any]:
     if isinstance(refs, list) and refs:
         out["updatedImages"] = refs[:10]
     return out
-
-
-def _record(body: Any) -> dict[str, Any]:
-    """The object inside Arcane's ``{success, data}`` envelope (or the body itself); ``{}`` for anything else."""
-    record = body.get("data", body) if isinstance(body, dict) else None
-    return record if isinstance(record, dict) else {}
 
 
 def _named(name: str | None) -> dict[str, Any]:
@@ -161,7 +155,7 @@ def register(mcp: FastMCP) -> None:
         if is_uuid(name):
             body, error = await try_api_request("GET", agent_path(env_id, "projects", name.lower()))
             if error is None:
-                return {"query": name, "count": 1, "matches": [{**project_summary(_record(body)), "match": "exact"}]}
+                return {"query": name, "count": 1, "matches": [{**project_summary(data_record(body)), "match": "exact"}]}
             if error.status_code != 404:
                 raise error
             # No project has this ID; a project may still be *named* like a UUID.
@@ -195,8 +189,7 @@ def register(mcp: FastMCP) -> None:
         path = agent_path(env_id, "projects")
         body, error = await try_api_request("GET", path, params={"updates": "has_update", "start": 0, "limit": 100})
         if error is None:
-            data = body.get("data") if isinstance(body, dict) else body
-            rows = [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+            rows = [row for row in data_rows(body) if isinstance(row, dict)]
             more = bool(nested(body, "pagination", "hasNextPage"))
             filtered = "server"
         elif error.status_code in _REJECTED:
@@ -230,7 +223,7 @@ def register(mcp: FastMCP) -> None:
         ref = await resolve_project(project, env_id, fresh=True)
         # This GET is also what verifies a UUID: an unknown project fails here, before a token exists.
         body = await api_request("GET", agent_path(env_id, "projects", ref.id, "updates"))
-        current = _record(body)
+        current = data_record(body)
         name = ref.name or current.get("name")
         timeout = update_timeout()
         steps = ["pull images (a failure stops here; nothing is recreated)", "redeploy (recreate containers on the pulled images)"]
@@ -295,7 +288,6 @@ def register(mcp: FastMCP) -> None:
             action="deploy_project",
             target=project_name,
             endpoint=agent_path(env_id, "projects"),
-            method="POST",
             body=body,
             env_id=env_id,
             encoding="multipart",
@@ -391,7 +383,7 @@ def register(mcp: FastMCP) -> None:
             # One read for both comparisons: the compose view carries composeContent and envContent
             # (project/handler.go GetProjectCompose: IncludeComposeContent, IncludeEnvState).
             body, failure = await try_api_request("GET", agent_path(env_id, "projects", ref.id, "compose"))
-            current = _record(body) if failure is None else None
+            current = data_record(body) if failure is None else None
         if compose_content is not None and plan is not None:
             payload["composeContent"] = compose_content
             was = current.get("composeContent") if current is not None else None
@@ -580,7 +572,7 @@ def register(mcp: FastMCP) -> None:
         ref = await resolve_project(project, env_id, fresh=True)
         # This GET is also what verifies a UUID: an unknown project fails here, before anything is proposed.
         body = await api_request("GET", agent_path(env_id, "projects", ref.id, "updates"))
-        current = _record(body)
+        current = data_record(body)
         name = ref.name or current.get("name")
         images = service_images({}, current)
         wanted = [str(service) for service in services] if services else sorted(images)

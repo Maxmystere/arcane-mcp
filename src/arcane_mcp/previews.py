@@ -23,9 +23,12 @@ inside this server, so gated tools skip it there
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import Annotated, Any
 
-from .listing import fetch_list
+from pydantic import Field
+
+from .listing import clip, data_record, fetch_list, pick, pick_docker
 
 #: Most records one preview category reads (5 pages); beyond that the count is a minimum.
 PREVIEW_SCAN = 500
@@ -40,6 +43,10 @@ ESTIMATE_NOTE = "Estimate from the current state; nothing locks it until the pru
 ANONYMOUS_VOLUME_LABEL = "com.docker.volume.anonymous"
 #: Docker's built-in networks: never pruned, cannot be removed.
 PREDEFINED_NETWORKS = frozenset({"bridge", "host", "none", "ingress"})
+
+
+#: The ``dry_run`` argument of the prune tools.
+DryRun = Annotated[bool, Field(description="true: only report what would be removed. false: prune (asks for confirmation).")]
 
 
 def human_size(size: int) -> str:
@@ -60,6 +67,16 @@ def byte_count(value: Any) -> int | None:
 def image_tags(item: dict[str, Any]) -> list[str]:
     """An image's real tags; Docker's ``<none>:<none>`` placeholder is not one."""
     return [tag for tag in item.get("repoTags") or [] if isinstance(tag, str) and "<none>" not in tag]
+
+
+def image_row(item: dict[str, Any]) -> dict[str, Any]:
+    """One image of a preview: short id, up to three tags, size in bytes."""
+    out = pick_docker(item)
+    tags = image_tags(item)
+    if tags:
+        out["tags"] = tags[:3]
+    out.update(pick(item, "size"))
+    return out
 
 
 def is_dangling_image(item: dict[str, Any]) -> bool:
@@ -115,6 +132,37 @@ def category(rows: list[dict[str, Any]], *, incomplete: bool = False, size: int 
     if len(rows) > PREVIEW_ITEMS:
         out["items_omitted"] = len(rows) - PREVIEW_ITEMS
     return out
+
+
+def prune_report(
+    body: Any,
+    key: str,
+    check: str,
+    *,
+    show: Callable[[str], Any] = lambda name: clip(name, 80),
+    sized: bool = True,
+    **subject: Any,
+) -> dict[str, Any]:
+    """The short result of an executed prune, from Arcane's answer whose ``key`` lists what was deleted.
+
+    ``check`` is the call that shows the outcome when the answer carried no
+    report; ``subject`` goes in front of the counts (``mode="dangling"``).
+    """
+    report = data_record(body)
+    deleted = [name for name in report.get(key) or [] if isinstance(name, str)]
+    result: dict[str, Any] = {"success": True, **subject, "deleted_count": len(deleted)}
+    reclaimed = byte_count(report.get("spaceReclaimed")) if sized else None
+    if reclaimed is not None:
+        result["space_reclaimed_bytes"] = reclaimed
+        result["space_reclaimed"] = human_size(reclaimed)
+    result["deleted"] = [show(name) for name in deleted[:REPORT_ITEMS]]
+    if len(deleted) > REPORT_ITEMS:
+        result["deleted_omitted"] = len(deleted) - REPORT_ITEMS
+    if report.get("activityId"):
+        result["activity_id"] = report["activityId"]
+    if key not in report:
+        result["note"] = f"Arcane's answer carried no prune report; check {check}."
+    return result
 
 
 def _shown(value: Any) -> str:

@@ -191,7 +191,7 @@ def remember_sent_secrets(body: Any) -> None:
 
 @contextmanager
 def sent_secrets_scope() -> Iterator[None]:
-    """One tool call: what it sends is forgotten when it ends (``safety.tool`` wraps every tool in this)."""
+    """One tool call: what it sends is forgotten when it ends (``client.handle_api_errors`` runs every tool in this)."""
     token = _sent_secrets.set(())
     try:
         yield
@@ -410,7 +410,7 @@ def _flat(value: Any) -> bool:
     return all(not isinstance(item, (dict, list, tuple)) for item in items)
 
 
-def mask_secrets(value: Any, text_keys: frozenset[str] = TEXT_KEYS) -> tuple[Any, int]:
+def mask_secrets(value: Any) -> tuple[Any, int]:
     """A copy of a tool *result* with secret values replaced, and how many values were replaced.
 
     For what the model is shown (container inspect output: ``config.env``,
@@ -433,7 +433,7 @@ def mask_secrets(value: Any, text_keys: frozenset[str] = TEXT_KEYS) -> tuple[Any
     * a string ``NAME=value`` (an ``env`` entry, a ``--password=...``
       argument) whose NAME looks secret becomes ``NAME=[redacted]``;
     * a string that is JSON is masked as the structure it encodes;
-    * a string under one of ``text_keys``, and any string of several lines, is
+    * a string under one of :data:`TEXT_KEYS`, and any string of several lines, is
       a file: :func:`redact_text`;
     * any other string is prose: :func:`redact_inline` (assignments, JSON
       pairs, flags, PEM blocks and URL credentials inside it).
@@ -451,7 +451,7 @@ def mask_secrets(value: Any, text_keys: frozenset[str] = TEXT_KEYS) -> tuple[Any
             before = redactor.count
             masked = walk(embedded, None, False)
             return json.dumps(masked, ensure_ascii=False) if redactor.count > before else item
-        if key in text_keys or "\n" in item:
+        if key in TEXT_KEYS or "\n" in item:
             return redactor.file(item)
         return redactor.inline(item)
 

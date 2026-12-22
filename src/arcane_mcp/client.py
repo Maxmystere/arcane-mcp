@@ -30,7 +30,7 @@ import httpx
 from dotenv import load_dotenv
 from fastmcp.exceptions import ToolError
 
-from .audit import redact_inline, redact_text, remember_sent_secrets
+from .audit import redact_inline, redact_text, remember_sent_secrets, sent_secrets_scope
 from .budget import fit_error_text, fit_to_budget
 from .secretfile import SecretError, read_secret
 
@@ -60,8 +60,8 @@ def check_api_key_config() -> None:
     read_secret(API_KEY_VAR)
 
 
-def get_client() -> httpx.AsyncClient | None:
-    """Return a lazily-created AsyncClient for Arcane API, or None if not configured."""
+def require_client() -> httpx.AsyncClient:
+    """The lazily created client for the Arcane API; :class:`NotConfiguredError` when it is not configured."""
     global _client
     if _client is None:
         base = os.environ.get("ARCANE_BASE_URL")
@@ -71,7 +71,7 @@ def get_client() -> httpx.AsyncClient | None:
             raise NotConfiguredError(f"The Arcane client is not configured: {exc}") from None
         if not base or not key:
             logger.warning("Arcane client not configured: ARCANE_BASE_URL or ARCANE_API_KEY / ARCANE_API_KEY_FILE missing")
-            return None
+            raise NotConfiguredError("The Arcane client is not configured: ARCANE_BASE_URL and ARCANE_API_KEY are not both set.")
         # httpx defaults to 5 s for every phase, which is fine for a LAN and
         # lethal over the internet: a docker pull or image build that goes quiet
         # for five seconds raises ReadTimeout *after* the operation started.
@@ -84,13 +84,6 @@ def get_client() -> httpx.AsyncClient | None:
         )
         logger.info("Arcane client created for %s", base)
     return _client
-
-
-def require_client() -> httpx.AsyncClient:
-    client = get_client()
-    if client is None:
-        raise NotConfiguredError("The Arcane client is not configured: ARCANE_BASE_URL and ARCANE_API_KEY are not both set.")
-    return client
 
 
 # ── Path building ──
@@ -121,14 +114,11 @@ def _shown(value: object) -> str:
     A rejected value comes from the model and can be arbitrarily large; echoing
     it whole would hand a 200 KB "name" straight back as a 200 KB error.
     """
-    if not isinstance(value, str):
-        value = repr(value)
-        if len(value) <= _ECHO_LIMIT:
-            return value
-        return f"{value[:_ECHO_LIMIT]}... ({len(value)} chars)"
-    if len(value) <= _ECHO_LIMIT:
-        return repr(value)
-    return f"{value[:_ECHO_LIMIT]!r}... ({len(value)} chars)"
+    text = value if isinstance(value, str) else repr(value)
+    shown = text[:_ECHO_LIMIT]
+    if isinstance(value, str):
+        shown = repr(shown)
+    return shown if len(text) <= _ECHO_LIMIT else f"{shown}... ({len(text)} chars)"
 
 
 def _decoded_problem(value: str, max_rounds: int) -> str | None:
@@ -408,8 +398,8 @@ async def api_request(
     return resp.json()
 
 
-async def api_download(path: str, consume: Callable[[bytes], None]) -> int:
-    """``GET`` a file download and hand its body to ``consume`` chunk by chunk; returns the bytes received.
+async def api_download(path: str, consume: Callable[[bytes], None]) -> None:
+    """``GET`` a file download and hand its body to ``consume`` chunk by chunk.
 
     For the one kind of answer that must never be held as a whole: Arcane
     serves a container's log as ``application/octet-stream`` of any length
@@ -422,15 +412,12 @@ async def api_download(path: str, consume: Callable[[bytes], None]) -> int:
     """
     _check_request_path(path)
     client = require_client()
-    received = 0
     async with client.stream("GET", path) as resp:
         if resp.is_error:
             await resp.aread()  # so that the failure can quote Arcane's text
         resp.raise_for_status()
         async for chunk in resp.aiter_bytes():
-            received += len(chunk)
             consume(chunk)
-    return received
 
 
 _STREAM_TAIL_LINES = 5
@@ -537,7 +524,8 @@ def _candidate_text(candidate: Mapping[str, Any]) -> str:
     """``name (id <id>, <status>)`` — enough to pick one and call again."""
     name = candidate.get("name") or candidate.get("id") or "?"
     details = [f"id {candidate['id']}"] if candidate.get("id") and candidate.get("name") else []
-    details += [str(candidate[key]) for key in ("status",) if candidate.get(key)]
+    if candidate.get("status"):
+        details.append(str(candidate["status"]))
     details += [f"{key} {candidate[key]}" for key in ("composeName", "dirName", "discoveredRef") if candidate.get(key)]
     return f"{name} ({', '.join(details)})" if details else str(name)
 
@@ -685,11 +673,12 @@ def handle_api_errors(fn: Callable[_P, Awaitable[Any]]) -> Callable[_P, Awaitabl
 
     @functools.wraps(fn)
     async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
-        try:
-            result = await fn(*args, **kwargs)
-        except Exception as exc:
-            raise describe_failure(exc).with_prefix(f"{fn.__name__} failed: ") from exc
-        return fit_to_budget(result)
+        with sent_secrets_scope():  # credentials this call sends are known by value until it ends
+            try:
+                result = await fn(*args, **kwargs)
+            except Exception as exc:
+                raise describe_failure(exc).with_prefix(f"{fn.__name__} failed: ") from exc
+            return fit_to_budget(result)
 
     return wrapper
 

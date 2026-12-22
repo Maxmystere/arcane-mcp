@@ -26,18 +26,14 @@ So "the last 50 lines" is cut here, while the body streams past
 
 from __future__ import annotations
 
-import logging
-import os
 import re
 from collections import deque
 from typing import Any
 
 from .audit import mask_secrets
 from .budget import ENV_VAR as BUDGET_ENV_VAR
-from .budget import max_response_chars, serialized_size
+from .budget import env_int, max_response_chars, serialized_size
 from .client import ToolFailure, api_download
-
-logger = logging.getLogger(__name__)
 
 ENV_VAR = "ARCANE_MCP_MAX_LOG_BYTES"
 #: Most bytes of one log download that are read before the call gives up; ``0`` disables the limit.
@@ -61,14 +57,7 @@ _TIMESTAMP = re.compile(r"\A(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+(Z|[+-]\d\d:\d\
 
 def max_log_bytes() -> int:
     """The configured download limit in bytes; ``0`` means "no limit"."""
-    raw = os.environ.get(ENV_VAR, "").strip()
-    if not raw:
-        return DEFAULT_MAX_LOG_BYTES
-    try:
-        return max(int(raw), 0)
-    except ValueError:
-        logger.warning("%s=%r is not an integer; using the default %d", ENV_VAR, raw, DEFAULT_MAX_LOG_BYTES)
-        return DEFAULT_MAX_LOG_BYTES
+    return max(env_int(ENV_VAR, DEFAULT_MAX_LOG_BYTES), 0)
 
 
 class LineTail:

@@ -33,12 +33,28 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from ..client import DEFAULT_ENV_ID, ToolFailure, agent_path, api_request
-from ..listing import DEFAULT_LIMIT, Detail, Limit, Order, Start, clip, fetch_list, labels_to_dict, nested, pick, short_id, split_command
+from ..listing import (
+    DEFAULT_LIMIT,
+    Detail,
+    Limit,
+    Order,
+    Start,
+    clip,
+    data_record,
+    fetch_list,
+    labels_to_dict,
+    nested,
+    pick,
+    pick_docker,
+    short_id,
+    split_command,
+)
 from ..logs import DEFAULT_TAIL, fetch_log_tail
+from ..previews import container_name
+from ..resolve import COMPOSE_PROJECT_LABEL
 from ..safety import RevealSecrets, preview_wanted, propose_operation, register_executor, secret_bearing_result, tool
 
 _FILTERS_HINT = "Filters: search, status, project, updates, label, standalone."
-COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
 COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
 
 #: A container reference.  The description is part of every container tool's schema.
@@ -47,13 +63,10 @@ Container = Annotated[str, Field(description="Container name or ID (full or shor
 
 def _container_summary(item: dict[str, Any]) -> dict[str, Any]:
     """Compact ``ContainerSummary``: short id, name, image, state, compose project/service, update flag."""
-    out: dict[str, Any] = {}
-    if item.get("id"):
-        out["id"] = short_id(item["id"])
-    names = item.get("names")
-    if isinstance(names, list) and names and isinstance(names[0], str):
-        # Docker reports names with a leading slash ("/web").
-        out["name"] = names[0].removeprefix("/")
+    out = pick_docker(item)
+    name = container_name(item)
+    if name is not None:
+        out["name"] = name
     out.update(pick(item, "image", "state", "status"))
     project = nested(item, "labels", COMPOSE_PROJECT_LABEL)
     if project:
@@ -71,9 +84,7 @@ def _details_summary(details: Any) -> dict[str, Any]:
     """Compact ``ContainerDetails``: short id, name, image, state, compose project/service."""
     if not isinstance(details, dict):
         return {}
-    out: dict[str, Any] = {}
-    if details.get("id"):
-        out["id"] = short_id(details["id"])
+    out = pick_docker(details)
     name = details.get("name")
     if isinstance(name, str) and name:
         out["name"] = name.removeprefix("/")
@@ -98,8 +109,7 @@ async def _lookup(container: str, env_id: str) -> tuple[str, dict[str, Any], dic
     nothing is proposed for it; an answer without an ID keeps the reference.
     """
     body = await api_request("GET", agent_path(env_id, "containers", container))
-    details = nested(body, "data")
-    details = details if isinstance(details, dict) else {}
+    details = data_record(body)
     found = details.get("id")
     return (found if isinstance(found, str) and found else container), _details_summary(details), details
 
@@ -331,7 +341,6 @@ def register(mcp: FastMCP) -> None:
             action="kill_container",
             target=container,
             endpoint=endpoint,
-            method="POST",
             params=params,
             env_id=env_id,
             warning=f"Destructive: sends {signal or 'SIGKILL'} to container {label}; its process gets no chance to shut down cleanly "
@@ -389,7 +398,6 @@ def register(mcp: FastMCP) -> None:
             action="update_container",
             target=container_id,
             endpoint=agent_path(env_id, "containers", container_id, "update"),
-            method="POST",
             env_id=env_id,
             warning=f"Destructive: pulls the newest image for container {_label(container, summary)} and recreates the container on it. "
             "Everything written inside the container outside its volumes is lost; it is down meanwhile.",
