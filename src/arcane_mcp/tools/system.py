@@ -44,7 +44,7 @@ from ..previews import (
     one_line,
     scan,
 )
-from ..safety import preview_wanted, propose_operation, tool
+from ..safety import preview_wanted, propose_operation, register_executor, report_progress, tool
 
 #: States ``docker container prune`` removes.  Arcane's ``status=stopped`` filter
 #: means "not running", which would include paused and restarting containers.
@@ -54,6 +54,28 @@ _CASCADE = (
     "Arcane removes the stopped containers first: images, volumes and networks used only by them become unused in the "
     "same run and are removed too, so those counts are minimums."
 )
+
+
+PRUNE_SYSTEM = "prune_system"
+
+
+async def _run_prune_system(args: dict[str, Any]) -> dict[str, Any]:
+    """Executor of ``prune_system``: one POST that only *starts* the prune.
+
+    Arcane answers before anything is removed, with ``success: true`` and every
+    ``...SpaceReclaimed`` at 0 (seen on v3.4.2; the containers were gone a
+    second later).  Passed on as it is, that reads as "nothing was removed".
+    """
+    await report_progress("Starting the prune")
+    body = await api_request("POST", agent_path(args["env_id"], "system", "prune"), json=args["body"])
+    return {
+        "started": True,
+        **pick(data_record(body), "activityId"),
+        "note": "Arcane prunes in the background; get_activity with this activityId shows what was removed.",
+    }
+
+
+register_executor(PRUNE_SYSTEM, _run_prune_system)
 
 
 def _volumes_of(containers: list[dict[str, Any]], mode: str) -> list[str]:
@@ -255,7 +277,6 @@ def register(mcp: FastMCP) -> None:
             body["networks"] = {"mode": "unused"}
         if build_cache != "none":
             body["buildCache"] = {"mode": build_cache}
-        endpoint = agent_path(env_id, "system", "prune")
         if not body:
             raise ToolFailure(
                 "Nothing is selected to prune.", hint="Enable at least one of containers, images, volumes, networks, build_cache."
@@ -286,8 +307,8 @@ def register(mcp: FastMCP) -> None:
         return await propose_operation(
             action="prune_system",
             target=target,
-            endpoint=endpoint,
-            body=body,
+            executor=PRUNE_SYSTEM,
+            executor_args={"env_id": env_id, "body": body},
             env_id=env_id,
             warning=f"Destructive: permanently removes unused Docker resources in environment {env_id}: {selected}.{cascade} "
             "Runs in the background; the outcome is in the activity the result names.",

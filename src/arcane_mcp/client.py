@@ -534,7 +534,9 @@ def _candidate_text(candidate: Mapping[str, Any]) -> str:
 STATUS_HINTS: dict[int, str] = {
     400: "Arcane rejected the arguments; correct them as the message says. Retrying unchanged will fail again.",
     401: "Arcane did not accept the API key; ARCANE_API_KEY in the server's environment is wrong or revoked. Retrying will not help.",
-    403: "The API key is not allowed to do this (role or environment access). Retrying will not help.",
+    # Arcane also answers 403 for a file it does not serve and a directory it cannot write (seen on v3.4.2).
+    403: "Arcane refused, for the reason in the message; if it names none, the API key is not allowed to do this "
+    "(role or environment access). Retrying unchanged will not help.",
     404: "No such resource or route in this environment: check the ID or name with the matching list_* tool "
     "(find_project for projects) and check env_id.",
     409: "This conflicts with the resource's current state (already running, in use, name taken); inspect the resource, then decide.",

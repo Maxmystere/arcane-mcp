@@ -389,7 +389,8 @@ async def test_prune_system_confirmed_sends_mode_objects(ops_mcp: Any, httpx_moc
     proposal = await call_tool(ops_mcp, "prune_system", dry_run=False)
     result = await call_tool(ops_mcp, "confirm_operation", token=proposal["confirmation_token"])
 
-    assert result == {"success": True, "data": {"success": True, "activityId": "act-1"}}
+    assert result["started"] is True and result["activityId"] == "act-1" and "background" in result["note"]
+    assert "success" not in result  # Arcane says so before anything is removed
     request = httpx_mock.get_requests()[-1]
     assert (request.method, request.url.path) == ("POST", "/api/agents/0/system/prune")
     assert json.loads(request.content) == {
@@ -447,7 +448,7 @@ async def test_prune_system_in_none_mode_runs_at_once_without_a_preview(mcp: Any
     )
     result = await call_tool(mcp, "prune_system", dry_run=False)
 
-    assert result["data"]["activityId"] == "act-1"
+    assert result["activityId"] == "act-1"
     assert sent(httpx_mock) == [("POST", "/system/prune")]
     assert [(entry["event"], entry["mode"]) for entry in audit_entries()] == [("operation_proposed", "none"), ("operation_result", "none")]
 

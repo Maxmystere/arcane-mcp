@@ -258,7 +258,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def get_project(project: Project, env_id: str = DEFAULT_ENV_ID, reveal_secrets: RevealSecrets = False) -> Any:
-        """Get one Compose project: status, services, compose and .env content. Secret-looking values are redacted."""
+        """Get one Compose project: status, path, tags, counts. Files: get_project_compose; containers: get_project_runtime."""
         ref = await resolve_project(project, env_id)
         result = await api_request("GET", agent_path(env_id, "projects", ref.id))
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project", target=ref.id, env_id=env_id)
@@ -534,7 +534,7 @@ def register(mcp: FastMCP) -> None:
 
     @tool(mcp)
     async def get_project_compose(project: Project, env_id: str = DEFAULT_ENV_ID, reveal_secrets: RevealSecrets = False) -> Any:
-        """Get a project's compose file. Secret-looking values are redacted: use reveal_secrets=true to edit and save it."""
+        """Get a project's compose file, .env file and services. Secrets are redacted: use reveal_secrets=true to edit and save."""
         ref = await resolve_project(project, env_id)
         result = await api_request("GET", agent_path(env_id, "projects", ref.id, "compose"))
         return secret_bearing_result(result, reveal=reveal_secrets, action="get_project_compose", target=ref.id, env_id=env_id)
