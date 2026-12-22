@@ -32,7 +32,8 @@ uv publish                                          # Push to PyPI
 ```
 
 **Note:** ruff and mypy are configured in `pyproject.toml`; the suite runs with `uv run pytest`.
-Tests never touch the network: `pytest-httpx` fails any request that has no registered response.
+Tests never touch the network: `pytest-httpx` fails any request that has no registered response
+(except the opt-in `tests/live/`).
 
 ---
 
@@ -222,6 +223,9 @@ def register(mcp: FastMCP) -> None:
   (`uv run python -m tests.hermes_report` prints the table kept in `NOTES.md`) and their schemas
   together must stay under `MAX_TOTAL_SCHEMA`.
 - `tests/test_acceptance_phase3.py` — the "radarr" scenario on 40 full-size projects.
+- `tests/live/` — the real server against a real, disposable Arcane (local host and remote agent); skipped unless
+  `ARCANE_LIVE_URL` / `ARCANE_LIVE_API_KEY` are set, refuses a Docker host without the engine label
+  `arcane-mcp.live-test=1`. See `tests/live/README.md`.
 - `tests/payloads.py` — full-size example records generated from the spec's response schemas.
 - `tests/conftest.py` — autouse fixtures clear the project-resolution cache and replace
   `workflows.sleep` / `clock` so no test waits. Tool objects are built once per session and added
@@ -277,7 +281,7 @@ def register(mcp: FastMCP) -> None:
   Never shorten or guess a project id; Arcane has no name prefix rule.
   A tool that **changes** a project passes `fresh=True` (the 60 s cache serves reads only); a gated
   tool that sends no GET of its own also passes `verify=True` (a UUID is checked against the project
-  list — never `GET /projects/{id}`, whose answer carries the compose and .env files — so an unknown
+  list — never `GET /projects/{id}`, whose answer may carry the compose and .env files — so an unknown
   one is never proposed). `safety.execute_operation` clears the cache after everything it runs.
 - **`prune_system` previews the cascade**: Arcane removes stopped containers first, so with
   containers selected the image / volume / network counts are minimums and the volumes those

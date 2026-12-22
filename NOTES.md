@@ -2602,6 +2602,38 @@ with a hint to pass the name — it cannot tell. Affects the gated project tools
 `update_project_services`). A by-name call is unchanged. Tests: `tests/test_resolve.py`
 (`test_verify_never_reads_the_project_record`, `test_verify_refuses_an_id_beyond_the_rows_it_can_read`).
 
+## Live tests against Arcane v3.4.2 (first contact with a real server)
+
+`tests/live/`, 21 tests on the local host and the same 21 through a remote agent (`arcane agent:v3.4.2`
+on its own Docker engine). The v3.4.2 spec removes no operation of v3.1.1 (454 -> 525); eight shared
+operations gained optional query parameters. Request bodies were not compared.
+
+Found and fixed:
+
+- `prune_system` passed on Arcane's immediate answer, `success: true` with every `...SpaceReclaimed` at 0,
+  before anything was removed. It now returns `{started, activityId, note}`.
+- The hint for every HTTP 403 blamed the API key. Arcane also answers 403 for a projects directory it
+  cannot write and for `compose.yaml` / `.env` through the workspace route.
+- `get_project` promised services, compose and `.env`; v3.4.2 returns status, path, tags and counts. The
+  files and services are in `get_project_compose`. Both descriptions corrected.
+
+Observed on v3.4.2 (what Arcane checks itself when a project is saved / deployed):
+
+- Refused at save: invalid YAML, `${VAR:?err}` without a value. So a project with an unset required
+  variable cannot be created at all.
+- Saved, then fails at deploy with a clear text: unknown compose key, missing external network, port in use.
+- Deployed without a word: unset plain `${VAR}`, two projects with the same Traefik `Host()` rule,
+  privileged with the Docker socket.
+- `POST /projects/{id}?action=restart&services=a` restarts only that service.
+- A service that exits by itself makes `deploy?action=up` fail ("container ... exited (0)").
+- `ARCANE_ADMIN_STATIC_API_KEY` must start with `arc_`; otherwise only a log warning and 401s.
+
+Not covered live: `trigger_upgrade` (only declined), vulnerability data from a real scan, the HTTP
+transport, Hermes as the client, and every tool the suite does not name.
+
+On Windows five tests fail before and after this step (`test_audit.py` x4, `test_hermes_scenario.py` x1):
+they assume POSIX file modes, `HOME`, symlinks and line endings.
+
 ## Breaking changes for CHANGELOG (running list — Phase 8 writes the entry)
 
 From Phase 2:
@@ -3007,3 +3039,8 @@ From HERMES item 7 (HTTP transport):
   `ARCANE_MCP_HTTP_PORT`, `ARCANE_MCP_HTTP_TOKEN`, `ARCANE_MCP_HTTP_TOKEN_FILE`,
   `ARCANE_MCP_HTTP_ALLOWED_HOSTS`, `ARCANE_API_KEY_FILE`.
 * The startup line on stderr ends in `; transport: ...`.
+
+From the live tests:
+
+* **`prune_system(dry_run=false)`** returns `{started, activityId, note}` instead of Arcane's
+  `{success, data}` envelope: the prune has only started when the call returns.
