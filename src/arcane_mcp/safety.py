@@ -52,7 +52,8 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .audit import REDACTED, get_audit_log, mask_secrets, redact_inline, redact_text, sent_secrets_scope, summarize
-from .budget import fit_to_budget
+from .budget import ENV_VAR as BUDGET_ENV_VAR
+from .budget import fit_to_budget, is_cut
 from .client import (
     DEFAULT_ENV_ID,
     ToolFailure,
@@ -1374,11 +1375,18 @@ def secret_bearing_result(data: Any, *, reveal: bool, action: str, target: str, 
 
 
 def refuse_masked_content(content: str | None, what: str) -> None:
-    """Refuse to write back a file that came from a masked read (it still holds ``[redacted]`` placeholders).
+    """Refuse to write back a file that is not the real text: a masked copy (``[redacted]``) or one the response budget cut.
 
     Without this an agent that reads a compose file, changes one line and
-    saves it would replace every secret in it with the literal placeholder.
+    saves it would replace every secret in it with the literal placeholder,
+    and saving a shortened copy would delete everything that was cut out.
     """
+    if content is not None and is_cut(content):
+        raise ToolFailure(
+            f"The {what} contains a '[N chars truncated]' marker: it is a shortened copy, and saving it would delete the missing part.",
+            hint=f"Nothing was sent. Do not guess the missing part: ask the user to raise {BUDGET_ENV_VAR} (0 = no limit), "
+            "then read the file again; or edit it in Arcane.",
+        )
     if content is not None and REDACTED in content:
         raise ToolFailure(
             f"The {what} contains the placeholder {REDACTED}: it is a masked copy, and saving it would overwrite the real secrets.",

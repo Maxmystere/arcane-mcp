@@ -127,7 +127,8 @@ def register(mcp: FastMCP) -> None:
   - Do not name a result key `key`, `keys`, `token` ... unless it holds one (it would be masked);
     `confirmation_token` is the one exception.
   - `deploy_project` / `update_project` call `refuse_masked_content(compose_content, ...)`: a file
-    that still contains `[redacted]` is a masked copy and is not saved.
+    that still contains `[redacted]` is a masked copy, one with a `[N chars truncated]` marker was cut by
+    the response budget (`budget.is_cut`); neither is saved.
 - **A failed call is an MCP error**, not a result: any exception becomes a `ToolFailure`
   (`fastmcp.exceptions.ToolError` → `isError: true`) whose short text is
   `"<tool> failed: <METHOD> <path> failed: HTTP <status>: <Arcane's text>. Hint: <one line>"`

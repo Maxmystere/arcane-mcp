@@ -13,8 +13,12 @@ import pytest
 
 from arcane_mcp import audit, safety
 from arcane_mcp.audit import REDACTED, mask_secrets
+from arcane_mcp.budget import fit_to_budget
 from arcane_mcp.client import ToolFailure
-from tests.conftest import audit_entries
+from tests.conftest import audit_entries, call_tool_error
+
+#: Valid YAML, although its middle is missing: the marker stands in a comment.
+CUT_COMPOSE = "services:\n  a:\n    image: nginx\n# the...[812 chars truncated]... end\n"
 
 
 @pytest.mark.parametrize(
@@ -165,6 +169,34 @@ def test_a_masked_file_cannot_be_written_back() -> None:
     with pytest.raises(ToolFailure, match="masked copy") as caught:
         safety.refuse_masked_content("services:\n  a:\n    environment:\n      - DB_PASSWORD=[redacted]\n", "compose file")
     assert "reveal_secrets=true" in str(caught.value)
+
+
+def test_a_file_the_budget_cut_cannot_be_written_back() -> None:
+    """Regression: the marker can land in a comment, so a cut compose file may still be valid YAML."""
+    compose = "services:\n  a:\n    image: nginx\n" + "# a comment line\n" * 3000
+    cut = fit_to_budget({"data": {"composeContent": compose, "envContent": "A=1\n" * 1500}})["data"]
+    assert len(cut["composeContent"]) < len(compose)
+    with pytest.raises(ToolFailure, match="shortened copy") as caught:
+        safety.refuse_masked_content(cut["composeContent"], "compose file")
+    assert "ARCANE_MCP_MAX_RESPONSE_CHARS" in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["elicit", "token", "none"])
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("update_project", {"project": "myapp", "compose_content": CUT_COMPOSE}),
+        ("update_project", {"project": "myapp", "env_content": "A=1\nB=...[812 chars truncated]...\nC=3\n"}),
+        ("deploy_project", {"project_name": "myapp", "compose_content": CUT_COMPOSE}),
+    ],
+)
+async def test_the_project_tools_send_nothing_for_a_cut_file(
+    mcp: Any, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, mode: str, tool: str, arguments: dict[str, Any]
+) -> None:
+    monkeypatch.setenv(safety.CONFIRM_ENV_VAR, mode)
+    assert "shortened copy" in await call_tool_error(mcp, tool, **arguments)
+    assert httpx_mock.get_requests() == [] and audit_entries() == []
 
 
 # ── Phase 4 review: what the mask missed ──

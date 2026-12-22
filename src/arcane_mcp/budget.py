@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any, Literal
 
 import mcp.types as mt
@@ -127,6 +128,15 @@ def _largest_fitting(low: int, high: int, fits: Any) -> int:
         else:
             high = mid - 1
     return best
+
+
+#: The marker :func:`_shorten` leaves where text is missing.
+_CUT_MARKER = re.compile(r"\[\d+ chars truncated\]")
+
+
+def is_cut(text: str) -> bool:
+    """Whether ``text`` holds the marker of :func:`_shorten`: a copy with its middle missing."""
+    return _CUT_MARKER.search(text) is not None
 
 
 def _shorten(text: str, keep: int) -> str:
