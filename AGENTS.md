@@ -7,7 +7,8 @@ Go MCP server that lets an AI agent manage Docker Compose projects through the A
 
 1. **Every tool that changes something asks the user first** (`approver.ask`), and is refused when the client cannot
    ask. No setting turns this off. Choices: four at most, no default, no comma in a label (Hermes splits answers at
-   commas).
+   commas). Questions are plain text, since many clients show Markdown as it is written, and at most 1600 characters a
+   part, since Discord cuts at 2000.
 2. **The model never sees a secret.** Results, errors, questions, log lines and the server's own log go through
    `compose.Hide…` or `said()`. A tool never takes a secret either: agents write `CHANGE_ME`, users set the value.
 3. **What the user approves is what happens.** Everything the question depends on goes into `change.bind`, so an

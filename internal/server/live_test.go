@@ -214,7 +214,7 @@ func (l *live) scenarios(host string) {
 	changed := strings.Replace(app, "sleep 3600", "echo version-two; sleep 3600", 1)
 	l.answer = "apply"
 	l.ok("update_project", map[string]any{"project": name, "compose": changed, "env": map[string]any{"TZ": "Europe/Paris"}})
-	if question := l.questions[len(l.questions)-1]; !strings.Contains(question, "- + command:") || !strings.Contains(question, "TZ = Europe/Paris") {
+	if question := l.questions[len(l.questions)-1]; !strings.Contains(question, "\n+     command:") || !strings.Contains(question, "TZ = Europe/Paris") {
 		l.Errorf("the change is not shown: %s", question)
 	}
 	time.Sleep(time.Second)

@@ -257,7 +257,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, err
 	}
-	edit, text, changes := types.ProjectEdit{ExpectedComposeHash: files.ComposeHash}, files.ComposeContent, env.Changes
+	edit, text, diff := types.ProjectEdit{ExpectedComposeHash: files.ComposeHash}, files.ComposeContent, []string(nil)
 	if in.Compose != "" && in.Compose != text {
 		if err := withoutSecrets(in.Compose); err != nil {
 			return nil, err
@@ -266,7 +266,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		if err != nil {
 			shown = compose.HideInText(text)
 		}
-		changes = append(changes, compose.Diff(shown, in.Compose)...)
+		diff = compose.Diff(shown, in.Compose)
 		text, edit.ComposeContent = in.Compose, &in.Compose
 	}
 	if env.Text != files.EnvContent {
@@ -285,7 +285,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		return nil, err
 	}
 
-	c := change{action: "Change project", target: found.Name + " on " + t.hostName(ctx, in.id()), warnings: report.Warnings, details: changes, bind: files.ComposeHash + "\x00" + text + "\x00" + env.Text}
+	c := change{action: "Change project", target: found.Name + " on " + t.hostName(ctx, in.id()), warnings: report.Warnings, details: env.Changes, diff: diff, bind: files.ComposeHash + "\x00" + text + "\x00" + env.Text}
 	if len(report.Waiting) > 0 {
 		c.warnings = append(c.warnings, "It is not applied yet: first set "+strings.Join(report.Waiting, ", ")+" in Arcane.")
 	} else if found.RunningCount > 0 {

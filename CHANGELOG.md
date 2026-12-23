@@ -3,6 +3,12 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.1.0] — 2026-12-23
+
+- **Long questions come in parts**, with "Show more" as another answer, instead of leaving lines out. You can only agree
+  once you have seen every warning. Parts are short enough for Discord, which cut long questions, warnings included.
+- **Changes are easier to read**: they keep their YAML indentation and say where they belong, such as `services > app`.
+
 ## [3.0.1] — 2026-12-23
 
 - The value of a variable marked as secret in Arcane is also hidden in logs and commands, whatever its name.

@@ -12,18 +12,26 @@ for amd64 and arm64.
 - **Compose files are checked first**: missing variables, a Traefik router or host that is already taken, and
   settings that give a container control of the host. You see the findings in the question.
 
-This is what you see before a change (Hermes, Claude Code and other clients draw it their own way):
+This is what you see before a change:
 
 ```text
 Change project linkding on host nas?
-- WARNING: app mounts the Docker socket: full control of the host.
-- .env: TZ = Europe/Paris (was UTC)
-- - image: sissbruecker/linkding:1.41.0
-- + image: sissbruecker/linkding:1.42.0
-- + - /var/run/docker.sock:/var/run/docker.sock
+
+⚠️ app mounts the Docker socket: full control of the host.
+
+• .env: TZ = Europe/Paris (was UTC)
+
+@ services > app
+-     image: sissbruecker/linkding:1.41.0
++     image: sissbruecker/linkding:1.42.0
+
+@ services > app > volumes
++       - /var/run/docker.sock:/var/run/docker.sock
 
   ( ) Save and apply now   ( ) Save only   ( ) No
 ```
+
+A long change comes in parts, with "Show more" as another answer. You can only agree once you have seen every warning.
 
 It needs Arcane 3 (tested with 3.4.2) and a client that supports MCP *elicitation*, which is how a server asks the
 user something. With another client the reading tools work and every change is refused.

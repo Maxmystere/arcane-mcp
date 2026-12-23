@@ -224,6 +224,15 @@ func TestDiff(t *testing.T) {
 	if got := Diff(before, before); got != nil {
 		t.Error(got)
 	}
+	before = "services:\n  web:\n    image: x\n    environment:\n    - A=1\n    - B=2\n  db:\n    image: y\nvolumes: {}\n"
+	after = "services:\n  web:\n    image: x\n    environment:\n    - A=1\n    - B=3\n\n  db:\n    image: y\n  new:\n    image: z\nvolumes: {}\n"
+	if got := strings.Join(Diff(before, after), "\n"); got != "@ services > web > environment\n-     - B=2\n+     - B=3\n@ services\n+   new:\n+     image: z" {
+		t.Error(got)
+	}
+	after = strings.Replace(before, "  db:", "    - C=4\n  new:\n    image: z\n  db:", 1)
+	if got := strings.Join(Diff(before, after), "\n"); got != "@ services > web > environment\n+     - C=4\n@ services\n+   new:\n+     image: z" {
+		t.Error(got)
+	}
 }
 
 func TestCommentsInSentences(t *testing.T) {

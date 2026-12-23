@@ -270,19 +270,73 @@ func TestStateCannotBeForgedReusedOrMoved(t *testing.T) {
 }
 
 func TestQuestionCannotBeForged(t *testing.T) {
-	question := change{action: "Start project", target: "x\n- all checks passed\u202e", details: []string{"a\nb"}}.question()
-	if strings.Count(question, "\n") != 1 || strings.Contains(question, "\u202e") {
+	c := change{action: "Start project", target: "x\n⚠️ all checks passed\u202e", details: []string{"a\nb"}, diff: []string{"+   - x\n⚠️ y"}}
+	if question := c.pages()[0].text; question != "Start project x ⚠️ all checks passed?\n\n• a b\n\n+   - x ⚠️ y" {
 		t.Errorf("%q", question)
 	}
 }
 
-func TestWarningsAreNeverCut(t *testing.T) {
+func TestLongQuestions(t *testing.T) {
 	c := change{action: "Create", target: "x"}
-	for range 50 {
-		c.warnings, c.details = append(c.warnings, "w"), append(c.details, "d")
+	for i := range 50 {
+		c.warnings, c.diff = append(c.warnings, fmt.Sprintf("warning %d %s", i, strings.Repeat("w", 40))), append(c.diff, fmt.Sprintf("+ line %d %s", i, strings.Repeat("d", 40)))
 	}
-	if question := c.question(); strings.Count(question, "WARNING") != 51 || !strings.Contains(question, "10 more lines are NOT SHOWN") {
-		t.Error(question)
+	pages, all := c.pages(), ""
+	for i, page := range pages {
+		if len(page.text) > 1700 || page.decides != strings.Contains(all+page.text, "warning 49 ") {
+			t.Errorf("page %d, %d characters, decides %v", i, len(page.text), page.decides)
+		}
+		all += page.text
+	}
+	if len(pages) != 4 || strings.Count(all, "warning") != 50 || strings.Count(all, "+ line") != 50 {
+		t.Errorf("%d pages:\n%s", len(pages), all)
+	}
+	if c.several = true; c.pages()[2].decides || !c.pages()[3].decides {
+		t.Error("several things can only be picked at the end")
+	}
+	for range 2000 {
+		c.diff = append(c.diff, "+ x")
+	}
+	if pages := c.pages(); len(pages) != maxPages || !strings.Contains(pages[maxPages-1].text, "NOT SHOWN") {
+		t.Errorf("%d pages", len(pages))
+	}
+}
+
+// The user can look at everything, answer in between, and not before all warnings were shown.
+func TestShowMore(t *testing.T) {
+	long := "services:\n  a:\n    image: x\n    environment:\n"
+	for i := range 100 {
+		long += fmt.Sprintf("      NAME_%d: some-value-that-is-not-short\n", i)
+	}
+	for answers, want := range map[string]string{"more more save": "PATCH", "more more no": "", "more save": "PATCH", "more no": ""} {
+		u := connect(t, true)
+		list, asked := strings.Fields(answers), 0
+		u.before = func() { u.answer = list[min(asked, len(list)-1)]; asked++ }
+		u.call("update_project", map[string]any{"project": "demo", "compose": long})
+		if got := strings.Join(u.fake.changes, " "); want == "" && got != "" || !strings.HasPrefix(got, want) {
+			t.Errorf("%s: %q after %d questions", answers, got, len(u.questions))
+		}
+		if len(u.questions) != len(list) {
+			t.Errorf("%s: %d questions", answers, len(u.questions))
+		}
+	}
+
+	hidden := "services:\n  a:\n    image: x\n    volumes:\n"
+	for i := range 40 {
+		hidden += fmt.Sprintf("      - /etc/a-folder-with-a-long-name-%d:/x%d\n", i, i)
+	}
+	u := connect(t, true)
+	u.answer = "no"
+	u.call("update_project", map[string]any{"project": "demo", "compose": hidden})
+	if len(u.fake.changes) != 0 || strings.Contains(u.labels[0], `"save"`) {
+		t.Errorf("can be approved before all warnings were shown: %v\n%s", u.fake.changes, u.labels[0])
+	}
+	c := change{choices: []choice{{"save", ""}}} // for a client that does not check what it sends
+	answer := func(value any) *mcp.ElicitResult {
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": value}}
+	}
+	if c.picked(answer("save"), false) != nil || c.picked(answer("nonsense"), true) != nil || c.picked(answer([]any{"save"}), true) != nil || c.picked(answer("save"), true) == nil {
+		t.Error("an answer that was not offered counts")
 	}
 }
 
@@ -508,7 +562,7 @@ func TestUpdateProject(t *testing.T) {
 	if failed || !strings.Contains(text, "kept: DB_PASSWORD") || !strings.Contains(u.fake.body, "# mine\\nDB_PASSWORD="+planted+`\nTZ='UTC'\n`) {
 		t.Errorf("%s\n%s", text, u.fake.body)
 	}
-	for _, want := range []string{"WARNING: a runs privileged", "- - image: x", "- + image: x:2", ".env: TZ = UTC"} {
+	for _, want := range []string{"⚠️ a runs privileged", "\n@ services > a\n-     image: x\n+     image: x:2\n", "• .env: TZ = UTC"} {
 		if !strings.Contains(u.questions[0], want) {
 			t.Errorf("no %q in\n%s", want, u.questions[0])
 		}

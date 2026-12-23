@@ -2,14 +2,17 @@ package compose
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// Diff lists the lines that differ, "- old" and "+ new".
+// Diff lists the lines that differ, "- old" and "+ new", under a line "@ services > web" that says where they stand.
 func Diff(before, after string) []string {
-	a, b := strings.Split(strings.TrimRight(before, "\n"), "\n"), strings.Split(strings.TrimRight(after, "\n"), "\n")
+	oldFile, newFile := strings.Split(strings.TrimRight(before, "\n"), "\n"), strings.Split(strings.TrimRight(after, "\n"), "\n")
+	a, b := oldFile, newFile
+	oldStart, newStart := 0, 0
 	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
-		a, b = a[1:], b[1:]
+		a, b, oldStart, newStart = a[1:], b[1:], oldStart+1, newStart+1
 	}
 	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
 		a, b = a[:len(a)-1], b[:len(b)-1]
@@ -30,15 +33,52 @@ func Diff(before, after string) []string {
 		}
 	}
 	var lines []string
+	place, apart := "top level", true // apart from the change before
+	add := func(sign, line string, file []string, at int) {
+		if strings.TrimSpace(line) == "" {
+			return
+		}
+		here := parents(file, at)
+		if inside := here == place || !apart && strings.HasPrefix(here, place+" > "); !inside {
+			lines, place = append(lines, "@ "+here), here
+		}
+		lines, apart = append(lines, sign+line), false
+	}
 	for i, j := 0, 0; i < len(a) || j < len(b); {
 		switch {
 		case i < len(a) && j < len(b) && a[i] == b[j]:
-			i, j = i+1, j+1
+			i, j, apart = i+1, j+1, true
 		case j == len(b) || i < len(a) && common[i+1][j] >= common[i][j+1]:
-			lines, i = append(lines, "- "+a[i]), i+1
+			add("- ", a[i], oldFile, oldStart+i)
+			i++
 		default:
-			lines, j = append(lines, "+ "+b[j]), j+1
+			add("+ ", b[j], newFile, newStart+j)
+			j++
 		}
 	}
 	return lines
+}
+
+// parents names the YAML keys a line stands under, such as "services > web > environment".
+func parents(file []string, at int) string {
+	indent := func(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
+	var keys []string
+	level := indent(file[at])
+	if strings.HasPrefix(strings.TrimSpace(file[at]), "- ") {
+		level++ // a list may stand as far left as its key
+	}
+	for i := at - 1; i >= 0 && level > 0; i-- {
+		key := strings.TrimSpace(file[i])
+		if key == "" || key[0] == '#' || indent(file[i]) >= level {
+			continue
+		}
+		if name, _, found := strings.Cut(key, ":"); found && !strings.HasPrefix(key, "- ") {
+			keys, level = append(keys, name), indent(file[i])
+		}
+	}
+	if len(keys) == 0 {
+		return "top level"
+	}
+	slices.Reverse(keys)
+	return strings.Join(keys, " > ")
 }
