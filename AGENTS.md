@@ -63,4 +63,5 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
 
 ## Releases
 
-Set `version` in `main.go` and add an entry to `CHANGELOG.md`.
+Set `version` in `main.go`, add an entry to `CHANGELOG.md`, and push a tag such as `v3.0.1`: `.github/workflows/release.yml`
+tests it, publishes the image to `ghcr.io/maxmystere/arcane-mcp` and creates the release.

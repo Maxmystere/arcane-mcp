@@ -1,7 +1,8 @@
 # arcane-mcp
 
 Lets an AI agent look after Docker Compose projects through [Arcane](https://getarcane.app), on one host or
-several. It is an [MCP](https://modelcontextprotocol.io) server: one 19 MB container next to Arcane.
+several. It is an [MCP](https://modelcontextprotocol.io) server: one 19 MB container next to Arcane,
+for amd64 and arm64.
 
 - **Nothing changes without you.** Every tool that changes something first shows you what will happen, and you
   answer in your client. This cannot be switched off.
@@ -10,6 +11,19 @@ several. It is an [MCP](https://modelcontextprotocol.io) server: one 19 MB conta
   project does not start before you did.
 - **Compose files are checked first**: missing variables, a Traefik router or host that is already taken, and
   settings that give a container control of the host. You see the findings in the question.
+
+This is what you see before a change (Hermes, Claude Code and other clients draw it their own way):
+
+```text
+Change project linkding on host nas?
+- WARNING: app mounts the Docker socket: full control of the host.
+- .env: TZ = Europe/Paris (was UTC)
+- - image: sissbruecker/linkding:1.41.0
+- + image: sissbruecker/linkding:1.42.0
+- + - /var/run/docker.sock:/var/run/docker.sock
+
+  ( ) Save and apply now   ( ) Save only   ( ) No
+```
 
 It needs Arcane 3 (tested with 3.4.2) and a client that supports MCP *elicitation*, which is how a server asks the
 user something. With another client the reading tools work and every change is refused.
@@ -28,15 +42,17 @@ user something. With another client the reading tools work and every change is r
 | System | `system:read` `system:prune` `system:upgrade` |
 | Updates, vulnerabilities | `image-updates:check` `vulnerabilities:list` `vulnerabilities:read` |
 
+Arcane adds `image-updates:list` and `image-updates:read` by itself and then counts 28.
+
 A tool whose permission is missing says which one it needs; the others keep working. For an agent that may only
 look, leave out everything but `list`, `read`, `logs` and `check`.
 
-**2. Run the server.** Clone this repository and add the service to a compose file:
+**2. Run the server.** Add it to a compose file:
 
 ```yaml
 services:
   arcane-mcp:
-    build: ./arcane-mcp # the cloned repository
+    image: ghcr.io/maxmystere/arcane-mcp:3
     environment:
       ARCANE_BASE_URL: http://arcane:3552
       ARCANE_API_KEY_FILE: /run/secrets/arcane_api_key
@@ -120,4 +136,7 @@ docker build -t arcane-mcp .
 ```
 
 `AGENTS.md` describes the code and the live tests. The Python version (2.0.0, 121 tools) is under the tag `v2.0.0`.
-This project began as a fork of [MikeCase/arcane-mcp](https://github.com/MikeCase/arcane-mcp).
+
+## License
+
+[MIT](LICENSE). This project began as a copy of [MikeCase/arcane-mcp](https://github.com/MikeCase/arcane-mcp) by Mike Case.

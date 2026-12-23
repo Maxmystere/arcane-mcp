@@ -6,6 +6,8 @@ versions follow [SemVer](https://semver.org/).
 ## [3.0.1] — 2026-12-23
 
 - The value of a variable marked as secret in Arcane is also hidden in logs and commands, whatever its name.
+- The image is published as `ghcr.io/maxmystere/arcane-mcp`, for amd64 and arm64.
+- A LICENSE file: MIT, as the package said before.
 - `get_project` says that its image updates come from the last `check_image_updates`.
 
 ## [3.0.0] — 2026-12-23
