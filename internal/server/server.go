@@ -32,7 +32,7 @@ func New(client *arcane.Client, version string) *mcp.Server {
 	add(s, read, "list_projects", "List Compose projects with their status, running services and pending image updates.", t.listProjects)
 	add(s, read, "get_project_file", "Read a project's compose file and .env variables, or another file of its folder. Secrets are hidden.", t.getProjectFile)
 	add(s, read, "list_containers", "List containers, running and stopped, with their project, state, image and ports.", t.listContainers)
-	add(s, write, "create_project", "Save a new Compose project, and start it if the user chooses so. The user is asked first.", t.createProject)
+	add(s, write, "create_project", "Save a new Compose project, and start it if the user chooses so. The user is asked first. Passwords, keys and tokens: write ${NAME:?what to set} in the compose file and send CHANGE_ME in env; the user sets the real value in Arcane, no tool can do that.", t.createProject)
 	add(s, write, "start_project", "Start a project (compose up), replacing containers whose configuration changed. The user is asked first.", t.startProject)
 	return s
 }

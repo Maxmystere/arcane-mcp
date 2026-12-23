@@ -228,24 +228,36 @@ func sensitive(folder string) bool {
 // NormalName is the name as compose would write it.
 func NormalName(name string) string { return loader.NormalizeProjectName(name) }
 
+// masked is what a client or this server puts in place of a secret, such as *** in Hermes.
+var masked = regexp.MustCompile(`^["']?(\*{3,}|\[hidden\]|«redacted.*)["']?$`)
+
 var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // WriteEnv renders a .env file. It refuses a secret: those are set by a person, in Arcane.
 func WriteEnv(env map[string]string) (string, error) {
 	names := make([]string, 0, len(env))
+	values := make(map[string]string, len(env))
 	for name, value := range env {
-		if !variableName.MatchString(name) || strings.ContainsAny(value, "\n\r'") {
-			return "", fmt.Errorf("variable %.60q: use a plain name and a value without line breaks or single quotes", name)
+		value = strings.TrimSpace(value)
+		if SecretName(name) && (strings.Contains(value, Placeholder) || masked.MatchString(value)) {
+			value = Placeholder // however the agent decorated or masked it
+		}
+		if !variableName.MatchString(name) {
+			return "", fmt.Errorf("%.60q is not a valid variable name", name)
+		}
+		if strings.ContainsAny(value, "\n\r'") {
+			return "", fmt.Errorf("the value of %.60s may not contain line breaks or single quotes", name)
 		}
 		if SecretName(name) && literal(value) || hideInText(value) != value {
-			return "", fmt.Errorf("%s is a secret: give it the value %s, and the user sets the real one in Arcane", name, Placeholder)
+			return "", fmt.Errorf("%.60s is a secret: send exactly %s as its value (what arrived is something else, %d characters long). The user sets the real one in Arcane; no tool can", name, Placeholder, len(value))
 		}
 		names = append(names, name)
+		values[name] = value
 	}
 	sort.Strings(names)
 	var text strings.Builder
 	for _, name := range names {
-		fmt.Fprintf(&text, "%s='%s'\n", name, env[name])
+		fmt.Fprintf(&text, "%s='%s'\n", name, values[name])
 	}
 	return text.String(), nil
 }

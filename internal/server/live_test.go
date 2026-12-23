@@ -208,6 +208,15 @@ func (l *live) scenarios(host string) {
 		l.Errorf("env: %v", env)
 	}
 
+	// The same as an agent wrote it: list form, a sentence in the reference, a comment, a masked value.
+	name = l.project("e")
+	l.answer = "create"
+	listed := strings.Replace(app, "    init", "    # password: set in Arcane\n    environment:\n      - DB_PASSWORD=${DB_PASSWORD:?Set the admin password in Arcane}\n    init", 1)
+	if out := l.ok("create_project", map[string]any{"name": name, "compose": listed, "env": map[string]any{"DB_PASSWORD": "***"}}); out["to_be_set_by_the_user"] == nil {
+		l.Errorf("placeholder: %v", out)
+	}
+	l.wantError("start_project", map[string]any{"project": name}, "DB_PASSWORD still has to be set")
+
 	// Create and start in one answer; what Arcane does not mention is in the question.
 	name = l.project("c")
 	rule := "Host(`" + name + ".test`)"

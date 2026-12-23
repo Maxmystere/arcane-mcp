@@ -222,6 +222,18 @@ func TestPlaceholder(t *testing.T) {
 	if text, failed := u.call("create_project", args); failed || !strings.Contains(text, "DB_PASSWORD") || len(u.fake.changes) != 1 || strings.Contains(u.labels[0], "Create and start") {
 		t.Errorf("%s %v %v", text, u.fake.changes, u.labels)
 	}
+	masked := map[string]any{"name": "new", "compose": args["compose"], "env": map[string]any{"DB_PASSWORD": "***"}}
+	if text, failed := u.call("create_project", masked); failed || !strings.Contains(text, "to_be_set_by_the_user") {
+		t.Error("a masked value is a placeholder:", text)
+	}
+	if text, failed := u.call("create_project", map[string]any{"name": "new", "compose": "services: {a: {image: x, environment: {DB_PASSWORD: \"[hidden]\"}}}"}); !failed || !strings.Contains(text, "hides a secret") {
+		t.Error(text)
+	}
+	commented := map[string]any{"name": "new", "compose": "services:\n  a:\n    # password: the user sets it in Arcane\n    image: x\n"}
+	if text, failed := u.call("create_project", commented); failed {
+		t.Error("a comment is no secret:", text)
+	}
+	u.questions = u.questions[:1]
 	u.fake.env = "DB_PASSWORD=CHANGE_ME\n"
 	if text, failed := u.call("start_project", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "DB_PASSWORD still has to be set") || len(u.questions) != 1 {
 		t.Error(text)

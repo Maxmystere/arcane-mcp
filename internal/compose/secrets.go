@@ -16,10 +16,16 @@ const (
 	Hidden = "[hidden]"
 	// Placeholder is what an agent writes for a secret; a person replaces it in Arcane.
 	Placeholder = "CHANGE_ME"
+	// InComment is the name HideInYAML gives when only a comment looked like it held a secret.
+	InComment = "a comment"
 )
 
 var (
-	secretWord   = map[string]bool{"pass": true, "pwd": true, "key": true, "auth": true, "dsn": true, "cookie": true, "pat": true}
+	secretWord = map[string]bool{"pass": true, "pwd": true, "key": true, "auth": true, "dsn": true, "cookie": true, "pat": true}
+	// AUTH_URL, TOKEN_TTL or PASSWORD_FILE are about a secret and do not hold one. A login inside a URL is found anyway.
+	aboutSecret = map[string]bool{"file": true, "path": true, "dir": true, "url": true, "uri": true, "host": true, "port": true, "user": true, "username": true,
+		"name": true, "enabled": true, "length": true, "ttl": true, "expiry": true, "expiration": true, "timeout": true, "method": true, "mode": true, "type": true, "algorithm": true}
+	reference    = regexp.MustCompile(`\$\{[^{}]*\}`)
 	secretPart   = regexp.MustCompile(`password|passwd|passphrase|requirepass|secret|token|apikey|credential|privatekey|authorization`)
 	basicAuth    = regexp.MustCompile(`(basicauth|digestauth)\.users$`)
 	onlyVariable = regexp.MustCompile(`^\$(\w+|\{\w+(:?\?[^{}]*)?\})$`)
@@ -49,8 +55,8 @@ func SecretName(name string) bool {
 		}
 		last = r
 	}
-	if len(words) > 1 && words[len(words)-1] == "file" {
-		return false // POSTGRES_PASSWORD_FILE is a path
+	if len(words) > 1 && aboutSecret[words[len(words)-1]] {
+		return false
 	}
 	for _, word := range words {
 		if secretWord[word] {
@@ -89,6 +95,8 @@ func hideInText(text string) string {
 			lines[i] = m[1] + Hidden
 			continue
 		}
+		// "${NAME:?Set the password}" is one word.
+		line = reference.ReplaceAllStringFunc(line, func(match string) string { return strings.ReplaceAll(match, " ", "\x00") })
 		words := strings.Split(line, " ")
 		for w, word := range words {
 			name, value, found := strings.Cut(word, "=")
@@ -98,7 +106,7 @@ func hideInText(text string) string {
 				words[w+1] = Hidden
 			}
 		}
-		lines[i] = strings.Join(words, " ")
+		lines[i] = strings.ReplaceAll(strings.Join(words, " "), "\x00", " ")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -191,7 +199,7 @@ func HideInYAML(text string) (string, []string, error) {
 		return text, nil, err
 	}
 	if len(found) == 0 {
-		found = []string{"a comment"}
+		found = []string{InComment}
 	}
 	return string(after), found, nil
 }

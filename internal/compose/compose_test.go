@@ -12,6 +12,7 @@ func TestSecretName(t *testing.T) {
 		"JWT_SECRET": true, "GITHUB_TOKEN": true, "SENTRY_DSN": true, "--requirepass": true, "AWS_SECRET_ACCESS_KEY": true,
 		"traefik.http.middlewares.auth.basicauth.users": true,
 		"POSTGRES_PASSWORD_FILE":                        false, "KEYCLOAK_URL": false, "PASSIVE": false, "AUTHOR": false, "COMPASS": false, "DOMAIN": false,
+		"AUTH_URL": false, "TOKEN_TTL": false, "PASSWORD_MIN_LENGTH": false, "LD_SUPERUSER_NAME": false, "KEY": true, "NAME": false,
 		"traefik.http.middlewares.auth.forwardauth.address": false, "traefik.http.routers.token.rule": false,
 	} {
 		if SecretName(name) != want {
@@ -159,6 +160,29 @@ func TestSecretsInOtherFiles(t *testing.T) {
 	} {
 		if safe := HideInFile(name, text); strings.Contains(safe, planted) || !strings.Contains(safe, "7878") {
 			t.Errorf("%s: %s", name, safe)
+		}
+	}
+}
+
+// What agents really wrote for a correct file.
+func TestCorrectFilesAreAccepted(t *testing.T) {
+	for _, line := range []string{
+		"environment: [\"LD_SUPERUSER_PASSWORD=${LD_SUPERUSER_PASSWORD:?Set the admin password in Arcane}\"]",
+		"environment: {LD_SUPERUSER_PASSWORD: \"${LD_SUPERUSER_PASSWORD:?Password: set it in Arcane}\"}",
+		"command: app --password ${DB_PASSWORD:?Set the password} --port 80",
+		"env_file: .env",
+	} {
+		text := "services:\n  a:\n    image: x\n    " + line + "\n"
+		if safe, found, err := HideInYAML(text); err != nil || len(found) > 0 || safe != text {
+			t.Errorf("%s: %v %v", line, found, err)
+		}
+	}
+	if safe, _, _ := HideInYAML("services: {a: {environment: [\"DB_PASSWORD=${DB_PASSWORD:-two " + planted + "}\"]}}"); strings.Contains(safe, planted) {
+		t.Errorf("a default value is a secret: %s", safe)
+	}
+	for _, value := range []string{"CHANGE_ME", " CHANGE_ME\n", "'CHANGE_ME'", "\"CHANGE_ME\"", "CHANGE_ME # set in Arcane", "CHANGE_ME_IN_ARCANE", "***", "[hidden]", "«redacted-secret»"} {
+		if text, err := WriteEnv(map[string]string{"DB_PASSWORD": value}); err != nil || text != "DB_PASSWORD='CHANGE_ME'\n" {
+			t.Errorf("%q: %q %v", value, text, err)
 		}
 	}
 }

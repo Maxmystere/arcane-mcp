@@ -194,8 +194,8 @@ func cut(text string) string {
 type createProjectIn struct {
 	host
 	Name    string            `json:"name" jsonschema:"Name of the new project: lowercase letters, digits, - and _."`
-	Compose string            `json:"compose" jsonschema:"The complete compose file (YAML), without any secret in it."`
-	Env     map[string]string `json:"env,omitempty" jsonschema:"Variables for the project's .env file. Give every secret the value CHANGE_ME."`
+	Compose string            `json:"compose" jsonschema:"The complete compose file (YAML), with ${NAME:?what to set} in place of every secret."`
+	Env     map[string]string `json:"env,omitempty" jsonschema:"Variables for the project's .env file. For every secret send exactly CHANGE_ME."`
 }
 
 func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in createProjectIn) (any, error) {
@@ -204,14 +204,18 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 	if _, hidden, err := compose.HideInYAML(in.Compose); err != nil {
 		return nil, fmt.Errorf("the compose file is not valid YAML: %w", err)
-	} else if len(hidden) > 0 {
-		return nil, fmt.Errorf("the compose file contains a secret (%s). Write ${NAME:?what to set} there and put NAME: %s in env", strings.Join(hidden, ", "), compose.Placeholder)
+	} else if len(hidden) > 0 && hidden[0] != compose.InComment {
+		return nil, fmt.Errorf("the compose file contains a secret (%s). Write ${NAME:?what to set} there and send NAME: %s in env. The user sets the real value in Arcane; no tool can", strings.Join(hidden, ", "), compose.Placeholder)
+	}
+	if strings.Contains(in.Compose, compose.Hidden) {
+		return nil, fmt.Errorf("the compose file contains %s: it was copied from an answer that hides a secret. Write ${NAME:?what to set} there and send NAME: %s in env", compose.Hidden, compose.Placeholder)
 	}
 	env, err := compose.WriteEnv(in.Env)
 	if err != nil {
 		return nil, err
 	}
-	report, err := t.check(ctx, in.id(), in.Name, in.Compose, in.Env)
+	saved, _ := compose.Env(env)
+	report, err := t.check(ctx, in.id(), in.Name, in.Compose, saved)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +244,7 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		out.Next = "Ask the user to set these variables in Arcane, then call start_project."
 	}
 	if decision == "start" {
-		if err := t.start(ctx, in.id(), created.ID, in.Env, &out); err != nil {
+		if err := t.start(ctx, in.id(), created.ID, saved, &out); err != nil {
 			return nil, fmt.Errorf("project %s was created but did not start: %w", created.Name, err)
 		}
 	}
