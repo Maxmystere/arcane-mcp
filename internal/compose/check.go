@@ -44,12 +44,9 @@ func Routers(labels map[string]string, owner string) (found []Router) {
 
 // Check loads the file as Arcane will and reports what Arcane does not mention.
 // An error is a file Arcane would refuse too; it carries compose's own words, never a value.
-func Check(ctx context.Context, name, text string, env, globals map[string]string, taken []Router) (Report, error) {
+// files are the compose file and, if there is one, its override file.
+func Check(ctx context.Context, name string, files []string, env, globals map[string]string, taken []Router) (Report, error) {
 	var report Report
-	var raw map[string]any
-	if err := yaml.Unmarshal([]byte(text), &raw); err != nil {
-		return report, fmt.Errorf("the compose file is not valid YAML: %w", err)
-	}
 	known := types.Mapping{}
 	for key, value := range globals {
 		known[key] = value
@@ -60,20 +57,28 @@ func Check(ctx context.Context, name, text string, env, globals map[string]strin
 			report.Waiting = append(report.Waiting, key)
 		}
 	}
-	if strings.Contains(fmt.Sprint(raw), Placeholder) {
-		report.Waiting = append(report.Waiting, "a "+Placeholder+" written in the compose file")
-	}
-	var unset []string
-	for key, variable := range template.ExtractVariables(raw, template.DefaultPattern) {
-		_, set := known[key]
-		if !set && !variable.Required && variable.DefaultValue == "" && variable.PresenceValue == "" && !strings.Contains(text, "${"+key+":-") && !strings.Contains(text, "${"+key+"-") {
-			unset = append(unset, key)
+	sources, included, unset := []types.ConfigFile{}, false, []string{}
+	for i, text := range files {
+		var raw map[string]any
+		if err := yaml.Unmarshal([]byte(text), &raw); err != nil {
+			return report, fmt.Errorf("the compose file is not valid YAML: %w", err)
+		}
+		sources = append(sources, types.ConfigFile{Filename: fmt.Sprintf("compose%d.yaml", i), Content: []byte(text)})
+		included = included || raw["include"] != nil
+		if strings.Contains(fmt.Sprint(raw), Placeholder) {
+			report.Waiting = append(report.Waiting, "a "+Placeholder+" written in the compose file")
+		}
+		for key, variable := range template.ExtractVariables(raw, template.DefaultPattern) {
+			_, set := known[key]
+			if !set && !variable.Required && variable.DefaultValue == "" && variable.PresenceValue == "" && !strings.Contains(text, "${"+key+":-") && !strings.Contains(text, "${"+key+"-") {
+				unset = append(unset, key)
+			}
 		}
 	}
 
 	project, err := loader.LoadWithContext(ctx, types.ConfigDetails{
 		WorkingDir:  own,
-		ConfigFiles: []types.ConfigFile{{Filename: "compose.yaml", Content: []byte(text)}},
+		ConfigFiles: sources,
 		Environment: known,
 	}, func(o *loader.Options) {
 		o.SetProjectName(loader.NormalizeProjectName(name), true)
@@ -84,7 +89,7 @@ func Check(ctx context.Context, name, text string, env, globals map[string]strin
 		return report, fmt.Errorf("the compose file does not load: %s", HideValues(err.Error(), known))
 	}
 
-	if raw["include"] != nil {
+	if included {
 		report.Warnings = append(report.Warnings, "It includes other compose files, which were not checked.")
 	}
 	for _, service := range project.Services {
@@ -107,17 +112,17 @@ func Check(ctx context.Context, name, text string, env, globals map[string]strin
 			}
 		}
 	}
-	sources := map[string]string{}
+	mounts := map[string]string{}
 	for key, volume := range project.Volumes {
-		sources["Volume "+key] = volume.DriverOpts["device"]
+		mounts["Volume "+key] = volume.DriverOpts["device"]
 	}
 	for key, config := range project.Configs {
-		sources["Config "+key] = slashed(config.File)
+		mounts["Config "+key] = slashed(config.File)
 	}
 	for key, secret := range project.Secrets {
-		sources["Secret "+key] = slashed(secret.File)
+		mounts["Secret "+key] = slashed(secret.File)
 	}
-	for key, source := range sources {
+	for key, source := range mounts {
 		if sensitive(source) {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%.60s is %s.", key, onHost(source)))
 		}
@@ -128,6 +133,7 @@ func Check(ctx context.Context, name, text string, env, globals map[string]strin
 	report.Warnings = slices.Compact(report.Warnings)
 	if len(unset) > 0 {
 		sort.Strings(unset)
+		unset = slices.Compact(unset)
 		report.Warnings = append(report.Warnings, "Not set anywhere, so empty: "+strings.Join(unset, ", ")+".")
 	}
 	for _, lines := range [][]string{report.Services, report.Warnings} {
@@ -227,37 +233,3 @@ func sensitive(folder string) bool {
 
 // NormalName is the name as compose would write it.
 func NormalName(name string) string { return loader.NormalizeProjectName(name) }
-
-// masked is what a client or this server puts in place of a secret, such as *** in Hermes.
-var masked = regexp.MustCompile(`^["']?(\*{3,}|\[hidden\]|«redacted.*)["']?$`)
-
-var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
-// WriteEnv renders a .env file. It refuses a secret: those are set by a person, in Arcane.
-func WriteEnv(env map[string]string) (string, error) {
-	names := make([]string, 0, len(env))
-	values := make(map[string]string, len(env))
-	for name, value := range env {
-		value = strings.TrimSpace(value)
-		if SecretName(name) && (strings.Contains(value, Placeholder) || masked.MatchString(value)) {
-			value = Placeholder // however the agent decorated or masked it
-		}
-		if !variableName.MatchString(name) {
-			return "", fmt.Errorf("%.60q is not a valid variable name", name)
-		}
-		if strings.ContainsAny(value, "\n\r'") {
-			return "", fmt.Errorf("the value of %.60s may not contain line breaks or single quotes", name)
-		}
-		if SecretName(name) && literal(value) || hideInText(value) != value {
-			return "", fmt.Errorf("%.60s is a secret: send exactly %s as its value (what arrived is something else, %d characters long). The user sets the real one in Arcane; no tool can", name, Placeholder, len(value))
-		}
-		names = append(names, name)
-		values[name] = value
-	}
-	sort.Strings(names)
-	var text strings.Builder
-	for _, name := range names {
-		fmt.Fprintf(&text, "%s='%s'\n", name, values[name])
-	}
-	return text.String(), nil
-}

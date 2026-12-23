@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,44 +19,135 @@ import (
 
 const planted = "planted-secret-7f3a"
 
-// fakeArcane answers like v3.4.2 and records every request that is not a read.
+// fakeArcane answers like v3.4.2, with a credential in every text, and records every request that is not a read.
 type fakeArcane struct {
+	t       *testing.T
 	mu      sync.Mutex
 	compose string
 	env     string
+	running int
 	changes []string
+	body    string // of the last change
+	answers map[string]string
+}
+
+const leak = "DB_PASSWORD=" + planted + " postgres://me:" + planted + "@db/x"
+
+func newFake(t *testing.T) *fakeArcane {
+	activity := `{"id":"a1","type":"project_deploy","status":"failed","resourceName":"demo","latestMessage":"` + leak + `","error":"` + leak + `","startedAt":"2026-01-02T03:04:05Z","metadata":{"x":"` + leak + `"}}`
+	return &fakeArcane{t: t, compose: "services:\n  a:\n    image: x\n", answers: map[string]string{
+		"agents":    `[{"id":"0","name":"local","status":"online","enabled":true}]`,
+		"agents/0":  `{"id":"0","name":"nas"}`,
+		"variables": `[]`,
+		"agents/0/containers": `[{"id":"c1","names":["/web-1"],"image":"x","imageId":"i1","state":"running","labels":{"com.docker.compose.project":"web","com.docker.compose.service":"w","traefik.http.routers.w.rule":"Host(` + "`taken.test`" + `)","x.password":"` + planted + `"}},
+			{"id":"c2","names":["/old-job"],"state":"exited","labels":{},"mounts":[{"type":"volume","name":"job-data"}]}]`,
+		"agents/0/containers/web-1": `{"id":"c1","name":"/web-1","image":"x","state":{"status":"running","running":true},"labels":{"x.password":"` + planted + `","com.docker.x":"y"},"secretEnvKeys":["PLAIN"],
+			"config":{"cmd":["run","--token","` + planted + `"],"env":["DB_PASSWORD=` + planted + `","PLAIN=` + planted + `","TZ=Europe/Paris","A_URL=redis://:` + planted + `@r"]},
+			"mounts":[{"type":"volume","name":"v1","destination":"/data"}],"networkSettings":{"networks":{"n":{"ipAddress":"10.0.0.2"}}}}`,
+		"agents/0/projects/p1/workspace/file":  `{"content":"user = a\npassword = ` + planted + `\n"}`,
+		"agents/0/projects/p1/runtime":         `{"status":"running","serviceCount":1,"runningCount":1,"runtimeServices":[{"name":"a","image":"x","status":"running","serviceConfig":{"environment":{"P":"` + planted + `"}}}]}`,
+		"agents/0/volumes":                     `[{"name":"v1","labels":{},"containerNames":{"c1":"/web-1"},"inUse":false}]`,
+		"agents/0/volumes/sizes":               `[{"name":"v1","size":2000000,"refCount":0}]`,
+		"agents/0/networks":                    `[{"name":"bridge","isDefault":true},{"name":"old_default","driver":"bridge","ipam":{"config":[{"subnet":"10.1.0.0/16"}]}}]`,
+		"agents/0/images":                      `[{"id":"i2","repoTags":["mine:1"],"repoDigests":[],"size":5}]`,
+		"agents/0/system/df":                   `{"unusedImagesBytes":1500000000,"buildCacheBytes":2000000,"unusedVolumesBytes":3}`,
+		"agents/0/system/upgrade/check":        `!{"canUpgrade":true,"error":false,"message":"` + leak + `"}`,
+		"agents/0/system/upgrade/jobs/current": `{"status":"failed","error":"` + leak + `","createdAt":"2026-01-02T03:04:05Z"}`,
+		"agents/0/version":                     `{"currentVersion":"v3.4.2","newestVersion":"v3.5.0","updateAvailable":true}`,
+		"agents/0/system/docker/info":          `!{"Name":"nas","ServerVersion":"29","NCPU":4,"MemTotal":8000000000,"ContainersRunning":1}`,
+		"agents/0/activities":                  "[" + activity + "]",
+		"agents/0/activities/a1":               `{"activity":` + activity + `,"messages":[{"level":"error","message":"` + leak + `"}]}`,
+		"events/agent/0":                       `[{"title":"` + leak + `","description":"` + leak + `","severity":"error","type":"x","timestamp":"2026-01-02T03:04:05Z"}]`,
+		"agents/0/vulnerabilities/summary":     `{"totalImages":2,"scannedImages":1,"summary":{"critical":1}}`,
+		"agents/0/vulnerabilities/scanner":     `{"available":true,"version":"1"}`,
+		"agents/0/vulnerabilities/all":         `[{"vulnerabilityId":"CVE-1","severity":"CRITICAL","imageName":"x","pkgName":"p","installedVersion":"1","title":"` + leak + `"}]`,
+	}}
 }
 
 func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	project := map[string]any{"id": "p1", "name": "demo", "status": "stopped", "path": "/x", "serviceCount": 1}
-	list := func(items ...any) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": items, "pagination": map[string]any{"totalItems": len(items)}})
-	}
+	inSpec(f.t, r)
+	path := strings.TrimPrefix(r.URL.Path, "/api/")
+	project := map[string]any{"id": "p1", "name": "demo", "status": "stopped", "path": "/x", "serviceCount": 1, "runningCount": f.running}
+	data := func(value any) { _ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": value}) }
 	if r.Method != http.MethodGet {
-		f.changes = append(f.changes, r.Method+" "+r.URL.RequestURI())
+		raw, _ := io.ReadAll(r.Body)
+		f.changes, f.body = append(f.changes, r.Method+" "+strings.TrimPrefix(r.URL.RequestURI(), "/api/")), string(raw)
 	}
-	switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/") {
+	switch r.Method + " " + path {
 	case "GET agents/0/projects":
-		list(project)
-	case "GET agents/0/containers":
-		list(map[string]any{"id": "c1", "names": []string{"/web-1"}, "image": "x", "state": "running",
-			"labels": map[string]string{projectLabel: "web", "traefik.http.routers.w.rule": "Host(`taken.test`)", "x.password": planted}})
-	case "GET variables":
-		list()
+		data([]any{project})
 	case "GET agents/0/projects/p1/compose":
-		project["composeContent"], project["envContent"] = f.compose, f.env
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": project})
-	case "GET agents/0/projects/p1/workspace/file":
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"content": "user = a\npassword = " + planted + "\n"}})
+		project["composeContent"], project["envContent"], project["composeHash"] = f.compose, f.env, "hash"
+		data(project)
+	case "GET agents/0/containers/web-1/logs/download":
+		fmt.Fprintf(w, "1 start\n2 %s\n3 \x1b[31mERROR\x1b[0m broken\n4 end\n", leak)
 	case "POST agents/0/projects":
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": "p2", "name": "new"}})
+		data(map[string]any{"id": "p2", "name": "new"})
 	case "POST agents/0/projects/p1/deploy", "POST agents/0/projects/p2/deploy":
-		fmt.Fprintf(w, `{"activityId":"a1"}`+"\n"+`{"log":"DB_PASSWORD=%s"}`+"\n"+`{"done":true}`+"\n", planted)
+		fmt.Fprintf(w, `{"activityId":"a1"}`+"\n"+`{"log":"%s"}`+"\n"+`{"done":true}`+"\n", leak)
+	case "POST agents/0/projects/p1", "DELETE agents/0/projects/p1", "POST agents/0/system/prune", "POST agents/0/system/upgrade/jobs":
+		data(map[string]any{"activityId": "a1", "message": leak, "status": "queued"})
+	case "PATCH agents/0/projects/p1":
+		data(project)
+	case "POST agents/0/images/updates/check":
+		data(map[string]any{"x:1": map[string]any{"hasUpdate": true, "updateType": "digest"}, "y:1": map[string]any{"error": leak}, "z:1": nil})
+	case "POST agents/0/updater/projects/p1/check":
+		data(map[string]any{"updateInfoByRef": map[string]any{"x:1": map[string]any{"hasUpdate": true, "updateType": "tag", "currentVersion": "1", "latestVersion": "2"}}})
 	default:
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"detail": "no: password=" + planted})
+		answer, known := f.answers[path]
+		if !known || r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"detail": "no: password=" + planted})
+			return
+		}
+		if bare, isBare := strings.CutPrefix(answer, "!"); isBare {
+			fmt.Fprint(w, bare)
+			return
+		}
+		data(json.RawMessage(answer))
+	}
+}
+
+var spec = sync.OnceValue(func() map[string]map[string]struct {
+	Parameters []struct{ Name, In string }
+} {
+	var out struct {
+		Paths map[string]map[string]struct {
+			Parameters []struct{ Name, In string }
+		}
+	}
+	raw, err := os.ReadFile("testdata/arcane-openapi.json")
+	if err != nil || json.Unmarshal(raw, &out) != nil {
+		panic("testdata/arcane-openapi.json cannot be read")
+	}
+	return out.Paths
+})
+
+// inSpec fails for a request Arcane's API description does not have: route, method, query parameters.
+func inSpec(t *testing.T, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api"), "/")
+	for path, methods := range spec() {
+		want := strings.Split(path, "/")
+		if len(want) != len(parts) || slices.ContainsFunc([]int{1, 2, 3, 4, 5, 6, 7}, func(i int) bool {
+			return i < len(want) && want[i] != parts[i] && !strings.HasPrefix(want[i], "{")
+		}) {
+			continue
+		}
+		operation, ok := methods[strings.ToLower(r.Method)]
+		if !ok {
+			continue
+		}
+		for name := range r.URL.Query() {
+			if !slices.ContainsFunc(operation.Parameters, func(p struct{ Name, In string }) bool { return p.In == "query" && p.Name == name }) {
+				t.Errorf("%s %s has no parameter %s", r.Method, path, name)
+			}
+		}
+		return
+	}
+	if !strings.Contains(r.URL.Path, "/agents/other/") {
+		t.Errorf("Arcane has no %s %s", r.Method, r.URL.Path)
 	}
 }
 
@@ -61,7 +155,7 @@ type user struct {
 	t         *testing.T
 	fake      *fakeArcane
 	session   *mcp.ClientSession
-	answer    string
+	answer    any
 	action    string
 	questions []string
 	labels    []string
@@ -69,7 +163,7 @@ type user struct {
 }
 
 func connect(t *testing.T, canAsk bool) *user {
-	fake := &fakeArcane{compose: "services:\n  a:\n    image: x\n"}
+	fake := newFake(t)
 	web := httptest.NewServer(fake)
 	t.Cleanup(web.Close)
 	u := &user{t: t, fake: fake, action: "accept"}
@@ -82,7 +176,11 @@ func connect(t *testing.T, canAsk bool) *user {
 			if u.before != nil {
 				u.before()
 			}
-			return &mcp.ElicitResult{Action: u.action, Content: map[string]any{"decision": u.answer}}, nil
+			answer := u.answer
+			if text, one := answer.(string); one && strings.Contains(string(schema), `"type":"array"`) {
+				answer = []any{text}
+			}
+			return &mcp.ElicitResult{Action: u.action, Content: map[string]any{"decision": answer}}, nil
 		}
 	}
 	a, b := mcp.NewInMemoryTransports()
@@ -270,12 +368,166 @@ func TestHTTPNeedsTheToken(t *testing.T) {
 
 func TestEveryToolTakesAHost(t *testing.T) {
 	listed, err := connect(t, true).session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 5 {
+	if err != nil || len(listed.Tools) != 26 {
 		t.Fatal(err, len(listed.Tools))
 	}
 	for _, tool := range listed.Tools {
-		if schema, _ := json.Marshal(tool.InputSchema); !strings.Contains(string(schema), `"env_id"`) {
+		if schema, _ := json.Marshal(tool.InputSchema); !strings.Contains(string(schema), `"env_id"`) && tool.Name != "list_environments" {
 			t.Errorf("%s has no env_id: %s", tool.Name, schema)
 		}
+	}
+}
+
+// every tool, with arguments that work.
+var calls = map[string]map[string]any{
+	"list_environments": nil, "list_projects": nil, "get_project": {"project": "demo"}, "get_project_file": {"project": "demo"}, "create_project": simple,
+	"update_project": {"project": "demo", "env": map[string]any{"DOMAIN": "x"}}, "start_project": {"project": "demo"}, "stop_project": {"project": "demo"},
+	"restart_project": {"project": "demo", "service": "a"}, "update_project_images": {"project": "demo"}, "remove_project": {"project": "demo"},
+	"list_containers": {"status": "running"}, "inspect_container": {"container": "web-1"}, "get_container_logs": {"container": "web-1"},
+	"check_image_updates": nil, "prune_system": nil, "list_volumes": {"sizes": true, "unused": true}, "list_networks": {"unused": true}, "get_host_info": nil,
+	"list_activities": {"status": "failed"}, "get_activity": {"activity_id": "a1"}, "list_events": {"severity": "error"}, "get_vulnerability_summary": nil,
+	"list_vulnerabilities": {"fix_available": true, "severity": "CRITICAL", "image": "x"}, "check_arcane_upgrade": nil, "upgrade_arcane": nil,
+}
+
+// Reads never change anything or ask. A change does nothing without a question, whatever the answer or the client.
+func TestEveryTool(t *testing.T) {
+	listed, err := connect(t, true).session.ListTools(t.Context(), nil)
+	if err != nil || len(listed.Tools) != len(calls) {
+		t.Fatal(err, len(listed.Tools))
+	}
+	size := 0
+	for _, tool := range listed.Tools {
+		raw, _ := json.Marshal(tool)
+		size += len(raw)
+		reads := tool.Annotations.ReadOnlyHint
+		if reads == strings.Contains(tool.Description, "asked first") && tool.Name != "prune_system" {
+			t.Errorf("%s does not say whether it asks", tool.Name)
+		}
+		for name, prepare := range map[string]func() *user{
+			"says no": func() *user { u := connect(t, true); u.answer = "no"; return u },
+			"closes":  func() *user { u := connect(t, true); u.action = "cancel"; return u },
+			"unasked": func() *user { return connect(t, false) },
+		} {
+			u := prepare()
+			u.fake.env = "DB_PASSWORD=" + planted + "\n"
+			text, failed := u.call(tool.Name, calls[tool.Name])
+			changed := slices.DeleteFunc(u.fake.changes, func(c string) bool { return strings.Contains(c, "/check") })
+			if len(changed) > 0 || failed != (!reads && name == "unasked") || reads == (len(u.questions) > 0) && name != "unasked" {
+				t.Errorf("%s, user %s: failed %v, %d questions, changes %v: %s", tool.Name, name, failed, len(u.questions), changed, text)
+			}
+		}
+	}
+	if size > 22000 {
+		t.Errorf("the tool definitions take %d characters of every conversation", size)
+	}
+}
+
+func TestChanges(t *testing.T) {
+	deploy := "POST agents/0/projects/p1/deploy?action="
+	for _, test := range []struct {
+		tool    string
+		answer  any
+		running int
+		want    []string
+		says    string
+	}{
+		{"start_project", "yes", 0, []string{deploy + "up"}, "started"},
+		{"stop_project", "yes", 1, []string{"POST agents/0/projects/p1?action=down"}, "stopped"},
+		{"restart_project", "yes", 1, []string{"POST agents/0/projects/p1?action=restart&services=a"}, "restarted"},
+		{"update_project", "save", 1, []string{"PATCH agents/0/projects/p1"}, "saved, not applied"},
+		{"update_project", "apply", 1, []string{"PATCH agents/0/projects/p1", deploy + "up"}, "started"},
+		{"update_project_images", "yes", 1, []string{deploy + "pull", deploy + "up"}, "already up to date"},
+		{"update_project_images", "yes", 0, []string{deploy + "pull"}, "still stopped"},
+		{"remove_project", "keep", 0, []string{"DELETE agents/0/projects/p1"}, "are kept"},
+		{"remove_project", "delete", 0, []string{"DELETE agents/0/projects/p1"}, "with its volumes and files"},
+		{"prune_system", []any{"containers"}, 0, []string{"POST agents/0/system/prune"}, "failed"},
+		{"prune_system", []any{"images", "volumes"}, 0, []string{"POST agents/0/system/prune"}, "failed"},
+		{"prune_system", []any{"images", "no"}, 0, nil, "did not approve"},
+		{"upgrade_arcane", "yes", 0, []string{"POST agents/0/system/upgrade/jobs"}, "queued"},
+	} {
+		u := connect(t, true)
+		u.answer, u.fake.running = test.answer, test.running
+		text, failed := u.call(test.tool, calls[test.tool])
+		if failed || !slices.Equal(u.fake.changes, test.want) || !strings.Contains(text, test.says) || len(u.questions) != 1 {
+			t.Errorf("%s %v: %d questions, %v, %s", test.tool, test.answer, len(u.questions), u.fake.changes, text)
+		}
+		for answer, body := range map[string]string{
+			"keep": `{"removeFiles":false,"removeVolumes":false}`, "delete": `{"removeFiles":true,"removeVolumes":true}`, "save": `{"envContent":"DOMAIN='x'\n","expectedComposeHash":"hash","removeOverride":false}`,
+			"[containers]": `{"containers":{"mode":"stopped"},"networks":{"mode":"unused"}}`, "[images volumes]": `{"images":{"mode":"all"},"volumes":{"mode":"all"},"buildCache":{"mode":"unused"}}`,
+		} {
+			if fmt.Sprint(test.answer) == answer && u.fake.body != body {
+				t.Errorf("%s %s sent %s", test.tool, answer, u.fake.body)
+			}
+		}
+	}
+}
+
+func TestPruneQuestion(t *testing.T) {
+	u := connect(t, true)
+	u.answer = []any{"no"}
+	u.call("prune_system", nil)
+	for _, want := range []string{"Clean up host nas?", "Stopped containers (1): old-job", "Unused networks (1): old_default", "1.5 GB (1): mine:1", "cannot be restored: v1", "goes too: job-data", "by hand: mine:1"} {
+		if !strings.Contains(u.questions[0], want) {
+			t.Errorf("no %q in\n%s", want, u.questions[0])
+		}
+	}
+	if strings.Contains(u.questions[0], "bridge") || !strings.Contains(u.labels[0], `"title":"Nothing"`) || !strings.Contains(u.labels[0], `"type":"array"`) {
+		t.Error(u.labels[0], u.questions[0])
+	}
+}
+
+func TestLabelsSuitHermes(t *testing.T) {
+	for tool, args := range calls {
+		u := connect(t, true)
+		u.answer = "no"
+		u.call(tool, args)
+		for _, form := range u.labels {
+			if n := strings.Count(form, `"const"`); n < 2 || n > 4 {
+				t.Errorf("%s offers %d choices: %s", tool, n, form)
+			}
+			for _, part := range strings.Split(form, `"title":"`)[1:] {
+				if label, _, _ := strings.Cut(part, `"`); tool == "prune_system" && strings.Contains(label, ",") {
+					t.Errorf("%s: a comma splits the answer %q", tool, label)
+				}
+			}
+		}
+	}
+}
+
+func TestUpdateProject(t *testing.T) {
+	u := connect(t, true)
+	u.answer, u.fake.running = "save", 1
+	u.fake.env = "# mine\nDB_PASSWORD=" + planted + "\n"
+	text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": "services:\n  a:\n    image: x:2\n    privileged: true\n", "env": map[string]any{"DB_PASSWORD": "CHANGE_ME", "TZ": "UTC"}})
+	if failed || !strings.Contains(text, "kept: DB_PASSWORD") || !strings.Contains(u.fake.body, "# mine\\nDB_PASSWORD="+planted+`\nTZ='UTC'\n`) {
+		t.Errorf("%s\n%s", text, u.fake.body)
+	}
+	for _, want := range []string{"WARNING: a runs privileged", "- - image: x", "- + image: x:2", ".env: TZ = UTC"} {
+		if !strings.Contains(u.questions[0], want) {
+			t.Errorf("no %q in\n%s", want, u.questions[0])
+		}
+	}
+	u.fake.changes = nil
+	if text, failed = u.call("update_project", map[string]any{"project": "demo", "compose": u.fake.compose}); failed || !strings.Contains(text, "nothing to change") || len(u.fake.changes) > 0 {
+		t.Error(text, u.fake.changes)
+	}
+	if text, failed = u.call("update_project", map[string]any{"project": "demo", "compose": "services: {a: {image: x, environment: {P_TOKEN: abc}}}"}); !failed || !strings.Contains(text, "CHANGE_ME") {
+		t.Error(text)
+	}
+	if text, _ = u.call("update_project", map[string]any{"project": "demo", "env": map[string]any{"NEW_KEY": "CHANGE_ME"}}); !strings.Contains(text, "to_be_set_by_the_user") || strings.Contains(u.labels[len(u.labels)-1], "apply") {
+		t.Error("a change with a placeholder must not be applied:", text)
+	}
+}
+
+func TestLogs(t *testing.T) {
+	u := connect(t, true)
+	if text, failed := u.call("get_container_logs", map[string]any{"container": "web-1", "tail": 2}); failed || !strings.Contains(text, `"matching_lines":4`) || !strings.Contains(text, `3 ERROR broken\n4 end`) || strings.Contains(text, "start") {
+		t.Error(text)
+	}
+	if text, failed := u.call("get_container_logs", map[string]any{"container": "web-1", "search": "error"}); failed || !strings.Contains(text, `"matching_lines":1`) || strings.Contains(text, "end") {
+		t.Error(text)
+	}
+	if text, failed := u.call("get_container_logs", map[string]any{"container": "web-1", "search": "absent"}); failed || !strings.Contains(text, `"shown":0`) {
+		t.Error(text)
 	}
 }

@@ -75,7 +75,7 @@ func TestEnv(t *testing.T) {
 
 func check(t *testing.T, text string, env map[string]string, taken ...Router) Report {
 	t.Helper()
-	report, err := Check(t.Context(), "demo", text, env, map[string]string{"GLOBAL": "g"}, taken)
+	report, err := Check(t.Context(), "demo", []string{text}, env, map[string]string{"GLOBAL": "g"}, taken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +118,11 @@ func TestLoadErrors(t *testing.T) {
 		"services: {a: {image: x, not_a_key: 1}}":                               "not_a_key",
 		"services: [": "not valid YAML",
 	} {
-		if _, err := Check(t.Context(), "demo", text, nil, nil, nil); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := Check(t.Context(), "demo", []string{text}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", text, err)
 		}
 	}
-	_, err := Check(t.Context(), "demo", "services: {a: {image: x, ports: ['${DB_PASSWORD}']}}", map[string]string{"DB_PASSWORD": planted}, nil, nil)
+	_, err := Check(t.Context(), "demo", []string{"services: {a: {image: x, ports: ['${DB_PASSWORD}']}}"}, map[string]string{"DB_PASSWORD": planted}, nil, nil)
 	if err == nil || strings.Contains(err.Error(), planted) {
 		t.Errorf("the error must exist and not quote the value: %v", err)
 	}
@@ -184,5 +184,54 @@ func TestCorrectFilesAreAccepted(t *testing.T) {
 		if text, err := WriteEnv(map[string]string{"DB_PASSWORD": value}); err != nil || text != "DB_PASSWORD='CHANGE_ME'\n" {
 			t.Errorf("%q: %q %v", value, text, err)
 		}
+	}
+}
+
+func TestOverrideFileIsChecked(t *testing.T) {
+	report, err := Check(t.Context(), "demo", []string{"services: {a: {image: x}}", "services: {a: {privileged: true, environment: {A: $NOPE}}}"}, nil, nil, nil)
+	if all := strings.Join(report.Warnings, " "); err != nil || !strings.Contains(all, "privileged") || !strings.Contains(all, "NOPE") {
+		t.Error(report, err)
+	}
+}
+
+func TestSetEnv(t *testing.T) {
+	text := "# my settings\nDOMAIN=old.test\nexport DB_PASSWORD=" + planted + " # mine\nURL=http://${DOMAIN}/\nLAST=1"
+	edit, err := SetEnv(text, map[string]string{"DOMAIN": "new.test", "DB_PASSWORD": "CHANGE_ME", "NEW_TOKEN": "CHANGE_ME", "LAST": "1"}, []string{"ABSENT"})
+	want := "# my settings\nDOMAIN='new.test'\nexport DB_PASSWORD=" + planted + " # mine\nURL=http://${DOMAIN}/\nLAST=1\nNEW_TOKEN='CHANGE_ME'\n"
+	if err != nil || edit.Text != want || !slices.Equal(edit.Kept, []string{"DB_PASSWORD"}) || len(edit.Changes) != 2 {
+		t.Errorf("%v %q", err, edit)
+	}
+	edit, err = SetEnv(text, map[string]string{"A": "$x"}, []string{"DB_PASSWORD", "LAST"})
+	if err != nil || edit.Text != "# my settings\nDOMAIN=old.test\nURL=http://${DOMAIN}/\nA='$x'\n" || strings.Contains(strings.Join(edit.Changes, ""), planted) {
+		t.Errorf("%v %q", err, edit)
+	}
+	for name, bad := range map[string]string{"several lines": "KEY=\"a\nb\"\nX=1\n", "twice": "KEY=1\nKEY=2\n"} {
+		if edit, err := SetEnv(bad, nil, []string{"KEY"}); err == nil || edit.Text != bad {
+			t.Errorf("%s: %q must stay as it is: %v", name, edit.Text, err)
+		}
+	}
+	if _, err := SetEnv(text, map[string]string{"DB_PASSWORD": "hunter2"}, nil); err == nil {
+		t.Error("an agent set a password")
+	}
+}
+
+func TestDiff(t *testing.T) {
+	before, after := "a\nb\nc\nd\ne\n", "a\nB\nc\nd\nnew\ne\n"
+	if got := Diff(before, after, 10); !slices.Equal(got, []string{"- b", "+ B", "+ new"}) {
+		t.Error(got)
+	}
+	if got := Diff(before, after, 1); len(got) != 2 || !strings.Contains(got[1], "2 more") {
+		t.Error(got)
+	}
+	if got := Diff(before, before, 1); got != nil {
+		t.Error(got)
+	}
+}
+
+func TestCommentsInSentences(t *testing.T) {
+	text := "# password: ask the user for it\n# DB_PASSWORD=" + planted + "\n# url: postgres://me:" + planted + "@db or so\nservices: {}\n"
+	safe, _, err := HideInYAML(text)
+	if err != nil || !strings.Contains(safe, "ask the user for it") || strings.Contains(safe, planted) {
+		t.Errorf("%v\n%s", err, safe)
 	}
 }

@@ -84,9 +84,8 @@ func refusal(resp *http.Response) error {
 	return fmt.Errorf("Arcane refused (HTTP %d): %s", resp.StatusCode, reason)
 }
 
-func get[T any](ctx context.Context, c *Client, query url.Values, path ...string) (T, error) {
+func read[T any](resp *http.Response, err error) (T, error) {
 	var out T
-	resp, err := c.do(ctx, http.MethodGet, path, query, "", nil)
 	if err != nil {
 		return out, err
 	}
@@ -95,6 +94,49 @@ func get[T any](ctx context.Context, c *Client, query url.Values, path ...string
 		return out, fmt.Errorf("Arcane's answer could not be read: %w", err)
 	}
 	return out, nil
+}
+
+// Get reads a resource Arcane returns as it is.
+func Get[T any](ctx context.Context, c *Client, query url.Values, path ...string) (T, error) {
+	return read[T](c.do(ctx, http.MethodGet, path, query, "", nil))
+}
+
+// Data reads a resource inside Arcane's usual {"data": ...} envelope.
+func Data[T any](ctx context.Context, c *Client, query url.Values, path ...string) (T, error) {
+	out, err := Get[types.ApiResponse[T]](ctx, c, query, path...)
+	return out.Data, err
+}
+
+// Send makes a change and returns the data of Arcane's answer.
+func Send[T any](ctx context.Context, c *Client, method string, query url.Values, body any, path ...string) (T, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		var none T
+		return none, err
+	}
+	out, err := read[types.ApiResponse[T]](c.do(ctx, method, path, query, "application/json", bytes.NewReader(raw)))
+	return out.Data, err
+}
+
+// List reads one page.
+func List[T any](ctx context.Context, c *Client, p Page, path ...string) (types.Paginated[T], error) {
+	return Get[types.Paginated[T]](ctx, c, p.query(), path...)
+}
+
+// All reads every page, up to 2000 items.
+func All[T any](ctx context.Context, c *Client, filter map[string]string, path ...string) ([]T, error) {
+	var items []T
+	for start := 0; start < 2000; start += 100 {
+		page, err := List[T](ctx, c, Page{Start: start, Limit: 100, Filter: filter}, path...)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, page.Data...)
+		if !page.Pagination.HasNextPage {
+			break
+		}
+	}
+	return items, nil
 }
 
 // Page is one page of a filtered list.
@@ -113,17 +155,9 @@ func (p Page) query() url.Values {
 	return q
 }
 
-func (c *Client) Projects(ctx context.Context, env string, p Page) (types.Paginated[types.Project], error) {
-	return get[types.Paginated[types.Project]](ctx, c, p.query(), "agents", env, "projects")
-}
-
-func (c *Client) Containers(ctx context.Context, env string, p Page) (types.Paginated[types.ContainerSummary], error) {
-	return get[types.Paginated[types.ContainerSummary]](ctx, c, p.query(), "agents", env, "containers")
-}
-
 // Project finds one managed project by its exact name.
 func (c *Client) Project(ctx context.Context, env, ref string) (types.Project, error) {
-	page, err := c.Projects(ctx, env, Page{Limit: 100, Filter: map[string]string{"search": ref}})
+	page, err := List[types.Project](ctx, c, Page{Limit: 100, Filter: map[string]string{"search": ref}}, "agents", env, "projects")
 	if err != nil {
 		return types.Project{}, err
 	}
@@ -140,24 +174,11 @@ func (c *Client) Project(ctx context.Context, env, ref string) (types.Project, e
 	return types.Project{}, fmt.Errorf("Arcane manages no project named %.80q on this host; list_projects shows the names", ref)
 }
 
-// Files returns the project with its compose and .env content.
-func (c *Client) Files(ctx context.Context, env, id string) (types.Project, error) {
-	resp, err := get[types.ApiResponse[types.Project]](ctx, c, nil, "agents", env, "projects", id, "compose")
-	return resp.Data, err
-}
-
-// File returns another file of the project's directory. Arcane refuses the compose and .env files here: see Files.
-func (c *Client) File(ctx context.Context, env, id, path string) (string, error) {
-	resp, err := get[types.ApiResponse[types.WorkspaceFileContent]](ctx, c, url.Values{"relativePath": {path}},
-		"agents", env, "projects", id, "workspace", "file")
-	return resp.Data.Content, err
-}
-
 // Globals returns the global variables that reach a host.
 func (c *Client) Globals(ctx context.Context, env string) (map[string]string, error) {
-	resp, err := get[types.ApiResponse[[]types.GlobalVariable]](ctx, c, nil, "variables")
+	variables, err := Data[[]types.GlobalVariable](ctx, c, nil, "variables")
 	values := map[string]string{}
-	for _, v := range resp.Data {
+	for _, v := range variables {
 		if v.AllEnvironments || slices.Contains(v.EnvironmentIDs, env) {
 			values[v.Key] = v.Value
 			if v.IsSecret {
@@ -166,12 +187,6 @@ func (c *Client) Globals(ctx context.Context, env string) (map[string]string, er
 		}
 	}
 	return values, err
-}
-
-// Host returns the display name of an environment.
-func (c *Client) Host(ctx context.Context, env string) (string, error) {
-	resp, err := get[types.ApiResponse[types.Environment]](ctx, c, nil, "agents", env)
-	return resp.Data.Name, err
 }
 
 // Create saves a new project without starting it. Arcane only takes multipart here.
@@ -186,25 +201,26 @@ func (c *Client) Create(ctx context.Context, env string, project types.CreatePro
 	_ = form.WriteField("project", string(spec))
 	_ = form.WriteField("manifest", `{"fileChanges": []}`)
 	_ = form.Close()
-	resp, err := c.do(ctx, http.MethodPost, []string{"agents", env, "projects"}, nil, form.FormDataContentType(), &body)
-	if err != nil {
-		return created.Data, err
-	}
-	defer resp.Body.Close()
-	return created.Data, json.UnmarshalRead(resp.Body, &created)
+	created, err = read[types.ApiResponse[types.CreateProjectResponse]](
+		c.do(ctx, http.MethodPost, []string{"agents", env, "projects"}, nil, form.FormDataContentType(), &body))
+	return created.Data, err
 }
 
-// Deployment is how a compose up ended.
+// Deployment is how a deploy action ended.
 type Deployment struct {
 	ActivityID string
 	Log        []string // the last lines
 }
 
-// Start runs compose up and waits for the end. Arcane streams one JSON object per line and answers 200 even when it fails.
-func (c *Client) Start(ctx context.Context, env, id string) (Deployment, error) {
+// Deploy runs an action (up, pull) and waits for the end. Arcane streams one JSON object per line and answers 200 even when it fails.
+func (c *Client) Deploy(ctx context.Context, env, id, action string, options types.ProjectDeployOptions) (Deployment, error) {
 	var out Deployment
-	resp, err := c.do(ctx, http.MethodPost, []string{"agents", env, "projects", id, "deploy"}, url.Values{"action": {"up"}},
-		"application/json", strings.NewReader("{}"))
+	body, err := json.Marshal(options)
+	if err != nil {
+		return out, err
+	}
+	resp, err := c.do(ctx, http.MethodPost, []string{"agents", env, "projects", id, "deploy"}, url.Values{"action": {action}},
+		"application/json", bytes.NewReader(body))
 	if err != nil {
 		return out, err
 	}
@@ -236,4 +252,43 @@ func (c *Client) Start(ctx context.Context, env, id string) (Deployment, error) 
 		}
 	}
 	return out, errors.New("Arcane's answer ended early: the project may or may not be running, check list_containers")
+}
+
+// Logs returns the newest lines of a container's log that contain search, and how many lines matched.
+// Arcane only offers the whole log as a download, oldest line first.
+func (c *Client) Logs(ctx context.Context, env, container string, tail int, search string) (lines []string, matched int, err error) {
+	resp, err := c.do(ctx, http.MethodGet, []string{"agents", env, "containers", container, "logs", "download"}, nil, "", nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	const longestLine, largestLog = 8 << 10, 200 << 20
+	search = strings.ToLower(search)
+	reader, size := bufio.NewReader(resp.Body), 0
+	var line []byte
+	for {
+		part, more, err := reader.ReadLine()
+		if err == io.EOF {
+			return lines[max(0, len(lines)-tail):], matched, nil
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("the log could not be read to its end: %w", err)
+		}
+		if size += len(part); size > largestLog {
+			return nil, 0, errors.New("the log is larger than 200 MB, too large to read from here; limit it with the logging options in the compose file")
+		}
+		if len(line) < longestLine {
+			line = append(line, part...)
+		}
+		if more {
+			continue
+		}
+		if strings.Contains(strings.ToLower(string(line)), search) {
+			matched++
+			if lines = append(lines, string(line)); len(lines) > 2*tail {
+				lines = append(lines[:0], lines[len(lines)-tail:]...)
+			}
+		}
+		line = line[:0]
+	}
 }

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/compose-spec/compose-go/v2/dotenv"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -179,7 +178,16 @@ func hideInNode(node *yaml.Node, name string) (found []string) {
 
 func hideInComments(node *yaml.Node) {
 	for _, comment := range []*string{&node.HeadComment, &node.LineComment, &node.FootComment} {
-		*comment = hideInText(*comment)
+		lines := strings.Split(*comment, "\n")
+		for i, line := range lines {
+			// "# password: ask the user" is a sentence, "# password: x7f3a" is not.
+			if m := assignment.FindStringSubmatch(line); m != nil && strings.Contains(strings.TrimSpace(m[3]), " ") && !strings.ContainsAny(m[3], `"'`) {
+				lines[i] = m[1] + hideInText(m[3])
+			} else {
+				lines[i] = hideInText(line)
+			}
+		}
+		*comment = strings.Join(lines, "\n")
 	}
 }
 
@@ -212,22 +220,4 @@ func HideInFile(name, text string) string {
 		}
 	}
 	return hideInText(text)
-}
-
-// Env parses a .env file. The error never quotes the file.
-func Env(text string) (map[string]string, bool) {
-	env, err := dotenv.ParseWithLookup(strings.NewReader(text), nil)
-	return env, err == nil
-}
-
-// HideInEnv returns the variables with every secret hidden.
-func HideInEnv(env map[string]string) map[string]string {
-	safe := make(map[string]string, len(env))
-	for name, value := range env {
-		if SecretName(name) && value != "" && value != Placeholder { // even "$x": nothing is a reference any more
-			value = Hidden
-		}
-		safe[name] = hideInText(value)
-	}
-	return safe
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,7 +49,8 @@ type change struct {
 	warnings       []string // never cut
 	details        []string
 	bind           string   // content the answer is only valid for, such as the compose file
-	choices        []choice // without "No", which is always the last one
+	choices        []choice // without "No", which is always the last one; at most 3, and no comma in a label (Hermes)
+	several        bool     // the user may pick more than one
 }
 
 func (c change) question() string {
@@ -86,51 +88,76 @@ type state struct {
 	Expires time.Time
 }
 
-// ask returns the user's choice, or the result the tool must return as it is.
-func (a *approver) ask(req *mcp.CallToolRequest, c change) (string, *mcp.CallToolResult, error) {
+// pause ends a call without a result of its own: the user has to be asked first, or said no.
+type pause struct{ result *mcp.CallToolResult }
+
+func (*pause) Error() string { return "waiting for the user" }
+
+// ask returns what the user picked, or an error the tool must return as it is.
+func (a *approver) ask(req *mcp.CallToolRequest, c change) ([]string, error) {
 	if init := req.Session.InitializeParams(); init == nil || init.Capabilities == nil || init.Capabilities.Elicitation == nil {
-		return "", nil, errors.New("this client cannot ask the user for approval (MCP elicitation), so nothing was changed. Do not look for another way; tell the user")
+		return nil, errors.New("this client cannot ask the user for approval (MCP elicitation), so nothing was changed. Do not look for another way; tell the user")
 	}
 	question := c.question()
 	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s\x00%v", req.Params.Name, req.Params.Arguments, question, c.bind, c.choices))
 	digest := base64.RawURLEncoding.EncodeToString(sum[:])
 
 	if answer, ok := req.Params.InputResponses[questionID].(*mcp.ElicitResult); ok && a.redeem(req.Params.RequestState, digest) {
-		picked := no
-		if value, isText := answer.Content["decision"].(string); isText && answer.Action == "accept" {
-			for _, option := range c.choices {
-				if option.value == value {
-					picked = value
-				}
-			}
-		}
+		picked := c.picked(answer)
 		slog.Info("approval", "tool", req.Params.Name, "target", c.target, "action", answer.Action, "decision", picked)
-		if picked == no {
-			return "", &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
-				Text: "The user did not approve this; nothing was changed. Do not try again unless they ask.",
-			}}}, nil
+		if len(picked) > 0 {
+			return picked, nil
 		}
-		return picked, nil, nil
+		return nil, &pause{&mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
+			Text: "The user did not approve this; nothing was changed. Do not try again unless they ask.",
+		}}}}
 	}
 
+	refusal := "No"
+	if c.several {
+		refusal = "Nothing"
+	}
 	var options []*jsonschema.Schema
-	for _, option := range append(c.choices, choice{no, "No"}) {
+	for _, option := range append(slices.Clone(c.choices), choice{no, refusal}) {
 		value := any(option.value)
 		options = append(options, &jsonschema.Schema{Const: &value, Title: option.label})
 	}
-	return "", &mcp.CallToolResult{
+	// Never a default: some clients count a skipped question with a default as accepted.
+	decision := &jsonschema.Schema{Type: "string", Title: "Decision", OneOf: options}
+	if c.several {
+		one := 1
+		decision = &jsonschema.Schema{Type: "array", Title: "Decision", MinItems: &one, Items: &jsonschema.Schema{AnyOf: options}}
+	}
+	return nil, &pause{&mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{questionID: &mcp.ElicitParams{
 			Mode:    "form",
 			Message: question,
-			// Never a default: some clients count a skipped question with a default as accepted.
 			RequestedSchema: &jsonschema.Schema{
 				Type:       "object",
-				Properties: map[string]*jsonschema.Schema{"decision": {Type: "string", Title: "Decision", OneOf: options}},
+				Properties: map[string]*jsonschema.Schema{"decision": decision},
 				Required:   []string{"decision"},
 			},
 		}},
 		RequestState: a.issue(digest),
-	}, nil
+	}}
+}
+
+// picked returns the choices the user accepted: none after "No", a dismissed form or an unknown value.
+func (c change) picked(answer *mcp.ElicitResult) (picked []string) {
+	if answer.Action != "accept" {
+		return nil
+	}
+	values, _ := answer.Content["decision"].([]any)
+	if !c.several {
+		values = []any{answer.Content["decision"]}
+	}
+	for _, value := range values {
+		if value == no || !slices.ContainsFunc(c.choices, func(option choice) bool { return option.value == value }) {
+			return nil
+		}
+		picked = append(picked, value.(string))
+	}
+	return picked
 }
 
 func (a *approver) sign(payload string) string {

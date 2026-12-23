@@ -21,7 +21,7 @@ type live struct {
 	*testing.T
 	session   *mcp.ClientSession
 	env       string
-	answer    string
+	answer    any
 	questions []string
 }
 
@@ -119,9 +119,10 @@ const app = `services:
     volumes: ["./conf:/conf"]
 `
 
-func TestLive(t *testing.T) {
-	url := os.Getenv("ARCANE_LIVE_MCP_URL")
-	if url == "" {
+// liveHosts returns the IDs and names of the connected hosts, after checking that they are test hosts.
+func liveHosts(t *testing.T) map[string]string {
+	t.Helper()
+	if os.Getenv("ARCANE_LIVE_MCP_URL") == "" {
 		t.Skip("needs ARCANE_LIVE_MCP_URL, ARCANE_LIVE_MCP_TOKEN, ARCANE_LIVE_URL and ARCANE_LIVE_API_KEY")
 	}
 	hosts := map[string]string{}
@@ -136,28 +137,37 @@ func TestLive(t *testing.T) {
 		}
 		hosts[id] = env["name"].(string)
 	}
-	for env, host := range hosts {
+	return hosts
+}
+
+func dial(t *testing.T, env, protocol string) *live {
+	t.Helper()
+	l := &live{T: t, env: env}
+	client := mcp.NewClient(&mcp.Implementation{Name: "live"}, &mcp.ClientOptions{
+		ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			l.questions = append(l.questions, r.Params.Message)
+			return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": l.answer}}, nil
+		},
+	})
+	var err error
+	l.session, err = client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: os.Getenv("ARCANE_LIVE_MCP_URL"), HTTPClient: &http.Client{Transport: bearer(os.Getenv("ARCANE_LIVE_MCP_TOKEN"))},
+	}, &mcp.ClientSessionOptions{ProtocolVersion: protocol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.session.InitializeResult().ProtocolVersion; got != protocol {
+		t.Fatalf("negotiated %s", got)
+	}
+	return l
+}
+
+func TestLive(t *testing.T) {
+	for env, host := range liveHosts(t) {
 		for _, protocol := range []string{"2025-11-25", "2026-07-28"} {
 			t.Run(host+"/"+protocol, func(t *testing.T) {
 				t.Parallel()
-				l := &live{T: t, env: env}
-				client := mcp.NewClient(&mcp.Implementation{Name: "live"}, &mcp.ClientOptions{
-					ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-						l.questions = append(l.questions, r.Params.Message)
-						return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": l.answer}}, nil
-					},
-				})
-				var err error
-				l.session, err = client.Connect(t.Context(), &mcp.StreamableClientTransport{
-					Endpoint: url, HTTPClient: &http.Client{Transport: bearer(os.Getenv("ARCANE_LIVE_MCP_TOKEN"))},
-				}, &mcp.ClientSessionOptions{ProtocolVersion: protocol})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got := l.session.InitializeResult().ProtocolVersion; got != protocol {
-					t.Fatalf("negotiated %s", got)
-				}
-				l.scenarios(host)
+				dial(t, env, protocol).scenarios(host)
 			})
 		}
 	}
@@ -194,6 +204,47 @@ func (l *live) scenarios(host string) {
 		l.Errorf("file: %v", file)
 	}
 
+	// Look at it, restart, stop, change, start.
+	if p := l.ok("get_project", map[string]any{"project": name}); p["status"] != "running" || p["services"].([]any)[0].(map[string]any)["container"] != name+"-app-1" {
+		l.Errorf("project: %v", p)
+	}
+	l.answer = "yes"
+	l.ok("restart_project", map[string]any{"project": name, "service": "app"})
+	l.wantError("restart_project", map[string]any{"project": name, "service": "nope"}, "nope")
+	changed := strings.Replace(app, "sleep 3600", "echo version-two; sleep 3600", 1)
+	l.answer = "apply"
+	l.ok("update_project", map[string]any{"project": name, "compose": changed, "env": map[string]any{"TZ": "Europe/Paris"}})
+	if question := l.questions[len(l.questions)-1]; !strings.Contains(question, "- + command:") || !strings.Contains(question, "TZ = Europe/Paris") {
+		l.Errorf("the change is not shown: %s", question)
+	}
+	time.Sleep(time.Second)
+	if log := l.ok("get_container_logs", map[string]any{"container": name + "-app-1", "search": "VERSION"}); log["shown"] != 1.0 || !strings.Contains(log["log"].(string), "version-two") {
+		l.Errorf("log: %v", log)
+	}
+	if c := l.ok("inspect_container", map[string]any{"container": name + "-app-1"}); c["state"] != "running" || len(c["mounts"].([]any)) != 1 {
+		l.Errorf("container: %v", c)
+	}
+	l.answer = "yes"
+	l.ok("stop_project", map[string]any{"project": name})
+	if n := l.total("list_containers", map[string]any{"project": name}); n != 0 {
+		l.Errorf("%d containers after the stop", n)
+	}
+
+	// Remove: the volume stays or goes as the user says.
+	for answer, volumes := range map[string]int{"keep": 1, "delete": 0} {
+		gone := l.project(answer)
+		l.answer = "start"
+		l.ok("create_project", map[string]any{"name": gone, "compose": "services: {a: {image: 'busybox:1.36', init: true, command: sleep 3600, volumes: ['data:/data']}}\nvolumes: {data: {}}\n"})
+		l.answer = answer
+		l.ok("remove_project", map[string]any{"project": gone})
+		if n := l.total("list_volumes", map[string]any{"search": gone}); n != volumes || l.id(gone) != "" {
+			l.Errorf("%s: %d volumes", answer, n)
+		}
+		if answer == "keep" {
+			arcaneAPI(l.T, "DELETE", "agents/"+l.env+"/volumes/"+gone+"_data", nil)
+		}
+	}
+
 	// A secret: placeholder, refused start, the user sets it, start.
 	name = l.project("b")
 	l.answer = "create"
@@ -202,8 +253,15 @@ func (l *live) scenarios(host string) {
 	l.ok("create_project", map[string]any{"name": name, "compose": secret, "env": map[string]any{"DB_PASSWORD": "CHANGE_ME"}})
 	l.wantError("start_project", map[string]any{"project": name}, "DB_PASSWORD still has to be set")
 	arcaneAPI(l.T, "PATCH", "agents/"+l.env+"/projects/"+l.id(name), map[string]any{"envContent": "DB_PASSWORD=" + planted + "\n"})
+	l.answer = "save"
+	if out := l.ok("update_project", map[string]any{"project": name, "env": map[string]any{"DB_PASSWORD": "CHANGE_ME", "OTHER": "1"}}); out["notes"] == nil {
+		l.Errorf("the user's password must stay: %v", out)
+	}
 	l.answer = "yes"
 	l.ok("start_project", map[string]any{"project": name})
+	if c := l.ok("inspect_container", map[string]any{"container": name + "-app-1"}); c["env"].(map[string]any)["DB_PASSWORD"] != "[hidden]" {
+		l.Errorf("container: %v", c)
+	}
 	if env := l.ok("get_project_file", map[string]any{"project": name})["env"].(map[string]any); env["DB_PASSWORD"] != "[hidden]" {
 		l.Errorf("env: %v", env)
 	}
@@ -236,4 +294,86 @@ func (l *live) scenarios(host string) {
 	name = l.project("d")
 	l.answer = "start"
 	l.wantError("create_project", map[string]any{"name": name, "compose": app + "    networks: [nope]\nnetworks: {nope: {external: true}}\n"}, "could not be found")
+
+	// Why it failed is in the activities.
+	failed := l.ok("list_activities", map[string]any{"search": name, "status": "failed"})["items"].([]any)
+	if len(failed) != 1 {
+		l.Fatalf("activities: %v", failed)
+	}
+	if a := l.ok("get_activity", map[string]any{"activity_id": failed[0].(map[string]any)["activity_id"]}); !strings.Contains(fmt.Sprint(a), "could not be found") {
+		l.Errorf("activity: %v", a)
+	}
+	if n := l.total("list_events", map[string]any{"search": name}); n < 1 {
+		l.Error("no event")
+	}
+}
+
+// What concerns a whole host.
+func TestLiveHosts(t *testing.T) {
+	for env, host := range liveHosts(t) {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			l := dial(t, env, "2026-07-28")
+			at := "agents/" + env + "/"
+			if info := l.ok("get_host_info", nil); info["cpus"].(float64) < 1 || info["docker"] == "" {
+				t.Errorf("host: %v", info)
+			}
+			l.ok("list_networks", map[string]any{"search": "bridge"})
+			if up := l.ok("check_arcane_upgrade", nil); up["current_version"] != "v3.4.2" {
+				t.Errorf("version: %v", up)
+			}
+			if raw, err := l.session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_environments"}); err != nil || !strings.Contains(raw.Content[0].(*mcp.TextContent).Text, `"env_id":"`+env+`"`) {
+				t.Error(err, raw)
+			}
+
+			// An outdated image: a build of ours has the name of a public one, until the update downloads that.
+			const tag = "alpine:3.20"
+			for _, image := range arcaneAPI(t, "GET", at+"images?search=alpine", nil)["data"].([]any) {
+				if image := image.(map[string]any); strings.Contains(fmt.Sprint(image["repoTags"]), tag) {
+					arcaneAPI(t, "DELETE", at+"images/"+image["id"].(string)+"?force=true", nil)
+				}
+			}
+			name := l.project("old")
+			l.answer = "start"
+			l.ok("create_project", map[string]any{"name": name, "compose": "services:\n  a:\n    image: " + tag + "\n    init: true\n    command: sleep 3600\n    build: {dockerfile_inline: 'FROM busybox:1.36'}\n"})
+			l.answer = "apply"
+			l.ok("update_project", map[string]any{"project": name, "compose": "services: {a: {image: '" + tag + "', init: true, command: sleep 3600}}\n"})
+			l.answer = "yes"
+			if out := l.ok("update_project_images", map[string]any{"project": name}); out["done"] != "updated" || !strings.Contains(fmt.Sprint(out["notes"]), "New image: a") {
+				t.Errorf("update: %v", out)
+			}
+			if out := l.ok("update_project_images", map[string]any{"project": name}); !strings.Contains(fmt.Sprint(out["done"]), "already up to date") {
+				t.Errorf("second update: %v", out)
+			}
+			if out := l.ok("check_image_updates", map[string]any{"project": name}); out["checked_images"] != 1.0 {
+				t.Errorf("check: %v", out)
+			}
+		})
+	}
+}
+
+// Removes what is unused, so only on hosts other than the one Arcane runs on.
+func TestLivePrune(t *testing.T) {
+	for env, host := range liveHosts(t) {
+		if env == "0" {
+			continue
+		}
+		t.Run(host, func(t *testing.T) {
+			l := dial(t, env, "2026-07-28")
+			name := l.project("left")
+			l.answer = "start"
+			l.ok("create_project", map[string]any{"name": name, "compose": "services: {a: {image: 'busybox:1.36', init: true, command: sleep 3600, volumes: ['data:/data']}}\nvolumes: {data: {}}\n"})
+			l.answer = "yes"
+			l.ok("stop_project", map[string]any{"project": name})
+			l.answer = []any{"no"}
+			l.call("prune_system", nil)
+			if question := l.questions[len(l.questions)-1]; !strings.Contains(question, name+"_data") || l.total("list_volumes", map[string]any{"search": name}) != 1 {
+				t.Errorf("question: %s", question)
+			}
+			l.answer = []any{"volumes"}
+			if out := l.ok("prune_system", nil); !strings.Contains(fmt.Sprint(out["result"]), "status:success") || l.total("list_volumes", map[string]any{"search": name}) != 0 {
+				t.Errorf("prune: %v", out)
+			}
+		})
+	}
 }
