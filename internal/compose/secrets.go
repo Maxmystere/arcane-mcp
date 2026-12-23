@@ -20,7 +20,7 @@ const (
 	Hidden = "[hidden]"
 	// Placeholder is what an agent writes for a secret; a person replaces it in Arcane.
 	Placeholder = "CHANGE_ME"
-	// InComment is the name HideInYAML gives when only a comment looked like it held a secret.
+	// InComment is the name HideInYAML gives when only a comment looks like it holds a secret.
 	InComment = "a comment"
 )
 
@@ -35,6 +35,7 @@ var (
 	basicAuth    = regexp.MustCompile(`(basicauth|digestauth)\.users$`)
 
 	reference = regexp.MustCompile(`\$\{[^{}]*\}`)
+	fallback  = regexp.MustCompile(`(\$\{(\w+):?-)([^{}]+)\}`)
 	variable  = regexp.MustCompile(`\$\$?(\w+|\{\w+(:?\?[^{}]*)?\})`) // without a default value, which would be a secret itself
 	scheme    = regexp.MustCompile(`^(?i)(bearer|basic|digest|token)\s+`)
 
@@ -55,6 +56,9 @@ var (
 	command = regexp.MustCompile(`((?:mysql|mariadb)\S*\s(?:.*\s)?-p|curl\s(?:.*\s)?(?:-u|--user)[\s=]*["']?[^\s:]+:)([^\s"']+)`)
 	hookURL = regexp.MustCompile(`(https://(?:(?:\w+\.)?discord(?:app)?\.com/api/webhooks/[^\s"'/]+/|hooks\.slack\.com/\w+/[^\s"'/]+/[^\s"'/]+/|api\.telegram\.org/bot))([^\s"'/]+)`)
 )
+
+// placeholder finds CHANGE_ME in any case and in "CHANGE_ME_IN_ARCANE", but not in "EXCHANGE_METHOD".
+var placeholder = regexp.MustCompile(`(?i)(?:^|[^a-z])` + Placeholder + `(?:[^a-z]|$)`)
 
 func words(list string) map[string]bool {
 	set := map[string]bool{}
@@ -110,9 +114,16 @@ func harmless(value string) bool {
 	return false
 }
 
-// hideInText hides secrets in one string of a file: URL logins, NAME=value, --flag value, name: value, private keys.
+// hideInText hides secrets in one string of a file: URL logins, NAME=value, --flag value, name: value, private keys,
+// and what stands in for a secret that is not set, as in ${DB_PASSWORD:-value}.
 func hideInText(text string) string {
-	lines := strings.Split(pemBlock.ReplaceAllString(text, Hidden), "\n")
+	text = fallback.ReplaceAllStringFunc(pemBlock.ReplaceAllString(text, Hidden), func(match string) string {
+		if m := fallback.FindStringSubmatch(match); SecretName(m[2]) && literal(m[3]) {
+			return m[1] + Hidden + "}"
+		}
+		return match
+	})
+	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		// "${NAME:?Set the password: ...}" is one word and not a text to search.
 		var references []string
@@ -171,10 +182,11 @@ func hide(line string, pattern *regexp.Regexp, is func(name, value string) bool)
 }
 
 // hideKnown hides the values of secret variables wherever a text quotes them, the longest first.
-func hideKnown(text string, env map[string]string) string {
+// The marked ones are secret whatever their name.
+func hideKnown(text string, env map[string]string, marked ...string) string {
 	var known []string
 	for name, value := range env {
-		if !SecretName(name) {
+		if !SecretName(name) && !slices.Contains(marked, name) {
 			m := urlLogin.FindStringSubmatch(value)
 			if m == nil || m[3] == "" || urlPort.MatchString(m[3]) {
 				continue
@@ -193,7 +205,9 @@ func hideKnown(text string, env map[string]string) string {
 }
 
 // HideValues hides the values of secret variables and whatever else looks like a secret.
-func HideValues(text string, env map[string]string) string { return hideInText(hideKnown(text, env)) }
+func HideValues(text string, env map[string]string, marked ...string) string {
+	return hideInText(hideKnown(text, env, marked...))
+}
 
 // HideInText hides secrets in a message or a file without a known structure.
 func HideInText(text string) string {
@@ -260,6 +274,35 @@ func hideInComments(node *yaml.Node) {
 	}
 }
 
+// belowSecret starts a value that may go on in the lines below: "password: |", "tokens = [", "- --password".
+var belowSecret = regexp.MustCompile(`^\s*(?:- +)?["']?([\w.-]+)["']?(?:\s*[:=].*|,?\s*)$`)
+
+// hideBelow hides what goes on in the lines below a secret's name. Only a file that cannot be parsed needs it.
+func hideBelow(text string) string {
+	indent := func(line string) int { return len(line) - len(strings.TrimLeft(line, " \t")) }
+	lines, secret, list, flag := strings.Split(text, "\n"), -1, false, false
+	for i, line := range lines {
+		bare := strings.TrimSpace(line)
+		if bare == "" {
+			continue
+		}
+		item := strings.HasPrefix(bare, "- ")
+		if secret >= 0 && (indent(line) > secret || list && item && indent(line) == secret) || flag && literal(strings.TrimPrefix(bare, "- ")) {
+			lines[i], flag = line[:indent(line)]+Hidden, false
+			continue
+		}
+		secret, flag = -1, false
+		if m := belowSecret.FindStringSubmatch(line); m != nil && SecretName(m[1]) {
+			if strings.ContainsAny(bare, ":=") {
+				secret, list = indent(line), !item // a list may stand as far left as its key
+			} else {
+				flag = strings.HasPrefix(m[1], "-")
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // parse reads a file with one YAML document. Compose merges further ones, which nobody here would look at.
 func parse(text string, into any) error {
 	file := yaml.NewDecoder(strings.NewReader(text))
@@ -293,6 +336,26 @@ func HideInYAML(text string) (string, []string, error) {
 	return string(after), found, nil
 }
 
+// hideInDocuments is HideInYAML for a file that may hold several documents.
+func hideInDocuments(text string) (string, error) {
+	var all []string
+	for file := yaml.NewDecoder(strings.NewReader(text)); ; {
+		var doc yaml.Node
+		if err := file.Decode(&doc); err == io.EOF {
+			break
+		} else if err != nil {
+			return "", err
+		}
+		hideInNode(&doc, "")
+		safe, err := yaml.Marshal(&doc)
+		if err != nil {
+			return "", err
+		}
+		all = append(all, string(safe))
+	}
+	return strings.Join(all, "---\n"), nil
+}
+
 // HideInFile hides secrets in a file of a project directory; what cannot be parsed is treated as plain text.
 func HideInFile(name, text string) string {
 	for _, part := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
@@ -315,6 +378,9 @@ func HideInFile(name, text string) string {
 		if safe, _, err := HideInYAML(text); err == nil {
 			return safe
 		}
+		if safe, err := hideInDocuments(text); err == nil {
+			return safe
+		}
 	}
-	return HideInText(text)
+	return HideInText(hideBelow(text))
 }

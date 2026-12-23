@@ -57,6 +57,11 @@ func listed[In, Out any](found types.Paginated[In], err error, short func(In) Ou
 	return out, nil
 }
 
+// on names a project and its host in a question.
+func (t *tools) on(ctx context.Context, project, env string) string {
+	return project + " on " + t.hostName(ctx, env)
+}
+
 func (t *tools) hostName(ctx context.Context, env string) string {
 	if found, err := arcane.Data[types.Environment](ctx, t.arcane, nil, "agents", env); err == nil && found.Name != "" {
 		return "host " + found.Name
@@ -69,18 +74,35 @@ func said(text string, limit int) string { return oneLine(compose.HideInText(tex
 
 // about returns said for texts about a project, which may quote any value of its .env file.
 func (t *tools) about(ctx context.Context, env string) func(project, text string, limit int) string {
-	seen := map[string]map[string]string{}
+	seen := map[string]func(string) string{}
 	return func(project, text string, limit int) string {
-		variables, known := seen[project]
-		if !known && project != "" && text != "" {
+		if project == "" || text == "" {
+			return said(text, limit)
+		}
+		if seen[project] == nil {
+			var variables map[string]string
 			if found, err := t.arcane.Project(ctx, env, project); err == nil {
 				if files, err := t.files(ctx, env, found.ID); err == nil {
 					variables, _ = compose.Env(files.EnvContent)
 				}
 			}
-			seen[project] = variables
+			seen[project] = t.hiding(ctx, env, variables)
 		}
-		return said(compose.HideValues(text, variables), limit)
+		return said(seen[project](text), limit)
+	}
+}
+
+// hiding returns what hides the secrets of a project's variables and of the host's global ones, as far as they can be read.
+func (t *tools) hiding(ctx context.Context, env string, variables map[string]string) func(string) string {
+	globals, _ := t.arcane.Globals(ctx, env)
+	known, marked := map[string]string{}, []string{}
+	for _, v := range globals {
+		if known[v.Key] = v.Value; v.IsSecret {
+			marked = append(marked, v.Key)
+		}
+	}
+	return func(text string) string {
+		return compose.HideValues(compose.HideValues(text, variables), known, marked...)
 	}
 }
 

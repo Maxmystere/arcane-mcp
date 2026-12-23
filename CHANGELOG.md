@@ -5,6 +5,25 @@ versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A project never starts with `CHANGE_ME` as a password**, not even when the API key may not read global variables, and
+  also when it is written in lower case. Before, a failed check let it start.
+- **An agent can no longer replace a password** by an empty value, `true` or `$something`, nor save one as a default value
+  (`${DB_PASSWORD:-value}`) or in a comment.
+- **More secrets are hidden**: default values in compose files, copies of a secret in a container's labels and other
+  variables, global variables in what Arcane prints, reasons of failed checks, long warnings, and values below their name
+  in files with several YAML documents or that cannot be parsed.
+- **You are asked again** when the override file changed, or when something else would be cleaned up than what was shown.
+  `update_project_images` starts nothing if the project's files changed during the download.
+- A folder below `~` is recognized as a host path.
+
+### Changed
+
+- **`create_project` shows the whole compose file** and the variables, not only images and ports.
+- **Long lines and lists are shown in full.** If a change is too long for eight parts, the first warning says so.
+- An answer counts for 15 minutes instead of 10, as long as the client timeout the README suggests.
+
 ### Removed
 
 - **The check for Traefik routers and hosts that are already taken.** It only helped with one proxy, and that is not the

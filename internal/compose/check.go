@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -17,7 +18,14 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func init() { logrus.SetOutput(io.Discard) } // compose-go logs unset variables; Check reports them
+// home stands for the home folder on the host: compose-go puts that of this server in place of "~".
+const home = "/home/~"
+
+func init() {
+	logrus.SetOutput(io.Discard) // compose-go logs unset variables; Check reports them
+	os.Setenv("HOME", home)
+	os.Setenv("USERPROFILE", "C:"+home) // on Windows, where a path without a drive is a relative one
+}
 
 // Report is what a person should know before the project runs.
 type Report struct {
@@ -37,7 +45,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	}
 	for key, value := range env {
 		known[key] = value
-		if strings.Contains(value, Placeholder) {
+		if placeholder.MatchString(value) {
 			report.Waiting = append(report.Waiting, key)
 		}
 	}
@@ -49,7 +57,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 		}
 		sources = append(sources, types.ConfigFile{Filename: fmt.Sprintf("compose%d.yaml", i), Content: []byte(text)})
 		included = included || raw["include"] != nil
-		if strings.Contains(fmt.Sprint(raw), Placeholder) {
+		if placeholder.MatchString(fmt.Sprint(raw)) {
 			report.Waiting = append(report.Waiting, "a "+Placeholder+" written in the compose file")
 		}
 		for key, variable := range template.ExtractVariables(raw, template.DefaultPattern) {
@@ -73,6 +81,9 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 		return report, fmt.Errorf("the compose file does not load: %s", HideValues(err.Error(), known))
 	}
 
+	brief := func(text string, limit int) string { // hidden first: a secret cut in half would not be recognized
+		return fmt.Sprintf("%.*s", limit, hideKnown(text, known))
+	}
 	if included {
 		report.Warnings = append(report.Warnings, "It includes other compose files, which were not checked.")
 	}
@@ -89,14 +100,14 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 		}
 		report.Services = append(report.Services, line)
 		for _, danger := range dangers(service) {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("%.60s %s.", service.Name, danger))
+			report.Warnings = append(report.Warnings, brief(service.Name, 60)+" "+danger+".")
 		}
 	}
 	mounts := map[string]string{}
 	for key, volume := range project.Volumes {
 		mounts["Volume "+key] = volume.DriverOpts["device"]
 		if strings.Contains(volume.DriverOpts["o"], "dir=/") {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("Volume %.60s shows host folders (%.120s).", key, volume.DriverOpts["o"]))
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Volume %.60s shows host folders (%s).", key, brief(hideInText(volume.DriverOpts["o"]), 120)))
 		}
 	}
 	for key, config := range project.Configs {
@@ -228,6 +239,9 @@ func slashed(file string) string {
 func onHost(source string) string {
 	if source == outside || strings.HasPrefix(source, outside+"/") {
 		return "a path outside the project's folder (../" + path.Base(source) + ")"
+	}
+	if below, ok := strings.CutPrefix(source, home); ok {
+		source = "~" + below
 	}
 	return "the host path " + source
 }

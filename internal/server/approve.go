@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,7 +31,7 @@ type approver struct {
 }
 
 const (
-	approvalTime = 10 * time.Minute
+	approvalTime = 15 * time.Minute // as long as the timeout the README suggests for clients
 	questionID   = "approval"
 	no           = "no"
 	more         = "more"
@@ -62,19 +63,46 @@ type part struct {
 }
 
 const (
-	pageSize = 1600 // of 2000 characters in Discord; the rest is for what the client adds
+	pageSize = 1600 // characters of 2000 in Discord; the rest is for what the client adds
 	maxPages = 8    // clients give up after ten rounds
+	maxLine  = 500  // a longer one goes on in the next line
 )
 
 // pages is plain text: many clients show Markdown as it is written.
 func (c change) pages() []part {
+	pages, complete := c.split()
+	if !complete { // the user has to know before they can answer, not at the end
+		c.warnings = append([]string{"The change is too long: its end is NOT SHOWN. Say no to get it in smaller steps."}, c.warnings...)
+		pages, _ = c.split()
+	}
+	return pages
+}
+
+func (c change) split() (pages []part, complete bool) {
 	var lines []string
+	write := func(prefix, text string) {
+		runes := []rune(oneLine(text, 0))
+		for len(runes) > maxLine {
+			end := maxLine
+			for end > maxLine/2 && runes[end] != ' ' {
+				end--
+			}
+			if end == maxLine/2 { // one long word
+				end = maxLine
+			}
+			lines, runes, prefix = append(lines, prefix+string(runes[:end])), runes[end:], "…"
+			if runes[0] != ' ' {
+				prefix = "… "
+			}
+		}
+		lines = append(lines, prefix+string(runes))
+	}
 	section := func(prefix string, texts []string) {
 		if len(texts) > 0 {
 			lines = append(lines, "")
 		}
 		for _, text := range texts {
-			lines = append(lines, prefix+oneLine(text, 300))
+			write(prefix, text)
 		}
 	}
 	section("⚠️ ", c.warnings)
@@ -86,29 +114,35 @@ func (c change) pages() []part {
 		}
 		body := strings.TrimLeft(line, "+-@ ")
 		sign := line[:min(40, len(line)-len(body))] // with the indentation, which has a meaning in YAML
-		lines = append(lines, sign+oneLine(body, 200))
+		if strings.HasPrefix(line, "@ ") {
+			body = oneLine(body, 200)
+		}
+		write(sign, body)
 	}
 
+	title := oneLine(c.action+" "+c.target, 200) + "?"
+	limit := pageSize - utf8.RuneCountInString(title+"\n(part 1 of 8)\n")
 	parts, size, place := [][]string{nil}, 0, ""
 	for _, line := range lines {
 		if strings.HasPrefix(line, "@ ") {
 			place = line
 		}
-		if size += len(line) + 1; size > pageSize {
-			parts, size = append(parts, nil), len(line)+1
+		long := utf8.RuneCountInString(line) + 1
+		if size += long; size > limit {
+			parts, size = append(parts, nil), long
 			if place != "" && place != line {
 				again := place + " (continued)"
-				parts[len(parts)-1], size = []string{again}, size+len(again)+1
+				parts[len(parts)-1], size = []string{again}, size+utf8.RuneCountInString(again)+1
 			}
 		}
 		parts[len(parts)-1] = append(parts[len(parts)-1], line)
 	}
-	if len(parts) > maxPages {
+	if complete = len(parts) <= maxPages; !complete {
 		missing := len(slices.Concat(parts[maxPages-1:]...))
-		parts = append(parts[:maxPages-1], []string{fmt.Sprintf("⚠️ %d more lines are NOT SHOWN: the change is too long. Say no to get it in smaller steps.", missing)})
+		parts = append(parts[:maxPages-1], []string{fmt.Sprintf("⚠️ %d more lines are NOT SHOWN.", missing)})
 	}
 
-	title, shown, pages := oneLine(c.action+" "+c.target, 200)+"?", 0, []part{}
+	shown := 0
 	for i, some := range parts {
 		shown += len(some)
 		text := title + "\n" + strings.Join(some, "\n")
@@ -117,10 +151,10 @@ func (c change) pages() []part {
 		}
 		pages = append(pages, part{strings.TrimRight(text, "\n"), shown >= warned && (!c.several || i == len(parts)-1)})
 	}
-	return pages
+	return pages, complete
 }
 
-// oneLine keeps text the model wrote from faking lines of the question.
+// oneLine keeps text the model wrote from faking lines of the question. Without a limit it cuts nothing.
 func oneLine(text string, limit int) string {
 	text = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if r < ' ' || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 || r == 0x2028 || r == 0x2029 {
@@ -128,7 +162,7 @@ func oneLine(text string, limit int) string {
 		}
 		return r
 	}, text)), " ")
-	if runes := []rune(text); len(runes) > limit {
+	if runes := []rune(text); limit > 0 && len(runes) > limit {
 		text = string(runes[:limit]) + "..."
 	}
 	return text

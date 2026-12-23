@@ -10,7 +10,7 @@ for amd64 and arm64.
   logs are hidden. For a new password the agent writes `CHANGE_ME`; you set the real value in Arcane, and the
   project does not start before you did.
 - **Compose files are checked first**: missing variables, and settings that give a container
-  control of the host. You see the findings in the question.
+  control of the host. You see the findings in the question, and a new file in full.
 
 This is what you see before a change:
 
@@ -32,6 +32,7 @@ Change project linkding on host nas?
 ```
 
 A long change comes in parts, with "Show more" as another answer. You can only agree once you have seen every warning.
+If a change does not fit in eight parts, the first warning says that its end is not shown.
 
 It needs Arcane 3 (tested with 3.4.2) and a client that supports MCP *elicitation*, which is how a server asks the
 user something. With another client the reading tools work and every change is refused.
@@ -133,8 +134,10 @@ Tools take an `env_id` for the host; without it they use the one Arcane runs on.
 - Secrets are recognised by their name (`DB_PASSWORD`, `API_KEY` …) and by common shapes such as
   `user:password@host` or a private key. A password under a name like `FOO`, or one an application prints alone in
   its log, cannot be recognised.
-- An approval counts for exactly what was shown. If the project changed meanwhile, you are asked again.
-- In `.env` the agent can add, change or remove variables if you agree, but it cannot set or read a password.
+- An approval counts for exactly what was shown, for 15 minutes. If the project changed meanwhile, or you answer later,
+  you are asked again.
+- In `.env` the agent can add, change or remove variables if you agree, but it cannot set or read a password. It may
+  leave a new one empty; the question shows that.
 
 ## Development
 

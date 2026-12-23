@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net"
 	"regexp"
 	"slices"
@@ -147,7 +146,7 @@ func (t *tools) inspectContainer(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	out := containerDetails{
 		Name: strings.TrimPrefix(c.Name, "/"), Image: c.Image, State: c.State.Status, ExitCode: c.State.ExitCode, Started: c.State.StartedAt, Restart: c.HostConfig.RestartPolicy,
-		User: c.Config.User, Root: c.HostConfig.Privileged, Ports: ports(c.Ports), Networks: map[string]string{}, Env: map[string]string{}, Labels: map[string]string{},
+		User: c.Config.User, Root: c.HostConfig.Privileged, Ports: ports(c.Ports), Networks: map[string]string{}, Labels: map[string]string{},
 	}
 	if c.State.Health != nil {
 		out.Health = c.State.Health.Status
@@ -171,15 +170,15 @@ func (t *tools) inspectContainer(ctx context.Context, _ *mcp.CallToolRequest, in
 		}
 		out.Mounts = append(out.Mounts, m.Destination+" <- "+source)
 	}
-	out.Command = said(compose.HideValues(strings.Join(append(c.Config.Entrypoint, c.Config.Cmd...), " "), containerSecrets(c)), 500)
-	maps.Copy(out.Env, containerEnv(c))
+	env := containerEnv(c)
 	for _, name := range c.SecretEnvKeys {
-		out.Env[name] = compose.Hidden
+		env[name] += "" // Arcane may leave out a secret, but the agent should know that it is there
 	}
-	out.Env = compose.HideInEnv(out.Env)
+	out.Command = said(compose.HideValues(strings.Join(append(c.Config.Entrypoint, c.Config.Cmd...), " "), env, c.SecretEnvKeys...), 500)
+	out.Env = compose.HideInEnv(env, c.SecretEnvKeys...)
 	for name, content := range c.Labels {
 		if !strings.HasPrefix(name, "com.docker.") && !strings.HasPrefix(name, "org.opencontainers.") {
-			out.Labels[name] = content
+			out.Labels[name] = compose.HideValues(content, env, c.SecretEnvKeys...) // it may repeat a variable
 		}
 	}
 	out.Labels = compose.HideInEnv(out.Labels)
@@ -191,15 +190,6 @@ func containerEnv(c types.ContainerDetails) map[string]string {
 	for _, variable := range c.Config.Env {
 		name, content, _ := strings.Cut(variable, "=")
 		env[name] = content
-	}
-	return env
-}
-
-// containerSecrets is containerEnv for hiding: what Arcane knows to be secret gets a name that says so.
-func containerSecrets(c types.ContainerDetails) map[string]string {
-	env := containerEnv(c)
-	for _, name := range c.SecretEnvKeys {
-		env[name+"_SECRET"] = env[name]
 	}
 	return env
 }
@@ -219,12 +209,8 @@ type logLines struct {
 
 var terminalCodes = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
-func hideInLog(line string, env map[string]string) string {
-	return compose.HideInText(compose.HideValues(line, env))
-}
-
 // wantedLines picks the lines of a log. The search sees what the agent sees: else it could guess a hidden value piece by piece.
-func wantedLines(search string, env map[string]string) func(string) (string, bool) {
+func wantedLines(search string, hide func(string) string) func(string) (string, bool) {
 	search = strings.ToLower(search)
 	inKey := 0 // lines a private key may still have
 	return func(line string) (string, bool) {
@@ -245,7 +231,7 @@ func wantedLines(search string, env map[string]string) func(string) (string, boo
 		if !strings.Contains(strings.ToLower(line), search) {
 			return "", false
 		}
-		line = hideInLog(line, env)
+		line = hide(line)
 		return line, strings.Contains(strings.ToLower(line), search)
 	}
 }
@@ -258,13 +244,14 @@ func (t *tools) getContainerLogs(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, err
 	}
-	secrets := containerSecrets(c)
-	lines, matching, err := t.arcane.Logs(ctx, in.id(), in.Container, min(in.Tail, 1000), wantedLines(in.Search, secrets))
+	env := containerEnv(c)
+	hide := func(line string) string { return compose.HideInText(compose.HideValues(line, env, c.SecretEnvKeys...)) }
+	lines, matching, err := t.arcane.Logs(ctx, in.id(), in.Container, min(in.Tail, 1000), wantedLines(in.Search, hide))
 	if err != nil {
 		return nil, err
 	}
 	for i, line := range lines {
-		lines[i] = hideInLog(line, secrets)
+		lines[i] = hide(line)
 	}
 	// The newest lines win when it is too long.
 	length, first := 0, len(lines)

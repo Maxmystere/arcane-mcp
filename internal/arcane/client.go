@@ -182,18 +182,11 @@ func (c *Client) Project(ctx context.Context, env, ref string) (types.Project, e
 }
 
 // Globals returns the global variables that reach a host.
-func (c *Client) Globals(ctx context.Context, env string) (map[string]string, error) {
+func (c *Client) Globals(ctx context.Context, env string) ([]types.GlobalVariable, error) {
 	variables, err := Data[[]types.GlobalVariable](ctx, c, nil, "variables")
-	values := map[string]string{}
-	for _, v := range variables {
-		if v.AllEnvironments || slices.Contains(v.EnvironmentIDs, env) {
-			values[v.Key] = v.Value
-			if v.IsSecret {
-				values[v.Key] = "secret"
-			}
-		}
-	}
-	return values, err
+	return slices.DeleteFunc(variables, func(v types.GlobalVariable) bool {
+		return !v.AllEnvironments && !slices.Contains(v.EnvironmentIDs, env)
+	}), err
 }
 
 // Create saves a new project without starting it. Arcane only takes multipart here.

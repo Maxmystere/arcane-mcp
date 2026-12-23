@@ -14,7 +14,7 @@ Go MCP server that lets an AI agent manage Docker Compose projects through the A
 3. **What the user approves is what happens.** Everything the question depends on goes into `change.bind`, so an
    answer counts only while it is unchanged.
 4. **Stay small**: under 4,000 lines without tests. Add a check only for what Arcane or Docker lets pass silently.
-5. Paths are built from separate segments by `internal/arcane`, which escapes them. Never join them by hand.
+5. Paths are built from separate segments by `internal/arcane`, which refuses unusual ones. Never join them by hand.
 
 ## Layout
 
@@ -25,6 +25,7 @@ Go MCP server that lets an AI agent manage Docker Compose projects through the A
 | `internal/compose` | no network: `check.go` (warnings), `secrets.go` (hiding), `env.go` (`.env` edits), `diff.go` |
 | `internal/server/server.go` | the list of tools, the bearer token |
 | `internal/server/approve.go` | the question to the user, for both protocol versions |
+| `internal/server/common.go` | what the tools share: hosts, pages, `said()`, and `hiding()` for what quotes a project's variables |
 | `internal/server/{projects,hosts,maintenance,monitoring}.go` | the tools |
 
 A tool is a method `func(ctx, req, in) (any, error)` and one `add` line in `server.go`. Descriptions are sent to the

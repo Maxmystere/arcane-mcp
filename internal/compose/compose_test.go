@@ -54,6 +54,11 @@ func TestHarmlessTextIsUntouched(t *testing.T) {
 	}
 }
 
+func newEnv(env map[string]string) (string, error) {
+	edit, err := SetEnv("", env, nil)
+	return edit.Text, err
+}
+
 func TestEnv(t *testing.T) {
 	env, ok := Env("DOMAIN=example.org\nDB_PASSWORD='" + planted + "'\nURL=http://me:" + planted + "@h/\nSECRET_KEY=\"a\n" + planted + "\"\nNEW_TOKEN=CHANGE_ME\n")
 	safe := HideInEnv(env)
@@ -65,10 +70,10 @@ func TestEnv(t *testing.T) {
 			t.Errorf("%s shows the secret: %s", name, value)
 		}
 	}
-	if _, err := WriteEnv(map[string]string{"DB_PASSWORD": planted}); err == nil || strings.Contains(err.Error(), planted) {
+	if _, err := newEnv(map[string]string{"DB_PASSWORD": planted}); err == nil || strings.Contains(err.Error(), planted) {
 		t.Errorf("a secret from the model must be refused without quoting it: %v", err)
 	}
-	text, err := WriteEnv(map[string]string{"A": "x $y #z", "DB_PASSWORD": Placeholder})
+	text, err := newEnv(map[string]string{"A": "x $y #z", "DB_PASSWORD": Placeholder})
 	if back, _ := Env(text); err != nil || back["A"] != "x $y #z" || back["DB_PASSWORD"] != Placeholder {
 		t.Errorf("%q does not read back: %v %v", text, back, err)
 	}
@@ -181,7 +186,7 @@ func TestCorrectFilesAreAccepted(t *testing.T) {
 		t.Errorf("a default value is a secret: %s", safe)
 	}
 	for _, value := range []string{"CHANGE_ME", " CHANGE_ME\n", "'CHANGE_ME'", "\"CHANGE_ME\"", "CHANGE_ME # set in Arcane", "CHANGE_ME_IN_ARCANE", "***", "[hidden]", "«redacted-secret»"} {
-		if text, err := WriteEnv(map[string]string{"DB_PASSWORD": value}); err != nil || text != "DB_PASSWORD='CHANGE_ME'\n" {
+		if text, err := newEnv(map[string]string{"DB_PASSWORD": value}); err != nil || text != "DB_PASSWORD='CHANGE_ME'\n" {
 			t.Errorf("%q: %q %v", value, text, err)
 		}
 	}
@@ -337,5 +342,97 @@ func TestMoreWaysToTheHost(t *testing.T) {
 	}
 	if report := check(t, "services: {a: {image: x, build: ., env_file: [.env], volumes: ['/home/me/app:/a', '/srv/x:/b'], network_mode: 'service:b'}, b: {image: y}}", nil); len(report.Warnings) != 0 {
 		t.Error(report.Warnings)
+	}
+}
+
+func TestDefaultValuesAreSecrets(t *testing.T) {
+	for _, line := range []string{"P: ${DB_PASSWORD:-" + planted + "}", "URL: http://x/${API_KEY-" + planted + "}"} {
+		safe, found, err := HideInYAML("services: {}\nx-e:\n  " + line + "\n")
+		if err != nil || strings.Contains(safe, planted) || len(found) == 0 || !strings.Contains(safe, "-[hidden]}") {
+			t.Errorf("%s: %v %v %s", line, found, err, safe)
+		}
+	}
+	for _, line := range []string{"P: ${DOMAIN:-example.org}", "P: ${DB_PASSWORD:-}", "P: ${ENABLE_AUTH:-true}", "P: ${DB_PASSWORD:-$OTHER}", "C: run ${REDIS_PASSWORD:+--requirepass $REDIS_PASSWORD}"} {
+		if safe, found, err := HideInYAML("x-e:\n  " + line + "\n"); err != nil || len(found) > 0 {
+			t.Errorf("%s: %v %v %s", line, found, err, safe)
+		}
+	}
+}
+
+// Files HideInYAML refuses or cannot parse, with values that go on below their name.
+func TestSecretsBelowTheirName(t *testing.T) {
+	compose := "services:\n  a:\n    image: x:7878\n    environment:\n      DB_PASSWORD: |\n        " + planted + "\n    command:\n      - --password\n      - " + planted + "\n"
+	for name, text := range map[string]string{
+		"compose.yaml": compose + "---\nx: 1\n", "broken.yaml": compose + "x: {{ .Values.x }}: y\n", "list.yml": "port: 7878\ntokens:\n- " + planted + "\n- " + planted + "\nx: }\n",
+		"a.toml": "tokens = [\n  \"" + planted + "\",\n]\nport = 7878\n", "b.json": "{\n  // mine\n  \"password\":\n    \"" + planted + "\",\n  \"port\": 7878,,\n}",
+	} {
+		if safe := HideInFile(name, text); strings.Contains(safe, planted) || !strings.Contains(safe, "7878") {
+			t.Errorf("%s:\n%s", name, safe)
+		}
+	}
+	if safe := HideInFile("two.yaml", "a: 1\n---\nb: 2\n"); safe != "a: 1\n---\nb: 2\n" {
+		t.Errorf("%q", safe)
+	}
+}
+
+func TestAgentCannotSetASecret(t *testing.T) {
+	for name, value := range map[string]string{"DB_PASSWORD": "$" + planted, "API_KEY": "${" + planted + "}", "DATABASE_URL": "postgres://app:$" + planted + "@db/app", "OPTS": "--password $" + planted} {
+		if text, err := newEnv(map[string]string{name: value}); err == nil || strings.Contains(err.Error(), planted) {
+			t.Errorf("%s: %q %v", name, text, err)
+		}
+	}
+	for name, value := range map[string]string{"ENABLE_AUTH": "true", "DB_PASSWORD": "", "PRICE": "5 $ or $x", "DATABASE_URL": "postgres://app:CHANGE_ME@db/app"} {
+		if text, err := newEnv(map[string]string{name: value}); err != nil || text != name+"='"+value+"'\n" {
+			t.Errorf("%s: %q %v", name, text, err)
+		}
+	}
+	text := "DB_PASSWORD=" + planted + "\nENABLE_AUTH=true\n"
+	for _, value := range []string{"", "true", "null"} {
+		if edit, err := SetEnv(text, map[string]string{"DB_PASSWORD": value}, nil); err == nil {
+			t.Errorf("%q replaces a password: %q", value, edit.Text)
+		}
+	}
+	edit, err := SetEnv(text, map[string]string{"ENABLE_AUTH": "false"}, nil)
+	if err != nil || !slices.Equal(edit.Changes, []string{".env: ENABLE_AUTH = false (was true)"}) {
+		t.Errorf("%v %q", err, edit.Changes)
+	}
+}
+
+func TestPlaceholderInAnyForm(t *testing.T) {
+	for value, want := range map[string]int{"CHANGE_ME": 1, "change_me": 1, "Change_Me": 1, "CHANGE_ME_IN_ARCANE": 1, "postgres://a:change_me@db": 1, "EXCHANGE_METHOD": 0, "exchange_method": 0, "CHANGE_MESSAGE": 0} {
+		if report := check(t, "services: {a: {image: x}}", map[string]string{"A": value}); len(report.Waiting) != want {
+			t.Errorf(".env %s: %v", value, report.Waiting)
+		}
+		if report := check(t, "services: {a: {image: x, environment: {A: '"+value+"'}}}", nil); len(report.Waiting) != want {
+			t.Errorf("compose %s: %v", value, report.Waiting)
+		}
+	}
+}
+
+// A secret is hidden before its line is shortened: half of it would not be recognized.
+func TestLongWarningsHideSecretsFirst(t *testing.T) {
+	env := map[string]string{"API_KEY": planted}
+	for pad := range 40 {
+		report := check(t, "services: {w: {image: x}}\nvolumes: {v: {driver_opts: {o: 'lowerdir=/"+strings.Repeat("a", 80+pad)+",x=${API_KEY},password="+planted+"'}}}", env)
+		if all := strings.Join(report.Warnings, "\n"); strings.Contains(all, planted[:4]) || len(report.Warnings) != 1 {
+			t.Fatalf("%d: %s", pad, all)
+		}
+	}
+}
+
+func TestHomeFolder(t *testing.T) {
+	for source, want := range map[string]string{"~/.ssh": "mounts the host path ~/.ssh.", "~": "mounts the host path ~.", "~/app": ""} {
+		report := check(t, "services: {a: {image: x, volumes: ['"+source+":/x']}}", nil)
+		if all := strings.Join(report.Warnings, "\n"); want == "" && all != "" || !strings.Contains(all, want) {
+			t.Errorf("%s: %q", source, all)
+		}
+	}
+}
+
+// Too many lines to compare are shown all the same.
+func TestDiffOfHugeFiles(t *testing.T) {
+	before, after := strings.Repeat("a: 1\n", 2100), strings.Repeat("b: 1\n", 2100)
+	if got := Diff(before, after); len(got) != 4200 || got[0] != "- a: 1" || got[4199] != "+ b: 1" {
+		t.Error(len(got))
 	}
 }

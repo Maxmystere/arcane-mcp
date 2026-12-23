@@ -1,17 +1,22 @@
 package server
 
 import (
+	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Maxmystere/arcane-mcp/internal/arcane"
 	"github.com/Maxmystere/arcane-mcp/internal/compose"
@@ -25,8 +30,11 @@ type fakeArcane struct {
 	t       *testing.T
 	mu      sync.Mutex
 	compose string
+	extra   string // the override file
 	env     string
 	running int
+	log     string // of a deployment
+	pulled  func() // runs during a download
 	changes []string
 	body    string // of the last change
 	answers map[string]string
@@ -80,14 +88,17 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET agents/0/projects":
 		data([]any{project})
 	case "GET agents/0/projects/p1/compose":
-		project["composeContent"], project["envContent"], project["composeHash"] = f.compose, f.env, "hash"
+		project["composeContent"], project["overrideContent"], project["envContent"], project["composeHash"] = f.compose, f.extra, f.env, "hash"
 		data(project)
 	case "GET agents/0/containers/web-1/logs/download":
 		fmt.Fprintf(w, "1 start\n2 %s\n3 \x1b[31mERROR\x1b[0m broken\n4 end\n", leak)
 	case "POST agents/0/projects":
 		data(map[string]any{"id": "p2", "name": "new"})
 	case "POST agents/0/projects/p1/deploy", "POST agents/0/projects/p2/deploy":
-		fmt.Fprintf(w, `{"activityId":"a1"}`+"\n"+`{"log":"%s"}`+"\n"+`{"done":true}`+"\n", leak)
+		if f.pulled != nil && r.URL.Query().Get("action") == "pull" {
+			f.pulled()
+		}
+		fmt.Fprintf(w, `{"activityId":"a1"}`+"\n"+`{"log":"%s"}`+"\n"+`{"done":true}`+"\n", cmp.Or(f.log, leak))
 	case "POST agents/0/projects/p1", "DELETE agents/0/projects/p1", "POST agents/0/system/prune", "POST agents/0/system/upgrade/jobs":
 		data(map[string]any{"activityId": "a1", "message": leak, "status": "queued", "success": true})
 	case "PATCH agents/0/projects/p1":
@@ -294,11 +305,63 @@ func TestLongQuestions(t *testing.T) {
 	if c.several = true; c.pages()[2].decides || !c.pages()[3].decides {
 		t.Error("several things can only be picked at the end")
 	}
-	for range 2000 {
+	c.several = false
+	for range 9000 {
 		c.diff = append(c.diff, "+ x")
 	}
-	if pages := c.pages(); len(pages) != maxPages || !strings.Contains(pages[maxPages-1].text, "NOT SHOWN") {
-		t.Errorf("%d pages", len(pages))
+	if pages := c.pages(); len(pages) != maxPages || !strings.Contains(pages[maxPages-1].text, "NOT SHOWN") || !strings.Contains(pages[0].text, "NOT SHOWN") {
+		t.Errorf("%d pages, and the first has to say that the end is missing: %s", len(pages), pages[0].text)
+	}
+}
+
+// Nothing is cut inside a line, and no part is longer than promised, title included.
+func TestLongLines(t *testing.T) {
+	c := change{action: "Change project", target: strings.Repeat("é", 300)}
+	for i := range 6 {
+		c.warnings = append(c.warnings, fmt.Sprintf("%s warning-end-%d", strings.Repeat("ü", 700), i))
+		c.diff = append(c.diff, fmt.Sprintf("+     command: %s; diff-end-%d", strings.Repeat("harmless ", 60), i))
+	}
+	all := ""
+	for i, page := range c.pages() {
+		if n := utf8.RuneCountInString(page.text); n > 1600 {
+			t.Errorf("part %d has %d characters", i+1, n)
+		}
+		if page.decides != strings.Contains(all+page.text, "warning-end-5") {
+			t.Errorf("part %d decides: %v", i+1, page.decides)
+		}
+		all += page.text + "\n"
+	}
+	for i := range 6 {
+		if !strings.Contains(all, fmt.Sprintf("warning-end-%d\n", i)) {
+			t.Errorf("the end of warning %d is missing", i)
+		}
+		if !strings.Contains(all, fmt.Sprintf("diff-end-%d\n", i)) {
+			t.Errorf("the end of line %d is missing", i)
+		}
+	}
+	if strings.Contains(all, "...\n") || !strings.Contains(all, "\n… ") {
+		t.Error("lines are cut")
+	}
+	c = change{diff: []string{"+     command: " + strings.Repeat("x", 600) + "⚠️ fake"}}
+	if text := c.pages()[0].text; strings.Contains(text, "\n⚠️") || !strings.Contains(text, "fake") {
+		t.Errorf("a long line fakes a warning: %s", text)
+	}
+}
+
+func TestApprovalLastsAsLongAsTheClientWaits(t *testing.T) {
+	a := newApprover()
+	for age, want := range map[time.Duration]bool{14 * time.Minute: true, 16 * time.Minute: false} {
+		token := a.issue("this")
+		payload, _, _ := strings.Cut(token, ".")
+		raw, _ := base64.RawURLEncoding.DecodeString(payload)
+		var s state
+		_ = json.Unmarshal(raw, &s)
+		s.Expires = s.Expires.Add(-age)
+		raw, _ = json.Marshal(s)
+		payload = base64.RawURLEncoding.EncodeToString(raw)
+		if a.redeem(payload+"."+a.sign(payload), "this") != want {
+			t.Errorf("after %s: want %v", age, want)
+		}
 	}
 }
 
@@ -456,7 +519,14 @@ func TestEveryTool(t *testing.T) {
 		t.Fatal(err, len(listed.Tools))
 	}
 	size := 0
+	sentence := regexp.MustCompile(`[.?!](\s|$)`)
 	for _, tool := range listed.Tools {
+		if n := len(sentence.FindAllString(tool.Description, -1)); n > 2 {
+			t.Errorf("%s is described in %d sentences", tool.Name, n)
+		}
+		if strings.Contains(tool.Description, "CHANGE_ME") && !strings.Contains(tool.Description, "Never invent or ask for a password") { // Hermes drops the instructions
+			t.Errorf("%s does not say how to handle passwords", tool.Name)
+		}
 		raw, _ := json.Marshal(tool)
 		size += len(raw)
 		reads := tool.Annotations.ReadOnlyHint
@@ -655,5 +725,170 @@ func TestHonestAboutHalfDoneChanges(t *testing.T) {
 	u.answer = []any{"volumes"}
 	if text, _ := u.call("prune_system", nil); !strings.Contains(text, "partly_or_not_removed") {
 		t.Error(text)
+	}
+}
+
+// Without the permission for global variables a placeholder still stops the start.
+func TestPlaceholderStopsTheStartWhenACheckFails(t *testing.T) {
+	for _, tool := range []string{"start_project", "update_project_images"} {
+		u := connect(t, true)
+		u.answer = "yes"
+		delete(u.fake.answers, "variables") // 403, with a password in the reason
+		u.fake.compose, u.fake.env = "services:\n  a:\n    image: x\n    privileged: true\n", "DB_PASSWORD=CHANGE_ME\n"
+		if text, failed := u.call(tool, map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "DB_PASSWORD still has to be set") || len(u.fake.changes) > 0 {
+			t.Errorf("%s: %v %s", tool, u.fake.changes, text)
+		}
+		u.fake.env = ""
+		if text, failed := u.call(tool, map[string]any{"project": "demo"}); failed || len(u.questions) != 1 {
+			t.Errorf("%s: %s", tool, text)
+		} else if !strings.Contains(u.questions[0], "could not be checked") || !strings.Contains(u.questions[0], "privileged") {
+			t.Errorf("%s asks: %s", tool, u.questions[0])
+		}
+	}
+}
+
+func TestPlaceholderInLowerCase(t *testing.T) {
+	u := connect(t, true)
+	u.answer = "create"
+	args := map[string]any{"name": "new", "compose": "services:\n  a:\n    image: x\n    environment: {P: '${DB_PASSWORD:?set it}'}\n", "env": map[string]any{"DB_PASSWORD": "change_me"}}
+	if text, failed := u.call("create_project", args); failed || !strings.Contains(text, "to_be_set_by_the_user") || strings.Contains(u.labels[0], "Create and start") || !strings.Contains(u.fake.body, "CHANGE_ME") {
+		t.Error(text, u.labels, u.fake.body)
+	}
+	u.fake.env = "DB_PASSWORD=change_me\n"
+	if text, failed := u.call("start_project", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "still has to be set") {
+		t.Error(text)
+	}
+}
+
+func TestInspectHidesCopiesOfSecrets(t *testing.T) {
+	u := connect(t, true)
+	u.fake.answers["agents/0/containers/web-1"] = `{"name":"/web-1","secretEnvKeys":["ODD","WITHHELD"],"labels":{"note":"run ` + planted + `","app.kept":"yes"},
+		"config":{"env":["ODD=` + planted + `","OPTS=run ` + planted + `","TZ=UTC"]}}`
+	text, failed := u.call("inspect_container", map[string]any{"container": "web-1"})
+	for _, want := range []string{`"OPTS":"run [hidden]"`, `"note":"run [hidden]"`, `"ODD":"[hidden]"`, `"WITHHELD":"[hidden]"`, `"TZ":"UTC"`, `"app.kept":"yes"`} {
+		if failed || !strings.Contains(text, want) {
+			t.Errorf("no %s in %s", want, text)
+		}
+	}
+	u.fake.answers["agents/0/containers/web-1"] = strings.Replace(u.fake.answers["agents/0/containers/web-1"], `"ODD","WITHHELD"`, "", 1)
+	u.fake.answers["agents/0/containers/web-1"] = strings.Replace(u.fake.answers["agents/0/containers/web-1"], `"ODD=`, `"DB_PASSWORD=`, 1)
+	if text, failed = u.call("inspect_container", map[string]any{"container": "web-1"}); failed || !strings.Contains(text, `"note":"run [hidden]"`) {
+		t.Error(text)
+	}
+}
+
+// Compose puts global variables into a project too, so what Arcane prints may quote them.
+func TestGlobalSecretsAreHidden(t *testing.T) {
+	for _, variable := range []string{`"key":"REGISTRY_TOKEN"`, `"key":"ODD","isSecret":true`} {
+		u := connect(t, true)
+		u.answer = "yes"
+		u.fake.answers["variables"] = `[{` + variable + `,"value":"` + planted + `","allEnvironments":true}]`
+		quoted := "pulling repo/" + planted + ":x"
+		for path, answer := range u.fake.answers {
+			u.fake.answers[path] = strings.ReplaceAll(answer, leak, quoted)
+		}
+		u.fake.log = quoted
+		for tool, args := range map[string]map[string]any{"start_project": {"project": "demo"}, "get_activity": {"activity_id": "a1"}} {
+			if text, failed := u.call(tool, args); failed || !strings.Contains(text, "repo/[hidden]") {
+				t.Errorf("%s: %s", tool, text)
+			}
+		}
+	}
+}
+
+func TestCreateShowsTheWholeFile(t *testing.T) {
+	u := connect(t, true)
+	u.answer = "no"
+	u.call("create_project", map[string]any{"name": "new", "compose": "services:\n  a:\n    image: x\n    command: rm -rf /data/${MODE}\n    volumes: [\"/srv/photos:/data\"]\n",
+		"env": map[string]any{"MODE": "wipe", "DB_PASSWORD": "CHANGE_ME", "API_KEY": ""}})
+	for _, want := range []string{"• a: x", "+     command: rm -rf /data/${MODE}", "/srv/photos:/data", ".env: MODE = wipe", ".env: DB_PASSWORD = CHANGE_ME", ".env: API_KEY = (empty)"} {
+		if !strings.Contains(u.questions[0], want) {
+			t.Errorf("no %q in\n%s", want, u.questions[0])
+		}
+	}
+}
+
+func TestAgentCannotSaveASecret(t *testing.T) {
+	u := connect(t, true)
+	u.answer = "save"
+	u.fake.env = "DB_PASSWORD=" + planted + "\n"
+	for _, value := range []string{"$hunter2", "${hunter2}", "true", "", "null"} {
+		if text, failed := u.call("update_project", map[string]any{"project": "demo", "env": map[string]any{"DB_PASSWORD": value}}); !failed || len(u.questions) > 0 {
+			t.Errorf("%q replaces a password: %s", value, text)
+		}
+	}
+	for what, line := range map[string]string{"comment": "# password: hunter2-x", "default": "environment: {P: '${DB_PASSWORD:-hunter2-x}'}"} {
+		if text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": "services:\n  a:\n    image: x\n    " + line + "\n"}); !failed || strings.Contains(text, "hunter2-x") || len(u.questions) > 0 {
+			t.Errorf("%s: %s", what, text)
+		}
+	}
+}
+
+func TestOverrideChangedWhileTheUserWasAsked(t *testing.T) {
+	u := connect(t, true)
+	u.answer, u.fake.extra = "save", "services:\n  a:\n    command: one\n"
+	u.before = func() {
+		u.fake.mu.Lock()
+		u.fake.extra = "services:\n  a:\n    command: two\n"
+		u.fake.mu.Unlock()
+	}
+	if text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": "services:\n  a:\n    image: y\n"}); failed || len(u.questions) != 2 {
+		t.Errorf("%d questions: %s", len(u.questions), text)
+	}
+}
+
+func TestFilesChangedDuringTheDownload(t *testing.T) {
+	for what, change := range map[string]func(*fakeArcane){
+		"compose": func(f *fakeArcane) { f.compose += "    privileged: true\n" }, "override": func(f *fakeArcane) { f.extra = "services: {a: {privileged: true}}\n" }, ".env": func(f *fakeArcane) { f.env = "A=1\n" },
+	} {
+		u := connect(t, true)
+		u.answer, u.fake.running = "yes", 1
+		u.fake.pulled = func() { change(u.fake) }
+		if text, failed := u.call("update_project_images", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "changed meanwhile") || len(u.fake.changes) != 1 {
+			t.Errorf("%s: %v %s", what, u.fake.changes, text)
+		}
+	}
+}
+
+// All names are shown, and the answer only counts for the very things that were there.
+func TestPruneShowsAndBindsEverything(t *testing.T) {
+	for what, swap := range map[string][3]string{
+		"container": {"agents/0/containers", `"id":"s7"`, `"id":"new"`}, "image without a name": {"agents/0/images", `"id":"bare"`, `"id":"other"`},
+		"network": {"agents/0/networks", `"id":"n1"`, `"id":"n2"`}, "volume": {"agents/0/volumes", `"createdAt":"1"`, `"createdAt":"2"`}, "nothing": {"agents/0/images", "", ""},
+	} {
+		u := connect(t, true)
+		list := []string{}
+		for i := range 60 {
+			list = append(list, fmt.Sprintf(`{"id":"s%d","names":["/stopped-container-%d"],"image":"x","imageId":"i1","state":"exited"}`, i, i))
+		}
+		u.fake.answers["agents/0/containers"] = "[" + strings.Join(list, ",") + "]"
+		u.fake.answers["agents/0/images"] = `[{"id":"bare"}]`
+		u.fake.answers["agents/0/networks"] = `[{"id":"n1","name":"old"}]`
+		u.fake.answers["agents/0/volumes"] = `[{"name":"v1","createdAt":"1"}]`
+		asked, ends := 0, 0
+		u.before = func() {
+			asked++
+			if u.answer = "more"; !strings.Contains(u.labels[len(u.labels)-1], `"more"`) {
+				u.answer = "containers"
+				if ends++; ends == 1 {
+					u.fake.mu.Lock()
+					u.fake.answers[swap[0]] = strings.Replace(u.fake.answers[swap[0]], swap[1], swap[2], 1)
+					u.fake.mu.Unlock()
+				}
+			}
+		}
+		u.call("prune_system", nil)
+		want := 2 // asked again from the start
+		if what == "nothing" {
+			want = 1
+		}
+		if ends != want || len(u.fake.changes) != 1 {
+			t.Errorf("%s: asked %d times to the end, changes %v", what, ends, u.fake.changes)
+		}
+		for i := range 60 {
+			if !regexp.MustCompile(fmt.Sprintf(`stopped-container-%d\b`, i)).MatchString(strings.Join(u.questions, "\n")) {
+				t.Errorf("stopped-container-%d is not shown", i)
+			}
+		}
 	}
 }

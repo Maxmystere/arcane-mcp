@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"regexp"
@@ -16,14 +17,14 @@ func Env(text string) (map[string]string, bool) {
 	return env, err == nil
 }
 
-// HideInEnv returns the variables with every secret hidden.
-func HideInEnv(env map[string]string) map[string]string {
+// HideInEnv returns the variables with every secret hidden, by its name or because it is marked as one.
+func HideInEnv(env map[string]string, marked ...string) map[string]string {
 	safe := make(map[string]string, len(env))
 	for name, value := range env {
-		if SecretName(name) && value != "" && value != Placeholder { // even "$x": nothing is a reference any more
+		if SecretName(name) && !harmless(value) || slices.Contains(marked, name) { // even "$x": nothing is a reference any more
 			value = Hidden
 		}
-		safe[name] = HideValues(value, env) // it may repeat another variable
+		safe[name] = HideValues(value, env, marked...) // it may repeat another variable
 	}
 	return safe
 }
@@ -33,23 +34,10 @@ var masked = regexp.MustCompile(`^["']?(\*{3,}|\[hidden\]|«redacted.*)["']?$`)
 
 var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// WriteEnv renders a .env file. It refuses a secret: those are set by a person, in Arcane.
-func WriteEnv(env map[string]string) (string, error) {
-	var text strings.Builder
-	for _, name := range slices.Sorted(maps.Keys(env)) {
-		value, err := clean(name, env[name])
-		if err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&text, "%s='%s'\n", name, value)
-	}
-	return text.String(), nil
-}
-
-// clean is a value as the .env file gets it from an agent, or why it may not.
+// clean is a value as the .env file gets it from an agent, or why it may not. Secrets are set by a person, in Arcane.
 func clean(name, value string) (string, error) {
 	value = strings.TrimSpace(value)
-	if SecretName(name) && (strings.Contains(value, Placeholder) || masked.MatchString(value)) {
+	if SecretName(name) && (placeholder.MatchString(value) || masked.MatchString(value)) {
 		value = Placeholder // however the agent decorated or masked it
 	}
 	if !variableName.MatchString(name) {
@@ -58,8 +46,10 @@ func clean(name, value string) (string, error) {
 	if strings.ContainsAny(value, "\n\r'") {
 		return "", fmt.Errorf("the value of %.60s may not contain line breaks or single quotes", name)
 	}
-	if SecretName(name) && literal(value) || hideInText(value) != value {
-		return "", fmt.Errorf("%.60s is a secret, so send exactly %s as its value (what arrived is something else, %d characters long). The user sets the real one in Arcane; no tool can", name, Placeholder, len(value))
+	// SetEnv writes single quotes, so "$x" is no reference but the secret itself.
+	plain := strings.ReplaceAll(value, "$", "x")
+	if SecretName(name) && !harmless(value) || hideInText(plain) != plain {
+		return "", fmt.Errorf("%.60s is a secret, so send exactly %s as its value (what arrived is something else, %d characters long). The user sets the real one in Arcane; no tool can. Text that contains a secret belongs in the compose file, with ${NAME} in its place", name, Placeholder, len(value))
 	}
 	if strings.Contains(value, Hidden) {
 		return "", fmt.Errorf("the value of %.60s contains %s: it was copied from an answer that hides a secret", name, Hidden)
@@ -89,7 +79,7 @@ func SetEnv(text string, set map[string]string, remove []string) (EnvEdit, error
 		if SecretName(name) && masked.MatchString(strings.TrimSpace(value)) {
 			value = Placeholder
 		}
-		if (strings.Contains(value, Placeholder) || strings.Contains(value, Hidden)) && before != "" && !strings.Contains(before, Placeholder) {
+		if (placeholder.MatchString(value) || strings.Contains(value, Hidden)) && before != "" && !placeholder.MatchString(before) {
 			edit.Kept = append(edit.Kept, name)
 			continue
 		}
@@ -100,11 +90,14 @@ func SetEnv(text string, set map[string]string, remove []string) (EnvEdit, error
 		if exists && before == value {
 			continue
 		}
+		if SecretName(name) && !harmless(before) { // by "" or "true"
+			return edit, fmt.Errorf("%.60s is set already, and only the user can change it, in Arcane", name)
+		}
 		wanted[name] = value
 		edit.replace(name, fmt.Sprintf("%s='%s'\n", name, value))
-		line := ".env: " + name + " = " + HideInEnv(wanted)[name]
+		line := ".env: " + name + " = " + cmp.Or(HideInEnv(wanted)[name], "(empty)")
 		if exists {
-			line += " (was " + HideInEnv(old)[name] + ")"
+			line += " (was " + cmp.Or(HideInEnv(old)[name], "empty") + ")"
 		}
 		edit.Changes = append(edit.Changes, line)
 	}

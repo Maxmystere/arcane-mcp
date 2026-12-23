@@ -26,9 +26,9 @@ type imageUpdate struct {
 	What  string `json:"what"`
 }
 
-func newImageUpdate(ref, kind, current, latest string) imageUpdate {
-	if kind == "tag" {
-		return imageUpdate{ref, "version " + latest + " exists (now " + current + "): change the tag with update_project"}
+func newImageUpdate(ref string, u types.ImageUpdateInfo) imageUpdate {
+	if u.UpdateType == "tag" {
+		return imageUpdate{ref, "version " + u.LatestVersion + " exists (now " + u.CurrentVersion + "): change the tag with update_project"}
 	}
 	return imageUpdate{ref, "a newer build of the same tag exists: update_project_images installs it"}
 }
@@ -42,12 +42,12 @@ type updateReport struct {
 
 func (t *tools) checkImageUpdates(ctx context.Context, _ *mcp.CallToolRequest, in checkUpdatesIn) (any, error) {
 	out := updateReport{Updates: []imageUpdate{}}
-	add := func(ref, kind, current, latest, problem string, found bool) {
+	add := func(ref string, u types.ImageUpdateInfo) {
 		out.Checked++
-		if problem != "" {
-			out.Failed = append(out.Failed, ref+": "+said(problem, 200))
-		} else if found {
-			out.Updates = append(out.Updates, newImageUpdate(ref, kind, current, latest))
+		if u.Error != "" {
+			out.Failed = append(out.Failed, ref+": "+said(u.Error, 200))
+		} else if u.HasUpdate {
+			out.Updates = append(out.Updates, newImageUpdate(ref, u))
 		}
 	}
 	if in.Project != "" {
@@ -60,7 +60,7 @@ func (t *tools) checkImageUpdates(ctx context.Context, _ *mcp.CallToolRequest, i
 			return nil, err
 		}
 		for ref, u := range info.UpdateInfoByRef {
-			add(ref, u.UpdateType, u.CurrentVersion, u.LatestVersion, u.Error, u.HasUpdate)
+			add(ref, u)
 		}
 	} else {
 		all, err := arcane.Send[types.ImageUpdateBatchResponse](ctx, t.arcane, http.MethodPost, map[string][]string{"action": {"all"}}, struct{}{}, "agents", in.id(), "images", "updates", "check")
@@ -69,7 +69,7 @@ func (t *tools) checkImageUpdates(ctx context.Context, _ *mcp.CallToolRequest, i
 		}
 		for ref, u := range all {
 			if u != nil {
-				add(ref, u.UpdateType, u.CurrentVersion, u.LatestVersion, u.Error, u.HasUpdate)
+				add(ref, types.ImageUpdateInfo{UpdateType: u.UpdateType, CurrentVersion: u.CurrentVersion, LatestVersion: u.LatestVersion, Error: u.Error, HasUpdate: u.HasUpdate})
 			}
 		}
 		if len(out.Updates) > 0 {
@@ -82,6 +82,24 @@ func (t *tools) checkImageUpdates(ctx context.Context, _ *mcp.CallToolRequest, i
 }
 
 // ── prune ──
+
+// cleanups are the things a user can pick, and what each one orders.
+var cleanups = map[string]struct {
+	label string
+	order func(*types.PruneAllRequest)
+}{
+	"containers": {"Stopped containers and unused networks", func(r *types.PruneAllRequest) {
+		r.Containers = &types.PruneContainersOptions{Mode: types.PruneContainerModeStopped}
+		r.Networks = &types.PruneNetworksOptions{Mode: types.PruneNetworkModeUnused}
+	}},
+	"images": {"Unused images and build cache", func(r *types.PruneAllRequest) {
+		r.Images = &types.PruneImagesOptions{Mode: types.PruneImageModeAll}
+		r.BuildCache = &types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeUnused}
+	}},
+	"volumes": {"Unused volumes: deletes their data", func(r *types.PruneAllRequest) {
+		r.Volumes = &types.PruneVolumesOptions{Mode: types.PruneVolumeModeAll}
+	}},
+}
 
 func (t *tools) pruneSystem(ctx context.Context, req *mcp.CallToolRequest, in host) (any, error) {
 	c := change{action: "Clean up", target: t.hostName(ctx, in.id()), several: true}
@@ -97,16 +115,7 @@ func (t *tools) pruneSystem(ctx context.Context, req *mcp.CallToolRequest, in ho
 	}
 	var order types.PruneAllRequest
 	for _, choice := range picked {
-		switch choice {
-		case "containers":
-			order.Containers = &types.PruneContainersOptions{Mode: types.PruneContainerModeStopped}
-			order.Networks = &types.PruneNetworksOptions{Mode: types.PruneNetworkModeUnused}
-		case "images":
-			order.Images = &types.PruneImagesOptions{Mode: types.PruneImageModeAll}
-			order.BuildCache = &types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeUnused}
-		case "volumes":
-			order.Volumes = &types.PruneVolumesOptions{Mode: types.PruneVolumeModeAll}
-		}
+		cleanups[choice].order(&order)
 	}
 	started, err := arcane.Send[types.PruneAllResult](ctx, t.arcane, http.MethodPost, nil, order, "agents", in.id(), "system", "prune")
 	if err != nil {
@@ -163,6 +172,7 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 	}
 
 	var stopped, freed, released, free, untagged, tagged, local, data []string
+	var ids []string            // of everything that may go: names can be reused, and some have none
 	needed := map[string]bool{} // by containers that stay
 	idling := func(c types.ContainerSummary) bool {
 		return slices.Contains([]string{"exited", "created", "dead"}, c.State)
@@ -173,7 +183,7 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 				continue
 			}
 			if !stays {
-				stopped = append(stopped, containerName(item))
+				stopped, ids = append(stopped, containerName(item)), append(ids, item.ID)
 			}
 			if stays {
 				needed[item.ImageID] = true
@@ -190,10 +200,11 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 	}
 	for _, n := range networks {
 		if !n.IsDefault {
-			free = append(free, n.Name)
+			free, ids = append(free, n.Name), append(ids, n.ID)
 		}
 	}
 	for _, i := range images {
+		ids = append(ids, i.ID)
 		if len(i.RepoTags) == 0 {
 			untagged = append(untagged, i.ID)
 			continue
@@ -204,10 +215,13 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 		}
 	}
 	for _, v := range volumes {
-		data = append(data, v.Name)
+		data, ids = append(data, v.Name), append(ids, v.Name+" "+v.CreatedAt)
 	}
+	slices.Sort(ids)
+	c.bind = strings.Join(ids, "\n")
 
 	tell := func(what string, names []string) {
+		slices.Sort(names)
 		if len(names) > 0 {
 			c.details = append(c.details, fmt.Sprintf("%s (%d): %s", what, len(names), strings.Join(names, ", ")))
 		}
@@ -221,16 +235,18 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 	if disk.BuildCacheBytes > 0 {
 		c.details = append(c.details, "Build cache: "+size(disk.BuildCacheBytes))
 	}
+	offer := func(what string) { c.choices = append(c.choices, choice{what, cleanups[what].label}) }
 	if len(stopped)+len(free) > 0 {
-		c.choices = append(c.choices, choice{"containers", "Stopped containers and unused networks"})
+		offer("containers")
 	}
 	if len(images) > 0 || disk.BuildCacheBytes > 0 {
-		c.choices = append(c.choices, choice{"images", "Unused images and build cache"})
+		offer("images")
 	}
 	if len(data)+len(freed) > 0 {
-		c.choices = append(c.choices, choice{"volumes", "Unused volumes: deletes their data"})
+		offer("volumes")
 	}
 	warn := func(text string, names []string) {
+		slices.Sort(names)
 		for part := range slices.Chunk(names, 3) {
 			c.warnings = append(c.warnings, text+strings.Join(part, ", "))
 		}

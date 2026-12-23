@@ -101,7 +101,7 @@ func (t *tools) getProject(ctx context.Context, _ *mcp.CallToolRequest, in proje
 		out.Checked = when(value(info.LastCheckedAt))
 		for ref, update := range info.UpdateInfoByRef {
 			if update.HasUpdate {
-				out.Updates = append(out.Updates, newImageUpdate(ref, update.UpdateType, update.CurrentVersion, update.LatestVersion))
+				out.Updates = append(out.Updates, newImageUpdate(ref, update))
 			}
 		}
 	}
@@ -183,17 +183,17 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	if err := withoutSecrets(in.Compose); err != nil {
 		return nil, err
 	}
-	env, err := compose.WriteEnv(in.Env)
+	env, err := compose.SetEnv("", in.Env, nil)
 	if err != nil {
 		return nil, err
 	}
-	saved, _ := compose.Env(env)
+	saved, _ := compose.Env(env.Text)
 	report, err := t.check(ctx, in.id(), in.Name, []string{in.Compose}, saved)
 	if err != nil {
 		return nil, err
 	}
 
-	c := change{action: "Create project", target: in.Name + " on " + t.hostName(ctx, in.id()), warnings: report.Warnings, details: report.Services, bind: in.Compose + "\x00" + env}
+	c := change{action: "Create project", target: t.on(ctx, in.Name, in.id()), warnings: report.Warnings, details: append(report.Services, env.Changes...), diff: compose.Diff("", in.Compose), bind: in.Compose + "\x00" + env.Text}
 	if len(report.Waiting) == 0 {
 		c.choices = append(c.choices, choice{"start", "Create and start"})
 	} else {
@@ -205,7 +205,7 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		return nil, err
 	}
 
-	created, err := t.arcane.Create(ctx, in.id(), types.CreateProject{Name: in.Name, ComposeContent: in.Compose, EnvContent: &env})
+	created, err := t.arcane.Create(ctx, in.id(), types.CreateProject{Name: in.Name, ComposeContent: in.Compose, EnvContent: &env.Text})
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +230,10 @@ func withoutSecrets(text string) error {
 	if err != nil {
 		return fmt.Errorf("the compose file is not valid YAML: %w", err)
 	}
-	if len(hidden) > 0 && hidden[0] != compose.InComment {
+	if len(hidden) > 0 && hidden[0] == compose.InComment {
+		return errors.New("a comment of the compose file seems to contain a secret. Leave it out, or write a sentence without a value")
+	}
+	if len(hidden) > 0 {
 		return fmt.Errorf("the compose file contains a secret (%s). Write ${NAME:?what to set} there and send NAME: %s in env. The user sets the real value in Arcane; no tool can", strings.Join(hidden, ", "), compose.Placeholder)
 	}
 	return nil
@@ -285,7 +288,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		return nil, err
 	}
 
-	c := change{action: "Change project", target: found.Name + " on " + t.hostName(ctx, in.id()), warnings: report.Warnings, details: env.Changes, diff: diff, bind: files.ComposeHash + "\x00" + text + "\x00" + env.Text}
+	c := change{action: "Change project", target: t.on(ctx, found.Name, in.id()), warnings: report.Warnings, details: env.Changes, diff: diff, bind: files.ComposeHash + "\x00" + text + "\x00" + files.OverrideContent + "\x00" + env.Text}
 	if len(report.Waiting) > 0 {
 		c.warnings = append(c.warnings, "It is not applied yet: first set "+strings.Join(report.Waiting, ", ")+" in Arcane.")
 	} else if found.RunningCount > 0 {
@@ -300,7 +303,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	if _, err := arcane.Send[types.Project](ctx, t.arcane, http.MethodPatch, nil, edit, "agents", in.id(), "projects", found.ID); err != nil {
-		return nil, err
+		return nil, errors.New(t.hiding(ctx, in.id(), variables)(err.Error()))
 	}
 	out.Done, out.Warnings, out.Waiting = "saved, not applied", report.Warnings, report.Waiting
 	if len(report.Waiting) > 0 {
@@ -332,7 +335,7 @@ func (t *tools) startProject(ctx context.Context, req *mcp.CallToolRequest, in p
 		return nil, err
 	}
 	if _, err := t.approve.ask(req, change{
-		action: "Start project", target: ready.Name + " on " + t.hostName(ctx, in.id()), warnings: ready.report.Warnings, details: ready.report.Services,
+		action: "Start project", target: t.on(ctx, ready.Name, in.id()), warnings: ready.report.Warnings, details: ready.report.Services,
 		bind: ready.bind, choices: []choice{{"yes", "Yes, start it"}},
 	}); err != nil {
 		return nil, err
@@ -351,6 +354,11 @@ type readyProject struct {
 	bind   string // the files that were checked
 }
 
+// allFiles is what a project is started from.
+func allFiles(p types.Project) string {
+	return p.ComposeContent + "\x00" + p.OverrideContent + "\x00" + p.EnvContent
+}
+
 // ready checks a saved project before its containers are created. It fails while a placeholder is left.
 func (t *tools) ready(ctx context.Context, in projectIn) (readyProject, error) {
 	found, err := t.arcane.Project(ctx, in.id(), in.Project)
@@ -361,7 +369,7 @@ func (t *tools) ready(ctx context.Context, in projectIn) (readyProject, error) {
 	if err != nil {
 		return readyProject{}, err
 	}
-	out := readyProject{Project: found, bind: files.ComposeContent + "\x00" + files.OverrideContent + "\x00" + files.EnvContent}
+	out := readyProject{Project: found, bind: allFiles(files)}
 	env, ok := compose.Env(files.EnvContent)
 	out.env = env
 	out.report, err = t.check(ctx, in.id(), found.Name, compact(files.ComposeContent, files.OverrideContent), env)
@@ -369,7 +377,7 @@ func (t *tools) ready(ctx context.Context, in projectIn) (readyProject, error) {
 		return out, fmt.Errorf("not started: %s still has to be set. Ask the user to replace %s in the project's .env file in Arcane", strings.Join(out.report.Waiting, ", "), compose.Placeholder)
 	}
 	if err != nil { // the file exists already, so Arcane has the last word on it
-		out.report.Warnings = append(out.report.Warnings, "It could not be checked: "+err.Error())
+		out.report.Warnings = append(out.report.Warnings, "It could not be checked completely: "+said(t.hiding(ctx, in.id(), env)(err.Error()), 300))
 	}
 	if !ok {
 		out.report.Warnings = append(out.report.Warnings, "Its .env file could not be read.")
@@ -401,7 +409,7 @@ func (t *tools) act(ctx context.Context, req *mcp.CallToolRequest, in projectIn,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := t.approve.ask(req, change{action: action, target: found.Name + " on " + t.hostName(ctx, in.id()), details: details, choices: []choice{{"yes", "Yes"}}}); err != nil {
+	if _, err := t.approve.ask(req, change{action: action, target: t.on(ctx, found.Name, in.id()), details: details, choices: []choice{{"yes", "Yes"}}}); err != nil {
 		return nil, err
 	}
 	answer, err := arcane.Send[types.MessageResponse](ctx, t.arcane, http.MethodPost, query, struct{}{}, "agents", in.id(), "projects", found.ID)
@@ -418,7 +426,7 @@ func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolReques
 		details = []string{"Downloads the images of its compose file again. The project is stopped and stays stopped."}
 	}
 	if _, err := t.approve.ask(req, change{
-		action: "Update the images of project", target: ready.Name + " on " + t.hostName(ctx, in.id()), warnings: ready.report.Warnings,
+		action: "Update the images of project", target: t.on(ctx, ready.Name, in.id()), warnings: ready.report.Warnings,
 		details: append(details, ready.report.Services...), bind: ready.bind, choices: []choice{{"yes", "Yes, update"}},
 	}); err != nil {
 		return nil, err
@@ -434,6 +442,12 @@ func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolReques
 	out := outcome{Project: ready.Name, Done: "images downloaded; the project is still stopped"}
 	if ready.RunningCount == 0 {
 		return out, nil
+	}
+	// The download may take long, and the user only agreed to the files they were asked about.
+	if files, err := t.files(ctx, in.id(), ready.ID); err != nil {
+		return nil, fmt.Errorf("the images were downloaded, but no container was changed: %w", err)
+	} else if allFiles(files) != ready.bind {
+		return nil, errors.New("the images were downloaded, but the project's files changed meanwhile, so no container was changed. Call start_project to ask the user about the new files")
 	}
 	if err := t.start(ctx, in.id(), ready.ID, ready.env, &out); err != nil {
 		return nil, fmt.Errorf("the images were downloaded, but the project did not start with them: %w", err)
@@ -479,7 +493,7 @@ func (t *tools) removeProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		details = append(details, "Volume "+v.Name)
 	}
 	decision, err := t.approve.ask(req, change{
-		action: "Remove project", target: found.Name + " on " + t.hostName(ctx, in.id()), details: details,
+		action: "Remove project", target: t.on(ctx, found.Name, in.id()), details: details,
 		warnings: []string{"Deleted volumes and files cannot be restored. When kept, the volumes stay and Arcane moves the files to a hidden .arcane-trash folder next to " + found.Path + "."},
 		choices:  []choice{{"keep", "Remove but keep volumes and files"}, {"delete", "Remove and delete volumes and files"}},
 	})
@@ -518,11 +532,12 @@ func (t *tools) start(ctx context.Context, env, id string, variables map[string]
 func (t *tools) deploy(ctx context.Context, env, id, action string, variables map[string]string) (arcane.Deployment, error) {
 	// Without Build, Arcane downloads a public image of the same name for a service that has to be built.
 	run, err := t.arcane.Deploy(ctx, env, id, action, types.ProjectDeployOptions{Build: true})
+	hide := t.hiding(ctx, env, variables)
 	for i, line := range run.Log {
-		run.Log[i] = said(compose.HideValues(line, variables), 300)
+		run.Log[i] = said(hide(line), 300)
 	}
 	if err != nil {
-		reason := compose.HideValues(err.Error(), variables)
+		reason := hide(err.Error())
 		if len(run.Log) > 0 {
 			reason += ". Last log lines: " + strings.Join(run.Log, " | ")
 		}
@@ -531,11 +546,16 @@ func (t *tools) deploy(ctx context.Context, env, id, action string, variables ma
 	return run, nil
 }
 
-// check looks at the files with the variables of their host.
+// check looks at the files with the variables of their host. If those cannot be read that is an error, but the report
+// still holds what the files alone tell, above all the placeholders.
 func (t *tools) check(ctx context.Context, env, name string, files []string, variables map[string]string) (compose.Report, error) {
-	globals, err := t.arcane.Globals(ctx, env)
-	if err != nil {
-		return compose.Report{}, err
+	variablesOfHost, noGlobals := t.arcane.Globals(ctx, env)
+	globals := map[string]string{}
+	for _, v := range variablesOfHost {
+		if globals[v.Key] = v.Value; v.IsSecret {
+			globals[v.Key] = "secret" // Arcane keeps the value to itself
+		}
 	}
-	return compose.Check(ctx, name, files, variables, globals)
+	report, err := compose.Check(ctx, name, files, variables, globals)
+	return report, errors.Join(noGlobals, err)
 }

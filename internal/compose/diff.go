@@ -1,7 +1,6 @@
 package compose
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -17,15 +16,15 @@ func Diff(before, after string) []string {
 	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
 		a, b = a[:len(a)-1], b[:len(b)-1]
 	}
-	if len(a)*len(b) > 4_000_000 {
-		return []string{fmt.Sprintf("%d lines are replaced by %d others", len(a), len(b))}
-	}
 	// common[i][j] is the number of lines a[i:] and b[j:] can share.
 	common := make([][]int32, len(a)+1)
+	if len(a)*len(b) > 4_000_000 { // too many to compare: all of a goes, all of b comes
+		common = nil
+	}
 	for i := range common {
 		common[i] = make([]int32, len(b)+1)
 	}
-	for i := len(a) - 1; i >= 0; i-- {
+	for i := len(a) - 1; i >= 0 && common != nil; i-- {
 		for j := len(b) - 1; j >= 0; j-- {
 			if common[i][j] = max(common[i+1][j], common[i][j+1]); a[i] == b[j] {
 				common[i][j] = common[i+1][j+1] + 1
@@ -46,9 +45,9 @@ func Diff(before, after string) []string {
 	}
 	for i, j := 0, 0; i < len(a) || j < len(b); {
 		switch {
-		case i < len(a) && j < len(b) && a[i] == b[j]:
+		case common != nil && i < len(a) && j < len(b) && a[i] == b[j]:
 			i, j, apart = i+1, j+1, true
-		case j == len(b) || i < len(a) && common[i+1][j] >= common[i][j+1]:
+		case j == len(b) || i < len(a) && (common == nil || common[i+1][j] >= common[i][j+1]):
 			add("- ", a[i], oldFile, oldStart+i)
 			i++
 		default:
