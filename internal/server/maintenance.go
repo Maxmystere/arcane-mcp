@@ -222,7 +222,7 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 // ── Arcane itself ──
 
 type upgradeStatus struct {
-	Host      string `json:"host"`
+	Host      string `json:"on"`
 	Current   string `json:"current_version"`
 	Newest    string `json:"newest_version,omitempty"`
 	Available bool   `json:"update_available"`
@@ -243,7 +243,10 @@ func (t *tools) upgradeStatus(ctx context.Context, env string) (upgradeStatus, e
 	}
 	out := upgradeStatus{
 		Host: t.hostName(ctx, env), Current: version.CurrentVersion, Newest: version.NewestVersion, Available: version.UpdateAvailable,
-		Possible: able.CanUpgrade, Reason: said(able.Message, 300), Notes: version.ReleaseURL,
+		Possible: able.CanUpgrade, Notes: version.ReleaseURL,
+	}
+	if !able.CanUpgrade {
+		out.Reason = said(able.Message, 300)
 	}
 	// There is no job before the first upgrade; Arcane answers 404 then.
 	if job, err := arcane.Data[types.UpgradeJob](ctx, t.arcane, nil, "agents", env, "system", "upgrade", "jobs", "current"); err == nil {

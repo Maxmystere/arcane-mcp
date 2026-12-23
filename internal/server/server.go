@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -88,7 +89,14 @@ func add[In any](s *mcp.Server, k kind, name, description string, run func(conte
 		if k != read {
 			slog.Info("change", "tool", name, "error", err, "took", time.Since(began).Round(time.Millisecond).String())
 		}
-		return nil, out, err
+		if err != nil {
+			return nil, nil, err
+		}
+		var text strings.Builder
+		answer := json.NewEncoder(&text)
+		answer.SetEscapeHTML(false) // "->" costs an agent less than "-\u003e"
+		err = answer.Encode(out)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimSpace(text.String())}}}, nil, err
 	})
 }
 
@@ -106,6 +114,8 @@ func Handler(s *mcp.Server, token string) (http.Handler, error) {
 		scheme, sent, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 		got := sha256.Sum256([]byte(strings.TrimSpace(sent)))
 		switch {
+		case r.URL.Path == "/healthz": // says nothing but that the server runs
+			_, _ = w.Write([]byte("ok\n"))
 		case !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(got[:], want[:]) != 1:
 			reason := "wrong token"
 			if scheme == "" {

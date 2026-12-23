@@ -12,4 +12,5 @@ COPY --from=build /arcane-mcp /arcane-mcp
 USER 65532:65532
 ENV ARCANE_MCP_LISTEN=:8000
 EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s CMD ["/arcane-mcp", "health"]
 ENTRYPOINT ["/arcane-mcp"]

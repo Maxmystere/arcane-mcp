@@ -3,7 +3,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,11 +18,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var version = "3.0.0-trial"
+var version = "3.0.0"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil))) // standard output belongs to MCP
-	if err := run(); err != nil {
+	do := run
+	if len(os.Args) == 2 && os.Args[1] == "health" {
+		do = health
+	}
+	if err := do(); err != nil {
 		slog.Error("stopped", "error", err)
 		os.Exit(1)
 	}
@@ -58,6 +64,24 @@ func run() error {
 	slog.Info("listening", "address", address, "path", "/mcp", "version", version)
 	if err := web.ListenAndServe(); err != http.ErrServerClosed {
 		return err
+	}
+	return nil
+}
+
+// health asks the running server whether it answers: the image has no shell or curl for its health check.
+func health() error {
+	_, port, err := net.SplitHostPort(os.Getenv("ARCANE_MCP_LISTEN"))
+	if err != nil {
+		return err
+	}
+	client := http.Client{Timeout: 3 * time.Second}
+	answer, err := client.Get("http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz")
+	if err != nil {
+		return err
+	}
+	defer answer.Body.Close()
+	if answer.StatusCode != http.StatusOK {
+		return errors.New(answer.Status)
 	}
 	return nil
 }

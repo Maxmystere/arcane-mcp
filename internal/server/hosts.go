@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strings"
@@ -95,7 +96,11 @@ func (t *tools) listContainers(ctx context.Context, _ *mcp.CallToolRequest, in l
 func ports(all []types.ContainerPort) (published []string) {
 	for _, p := range all {
 		if p.PublicPort != 0 {
-			published = append(published, fmt.Sprintf("%d->%d/%s", p.PublicPort, p.PrivatePort, p.Type))
+			port := fmt.Sprintf("%d->%d/%s", p.PublicPort, p.PrivatePort, p.Type)
+			if p.IP != "" && p.IP != "0.0.0.0" && p.IP != "::" {
+				port = net.JoinHostPort(p.IP, port)
+			}
+			published = append(published, port)
 		}
 	}
 	slices.Sort(published)

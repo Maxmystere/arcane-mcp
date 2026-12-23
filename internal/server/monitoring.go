@@ -153,7 +153,7 @@ type vulnerabilityItem struct {
 }
 
 func (t *tools) listVulnerabilities(ctx context.Context, _ *mcp.CallToolRequest, in listVulnerabilitiesIn) (any, error) {
-	filter := map[string]string{"severity": in.Severity, "imageName": in.Image, "search": in.Search, "fixAvailable": yes(in.Fixable), "sort": "severity", "order": "asc"}
+	filter := map[string]string{"severity": in.Severity, "imageName": in.Image, "search": in.Search, "fixAvailable": yes(in.Fixable), "sort": "severity", "order": "desc"}
 	found, err := arcane.List[types.VulnerabilityWithImage](ctx, t.arcane, in.with(filter), "agents", in.id(), "vulnerabilities", "all")
 	return listed(found, err, func(v types.VulnerabilityWithImage) vulnerabilityItem {
 		return vulnerabilityItem{v.VulnerabilityID, string(v.Severity), v.ImageName, v.PkgName, v.InstalledVersion, v.FixedVersion, said(v.Title, 200)}
