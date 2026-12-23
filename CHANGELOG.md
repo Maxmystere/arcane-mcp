@@ -3,7 +3,7 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [3.2.0] — 2026-12-24
 
 ### Fixed
 
