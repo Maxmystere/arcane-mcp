@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"getarcane.dev/types/v3"
@@ -54,6 +55,35 @@ func listed[In, Out any](found types.Paginated[In], err error, short func(In) Ou
 	for _, item := range found.Data {
 		out.Items = append(out.Items, short(item))
 	}
+	return out, nil
+}
+
+// searched is listed for texts that may quote a secret. Arcane searches them as they are, so its number of matches would
+// let an agent guess a hidden value piece by piece. Here only a match in the text that short returns counts, which must
+// have its secrets hidden.
+func searched[In, Out any](ctx context.Context, t *tools, p page, search string, filter map[string]string, short func(In) (item Out, text string), path ...string) (any, error) {
+	search = oneLine(search, 0)
+	asked := p.with(filter)
+	if search == "" {
+		found, err := arcane.List[In](ctx, t.arcane, asked, path...)
+		return listed(found, err, func(record In) Out { item, _ := short(record); return item })
+	}
+	filter["search"] = search // as it was typed: with PostgreSQL the case counts
+	records, err := arcane.All[In](ctx, t.arcane, filter, path...)
+	if err != nil {
+		return nil, err
+	}
+	out, search := list[Out]{Items: []Out{}}, strings.ToLower(search)
+	for _, record := range records {
+		item, text := short(record)
+		if !strings.Contains(strings.ToLower(text), search) {
+			continue
+		}
+		if out.Total++; out.Total > int64(asked.Start) && len(out.Items) < asked.Limit {
+			out.Items = append(out.Items, item)
+		}
+	}
+	out.More = out.Total > int64(asked.Start+len(out.Items))
 	return out, nil
 }
 

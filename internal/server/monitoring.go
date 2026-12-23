@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"getarcane.dev/types/v3"
 	"github.com/Maxmystere/arcane-mcp/internal/arcane"
@@ -29,6 +30,7 @@ type activityItem struct {
 	By      string `json:"started_by,omitempty"`
 	Started string `json:"started_at"`
 	Seconds int64  `json:"seconds,omitempty"`
+	text    string // what a search looks at: all of the texts, without secrets
 }
 
 // shortActivity needs about for the reasons of a failed project; other messages quote no variables.
@@ -37,10 +39,12 @@ func shortActivity(a types.Activity, about func(project, text string, limit int)
 	if value(a.ResourceType) == "project" && a.Status == types.ActivityStatusFailed {
 		project = value(a.ResourceName)
 	}
+	message, reason := about(project, a.LatestMessage, 0), about(project, value(a.Error), 0)
 	item := activityItem{
-		ID: a.ID, Type: string(a.Type), Status: string(a.Status), Subject: value(a.ResourceName), Message: about(project, a.LatestMessage, 300), Error: about(project, value(a.Error), 500),
+		ID: a.ID, Type: string(a.Type), Status: string(a.Status), Subject: value(a.ResourceName), Message: oneLine(message, 300), Error: oneLine(reason, 500),
 		Started: when(a.StartedAt), Seconds: value(a.DurationMs) / 1000,
 	}
+	item.text = strings.Join([]string{item.Type, item.Subject, message, reason}, "\n")
 	if a.StartedBy != nil {
 		item.By = a.StartedBy.Username
 	}
@@ -48,10 +52,12 @@ func shortActivity(a types.Activity, about func(project, text string, limit int)
 }
 
 func (t *tools) listActivities(ctx context.Context, _ *mcp.CallToolRequest, in listActivitiesIn) (any, error) {
-	filter := map[string]string{"search": in.Search, "status": in.Status, "sort": "startedAt", "order": "desc", "includeTotal": "true"}
-	found, err := arcane.List[types.Activity](ctx, t.arcane, in.with(filter), "agents", in.id(), "activities")
+	filter := map[string]string{"status": in.Status, "sort": "startedAt", "order": "desc", "includeTotal": "true"}
 	about := t.about(ctx, in.id())
-	return listed(found, err, func(a types.Activity) activityItem { return shortActivity(a, about) })
+	return searched(ctx, t, in.page, in.Search, filter, func(a types.Activity) (activityItem, string) {
+		item := shortActivity(a, about)
+		return item, item.text
+	}, "agents", in.id(), "activities")
 }
 
 type getActivityIn struct {
@@ -102,16 +108,17 @@ type eventItem struct {
 }
 
 func (t *tools) listEvents(ctx context.Context, _ *mcp.CallToolRequest, in listEventsIn) (any, error) {
-	filter := map[string]string{"search": in.Search, "severity": in.Severity, "sort": "timestamp", "order": "desc", "includeTotal": "true"}
-	found, err := arcane.List[types.Event](ctx, t.arcane, in.with(filter), "events", "agent", in.id())
+	filter := map[string]string{"severity": in.Severity, "sort": "timestamp", "order": "desc", "includeTotal": "true"}
 	about := t.about(ctx, in.id())
-	return listed(found, err, func(e types.Event) eventItem {
+	return searched(ctx, t, in.page, in.Search, filter, func(e types.Event) (eventItem, string) {
 		project := ""
 		if value(e.ResourceType) == "project" && (e.Severity == "error" || e.Severity == "warning") {
 			project = value(e.ResourceName)
 		}
-		return eventItem{when(e.Timestamp), e.Severity, e.Type, about(project, e.Title, 200), about(project, e.Description, 300), value(e.Username)}
-	})
+		title, details := about(project, e.Title, 0), about(project, e.Description, 0)
+		return eventItem{when(e.Timestamp), e.Severity, e.Type, oneLine(title, 200), oneLine(details, 300), value(e.Username)},
+			strings.Join([]string{title, details, value(e.ResourceName), value(e.Username)}, "\n")
+	}, "events", "agent", in.id())
 }
 
 // ── vulnerabilities ──

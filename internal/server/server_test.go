@@ -706,6 +706,48 @@ func TestSearchCannotGuessASecret(t *testing.T) {
 	}
 }
 
+// Arcane searches the texts as they are, so its number of matches would tell whether a guess was right.
+func TestSearchInListsCannotGuessASecret(t *testing.T) {
+	u := connect(t, true)
+	u.fake.env = "ODD_KEY=known-only-from-env\n"
+	long := strings.Repeat("a long reason ", 60)
+	var activities, events []string
+	for i := range 5 {
+		text := fmt.Sprintf("step-%d %s known-only-from-env %sthe-end", i, leak, long)
+		activities = append(activities, fmt.Sprintf(`{"id":"a%d","type":"project_deploy","status":"failed","resourceType":"project","resourceName":"demo","latestMessage":"%s","error":"%s"}`, i, text, text))
+		events = append(events, fmt.Sprintf(`{"title":"%s","description":"%s","severity":"error","type":"project.error","resourceType":"project","resourceName":"demo","username":"max"}`, text, text))
+	}
+	u.fake.answers["agents/0/activities"], u.fake.answers["events/agent/0"] = "["+strings.Join(activities, ",")+"]", "["+strings.Join(events, ",")+"]"
+	for tool, visible := range map[string]string{"list_activities": "project_deploy", "list_events": "max"} {
+		for _, guess := range []string{"planted-s", "DB_PASSWORD=p", "me:planted", "known-only", "KNOWN-only-from-env"} {
+			if text, failed := u.call(tool, map[string]any{"search": guess}); failed || text != `{"total":0,"items":[],"has_more":false}` {
+				t.Errorf("%s tells about %s: %.200s", tool, guess, text)
+			}
+		}
+		for search, want := range map[string]int{"demo": 5, "STEP-3": 1, " the-end ": 5, "db_password": 5, visible: 5, "absent": 0} {
+			if text, failed := u.call(tool, map[string]any{"search": search}); failed || !strings.Contains(text, fmt.Sprintf(`"total":%d,`, want)) {
+				t.Errorf("%s finds something else for %q: %.200s", tool, search, text)
+			}
+		}
+		for start, want := range map[int]string{0: "step-0 step-1 true", 2: "step-2 step-3 true", 4: "step-4 false", 9: "false"} {
+			text, _ := u.call(tool, map[string]any{"search": "demo", "limit": 2, "start": start})
+			var page struct {
+				Total int
+				Items []map[string]any
+				More  bool `json:"has_more"`
+			}
+			_ = json.Unmarshal([]byte(text), &page)
+			got := ""
+			for _, item := range page.Items {
+				got += regexp.MustCompile(`step-\d`).FindString(fmt.Sprint(item["message"], item["title"])) + " "
+			}
+			if got += fmt.Sprint(page.More); got != want || page.Total != 5 {
+				t.Errorf("%s from %d: %s, total %d", tool, start, got, page.Total)
+			}
+		}
+	}
+}
+
 // Following a redirect turned every change into a GET that did nothing.
 func TestRedirectIsAnError(t *testing.T) {
 	var asked int

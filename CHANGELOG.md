@@ -14,6 +14,8 @@ versions follow [SemVer](https://semver.org/).
 - **More secrets are hidden**: default values in compose files, copies of a secret in a container's labels and other
   variables, global variables in what Arcane prints, reasons of failed checks, long warnings, and values below their name
   in files with several YAML documents or that cannot be parsed.
+- **Searching activities and events no longer tells about secrets.** Arcane searches their texts with the secrets in them,
+  so an agent could guess one piece by piece from the number of matches. Only what the agent can see is matched now.
 - **You are asked again** when the override file changed, or when something else would be cleaned up than what was shown.
   `update_project_images` starts nothing if the project's files changed during the download.
 - A folder below `~` is recognized as a host path.
