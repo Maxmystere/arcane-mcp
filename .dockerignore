@@ -1,5 +1,7 @@
-.git
-.venv
-tests
-src
-docs
+*
+!go.mod
+!go.sum
+!main.go
+!internal
+**/testdata
+**/*_test.go

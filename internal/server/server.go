@@ -48,7 +48,7 @@ func New(client *arcane.Client, version string) *mcp.Server {
 
 	add(s, read, "check_image_updates", "Ask the registries for newer images, of one project or the whole host. Installs nothing. Can take a minute.", t.checkImageUpdates)
 	add(s, destroy, "prune_system", "Clean up a host. The user sees what is unused and picks what to remove: stopped containers and networks, images and build cache, volumes.", t.pruneSystem)
-	add(s, read, "list_volumes", "List volumes with their project and the containers that use them.", t.listVolumes)
+	add(s, read, "list_volumes", "List volumes with their project and whether something uses them.", t.listVolumes)
 	add(s, read, "list_networks", "List networks with their project and subnets.", t.listNetworks)
 
 	add(s, read, "get_host_info", "Show a host: system, Docker version, CPU, memory, containers, and disk space held by unused things.", t.getHostInfo)

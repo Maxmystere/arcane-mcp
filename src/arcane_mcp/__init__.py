@@ -1,1 +1,0 @@
-"""Arcane Docker MCP server."""

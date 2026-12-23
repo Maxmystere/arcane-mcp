@@ -14,7 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The same scenarios as tests/live (Python), against a running server and a disposable Arcane.
+// Scenarios against a running server and a disposable Arcane.
 // Every Docker host must carry the engine label arcane-mcp.live-test=1.
 
 type live struct {

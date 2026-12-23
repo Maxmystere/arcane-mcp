@@ -3,6 +3,47 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.0.0] — 2026-12-23
+
+Rewritten in Go, and much smaller: 26 tools for looking after Compose projects instead of 121 for all of Arcane.
+The Python version stays available under the tag `v2.0.0`.
+
+### Changed
+
+- **One image of 19 MB** without a shell or packages, with a health check. No more Python, `pip` or `uv`.
+- **Every change asks the user**, not only the risky ones. There are no confirmation tokens and no setting to turn
+  the question off. A client without MCP elicitation can read but not change.
+- **Questions have choices** where they help: create and start or create only, save or save and apply, keep or
+  delete the data, which unused things to clean up.
+- **Secrets cannot be revealed**, `reveal_secrets` is gone. Agents write `CHANGE_ME` for a password, and a project
+  does not start while one is left.
+- **Compose files are checked** for missing variables, Traefik routers and hosts already in use, and settings that
+  give control of the host.
+- Settings: `ARCANE_MCP_LISTEN` replaces `ARCANE_MCP_TRANSPORT`, `ARCANE_MCP_HTTP_HOST` and `ARCANE_MCP_HTTP_PORT`.
+  `ARCANE_BASE_URL`, `ARCANE_API_KEY`, `ARCANE_MCP_HTTP_TOKEN` and their `_FILE` forms stay. All others are gone.
+
+### Removed
+
+- Registries, webhooks, volume backups, volume files, image and network management, the updater, the audit log tool,
+  and changes to single containers: those go through their project now.
+
+### Renamed
+
+| 2.0.0 | 3.0.0 |
+|---|---|
+| `deploy_project` | `create_project` |
+| `project_up`, `redeploy_project` | `start_project` |
+| `project_down` | `stop_project` |
+| `get_project_compose` | `get_project_file` |
+| `find_project`, `projects_with_updates` | `list_projects` |
+| `get_docker_info` | `get_host_info` |
+| `check_system_upgrade`, `trigger_upgrade` | `check_arcane_upgrade`, `upgrade_arcane` |
+
+### Tested
+
+Every tool on a real Arcane 3.4.2, on its own host and through a remote agent, with both versions of MCP elicitation,
+including an upgrade of Arcane from 3.4.1.
+
 ## [2.0.0] — 2026-12-23
 
 A safer server with smaller answers. Almost every tool's result changed, so read this before upgrading.
