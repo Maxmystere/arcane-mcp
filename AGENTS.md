@@ -60,6 +60,8 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.
 - **Deleting** without `removeFiles` moves the files to `.arcane-trash-…` beside the project folder.
 - **Lists** of events and activities have `total: -1` without `includeTotal=true`.
+- **Searches** of events and activities look at the texts as they are, secrets included: use `searched`. A failed download
+  is also an event about the image, which does not name the project.
 - **Upgrades**: `canUpgrade` is true even on the newest version; use `updateAvailable` of `/agents/{id}/version`.
 - **Creating** a project is multipart: a `project` part and a `manifest` part, both JSON.
 

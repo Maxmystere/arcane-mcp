@@ -677,6 +677,59 @@ func TestKnownValuesAreHidden(t *testing.T) {
 	}
 }
 
+// When an image cannot be downloaded, Arcane writes an event about the image, which does not say for which project.
+func TestFailuresOutsideAProjectHideItsValues(t *testing.T) {
+	u := connect(t, true)
+	u.fake.env = "DB_PASSWORD=" + planted + "\n"
+	image := "busybox:" + planted
+	activity := `{"id":"a1","type":"image_pull","status":"failed","resourceType":"image","resourceName":"` + image + `","latestMessage":"pulling ` + image + `","error":"no ` + image + `"}`
+	u.fake.answers["agents/0/activities"] = "[" + activity + "]"
+	u.fake.answers["agents/0/activities/a1"] = `{"activity":` + activity + `,"messages":[{"level":"error","message":"no ` + image + `"}]}`
+	u.fake.answers["events/agent/0"] = `[{"title":"Image error: ` + image + `","description":"no ` + image + `","severity":"error","type":"image.error","resourceType":"image","resourceName":"` + image + `"}]`
+	for tool, args := range map[string]map[string]any{"list_activities": {}, "get_activity": {"activity_id": "a1"}, "list_events": {}} {
+		if text, failed := u.call(tool, args); failed || !strings.Contains(text, "busybox:[hidden]") {
+			t.Errorf("%s: %s", tool, text)
+		}
+		if tool != "get_activity" {
+			if text, _ := u.call(tool, map[string]any{"search": "planted-s"}); !strings.Contains(text, `"total":0`) {
+				t.Errorf("%s tells about a guess: %s", tool, text)
+			}
+		}
+	}
+}
+
+// The values of a removed project, or of one that cannot be read, are unknown, so what may quote them is not shown.
+func TestFailuresOfARemovedProjectAreNotShown(t *testing.T) {
+	u := connect(t, true)
+	quote := "no image busybox:" + planted
+	activity := `{"id":"a1","type":"project_deploy","status":"failed","resourceType":"project","resourceName":"gone","latestMessage":"` + quote + `","error":"` + quote + `"}`
+	u.fake.answers["agents/0/activities"] = "[" + activity + "]"
+	u.fake.answers["agents/0/activities/a1"] = `{"activity":` + activity + `,"messages":[{"level":"error","message":"` + quote + `"},{"level":"error","message":"` + quote + ` again"}]}`
+	u.fake.answers["events/agent/0"] = `[{"title":"` + quote + `","severity":"error","type":"project.error","resourceType":"project","resourceName":"gone"}]`
+	for tool, args := range map[string]map[string]any{"list_activities": {}, "get_activity": {"activity_id": "a1"}, "list_events": {}} {
+		if text, failed := u.call(tool, args); failed || !strings.Contains(text, "not shown") {
+			t.Errorf("%s: %s", tool, text)
+		}
+		if tool == "get_activity" {
+			continue
+		}
+		for search, want := range map[string]string{"planted-s": `"total":0`, "gone": `"total":1`} {
+			if text, _ := u.call(tool, map[string]any{"search": search}); !strings.Contains(text, want) {
+				t.Errorf("%s, search %s: %s", tool, search, text)
+			}
+		}
+	}
+	// That it was removed is no failure.
+	u.fake.answers["agents/0/activities/a1"] = `{"activity":{"id":"a1","type":"project_destroy","status":"success","resourceType":"project","resourceName":"gone","latestMessage":"Project removed"},"messages":[{"level":"info","message":"Volumes removed"}]}`
+	u.fake.answers["events/agent/0"] = `[{"title":"Project deleted: gone","severity":"warning","type":"project.delete","resourceType":"project","resourceName":"gone"}]`
+	if text, _ := u.call("get_activity", map[string]any{"activity_id": "a1"}); !strings.Contains(text, "Volumes removed") {
+		t.Error(text)
+	}
+	if text, _ := u.call("list_events", nil); !strings.Contains(text, "Project deleted: gone") {
+		t.Error(text)
+	}
+}
+
 // Arcane can put its global variables into every container; one marked as secret may have any name.
 func TestSecretsMarkedInArcane(t *testing.T) {
 	u := connect(t, true)

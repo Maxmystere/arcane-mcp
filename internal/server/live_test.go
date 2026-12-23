@@ -304,6 +304,22 @@ func (l *live) scenarios(host string) {
 	if n := l.total("list_events", map[string]any{"search": name}); n < 1 {
 		l.Error("no event")
 	}
+
+	// A failed download quotes the password, also in an event that does not name the project. call looks for it in every answer.
+	name = l.project("f")
+	l.answer = "create"
+	l.ok("create_project", map[string]any{"name": name, "compose": "services: {a: {image: 'busybox:${DB_PASSWORD:?set it}'}}\n", "env": map[string]any{"DB_PASSWORD": "CHANGE_ME"}})
+	arcaneAPI(l.T, "PATCH", "agents/"+l.env+"/projects/"+l.id(name), map[string]any{"envContent": "DB_PASSWORD=" + planted + "\n"})
+	l.answer = "yes"
+	l.wantError("start_project", map[string]any{"project": name}, "busybox:[hidden]")
+	for _, tool := range []string{"list_events", "list_activities"} {
+		if _, text, _ := l.call(tool, map[string]any{"limit": 200}); !strings.Contains(text, "busybox:[hidden]") {
+			l.Errorf("%s does not show the failure: %s", tool, text)
+		}
+		if n := l.total(tool, map[string]any{"search": planted[:9]}); n != 0 {
+			l.Errorf("%s: %d matches tell that a guess was right", tool, n)
+		}
+	}
 }
 
 // What concerns a whole host.

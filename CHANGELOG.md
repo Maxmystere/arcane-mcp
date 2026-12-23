@@ -16,6 +16,8 @@ versions follow [SemVer](https://semver.org/).
   in files with several YAML documents or that cannot be parsed.
 - **Searching activities and events no longer tells about secrets.** Arcane searches their texts with the secrets in them,
   so an agent could guess one piece by piece from the number of matches. Only what the agent can see is matched now.
+- **Failures that Arcane notes about an image** and not about the project, such as a failed download, no longer show the
+  project's secrets. The reason of a failure is left out when its project was removed: its secrets are unknown then.
 - **You are asked again** when the override file changed, or when something else would be cleaned up than what was shown.
   `update_project_images` starts nothing if the project's files changed during the download.
 - A folder below `~` is recognized as a host path.

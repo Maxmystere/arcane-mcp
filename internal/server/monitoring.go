@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,15 +34,17 @@ type activityItem struct {
 	text    string // what a search looks at: all of the texts, without secrets
 }
 
-// shortActivity needs about for the reasons of a failed project; other messages quote no variables.
+// shortActivity needs about for the reasons of a failure; other messages quote no variables.
 func shortActivity(a types.Activity, about func(project, text string, limit int) string) activityItem {
-	project := ""
-	if value(a.ResourceType) == "project" && a.Status == types.ActivityStatusFailed {
-		project = value(a.ResourceName)
+	project, subject := "", value(a.ResourceName)
+	if a.Status == types.ActivityStatusFailed {
+		if project = quoted(true, a.ResourceType, a.ResourceName); project == anyProject {
+			subject = about(project, subject, 200)
+		}
 	}
 	message, reason := about(project, a.LatestMessage, 0), about(project, value(a.Error), 0)
 	item := activityItem{
-		ID: a.ID, Type: string(a.Type), Status: string(a.Status), Subject: value(a.ResourceName), Message: oneLine(message, 300), Error: oneLine(reason, 500),
+		ID: a.ID, Type: string(a.Type), Status: string(a.Status), Subject: subject, Message: oneLine(message, 300), Error: oneLine(reason, 500),
 		Started: when(a.StartedAt), Seconds: value(a.DurationMs) / 1000,
 	}
 	item.text = strings.Join([]string{item.Type, item.Subject, message, reason}, "\n")
@@ -76,10 +79,7 @@ func (t *tools) getActivity(ctx context.Context, _ *mcp.CallToolRequest, in getA
 	if err != nil {
 		return nil, err
 	}
-	about, project := t.about(ctx, in.id()), ""
-	if value(found.Activity.ResourceType) == "project" {
-		project = value(found.Activity.ResourceName)
-	}
+	about, project := t.about(ctx, in.id()), quoted(found.Activity.Status == types.ActivityStatusFailed, found.Activity.ResourceType, found.Activity.ResourceName)
 	out := activityDetails{shortActivity(found.Activity, about), []string{}}
 	for _, m := range found.Messages {
 		line := about(project, m.Message, 300)
@@ -88,6 +88,7 @@ func (t *tools) getActivity(ctx context.Context, _ *mcp.CallToolRequest, in getA
 		}
 		out.Messages = append(out.Messages, line)
 	}
+	out.Messages = slices.Compact(out.Messages)
 	return out, nil
 }
 
@@ -111,13 +112,15 @@ func (t *tools) listEvents(ctx context.Context, _ *mcp.CallToolRequest, in listE
 	filter := map[string]string{"severity": in.Severity, "sort": "timestamp", "order": "desc", "includeTotal": "true"}
 	about := t.about(ctx, in.id())
 	return searched(ctx, t, in.page, in.Search, filter, func(e types.Event) (eventItem, string) {
-		project := ""
-		if value(e.ResourceType) == "project" && (e.Severity == "error" || e.Severity == "warning") {
-			project = value(e.ResourceName)
+		project, name := "", value(e.ResourceName)
+		if e.Severity == "error" || e.Severity == "warning" {
+			if project = quoted(e.Severity == "error", e.ResourceType, e.ResourceName); project == anyProject {
+				name = about(project, name, 0)
+			}
 		}
 		title, details := about(project, e.Title, 0), about(project, e.Description, 0)
 		return eventItem{when(e.Timestamp), e.Severity, e.Type, oneLine(title, 200), oneLine(details, 300), value(e.Username)},
-			strings.Join([]string{title, details, value(e.ResourceName), value(e.Username)}, "\n")
+			strings.Join([]string{title, details, name, value(e.Username)}, "\n")
 	}, "events", "agent", in.id())
 }
 

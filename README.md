@@ -133,7 +133,8 @@ Tools take an `env_id` for the host; without it they use the one Arcane runs on.
 
 - Secrets are recognised by their name (`DB_PASSWORD`, `API_KEY` …) and by common shapes such as
   `user:password@host` or a private key. A password under a name like `FOO`, or one an application prints alone in
-  its log, cannot be recognised.
+  its log, cannot be recognised. Nor can the values of a removed project, which old events about its
+  images may still quote.
 - An approval counts for exactly what was shown, for 15 minutes. If the project changed meanwhile, or you answer later,
   you are asked again.
 - In `.env` the agent can add, change or remove variables if you agree, but it cannot set or read a password. It may

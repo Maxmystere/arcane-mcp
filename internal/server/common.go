@@ -87,6 +87,14 @@ func searched[In, Out any](ctx context.Context, t *tools, p page, search string,
 	return out, nil
 }
 
+// quoted is the project whose values a text about a resource may quote.
+func quoted(failed bool, resourceType, resourceName *string) string {
+	if failed && value(resourceType) == "project" && value(resourceName) != "" {
+		return *resourceName
+	}
+	return anyProject
+}
+
 // on names a project and its host in a question.
 func (t *tools) on(ctx context.Context, project, env string) string {
 	return project + " on " + t.hostName(ctx, env)
@@ -102,7 +110,11 @@ func (t *tools) hostName(ctx context.Context, env string) string {
 // said is a text written by Arcane or a container, safe and short enough for an agent.
 func said(text string, limit int) string { return oneLine(compose.HideInText(text), limit) }
 
-// about returns said for texts about a project, which may quote any value of its .env file.
+// anyProject stands for texts that may quote a project's values, but do not say which project's.
+const anyProject = "*"
+
+// about returns said for texts about a project, which may quote any value of its .env file. If that cannot be read, as after
+// the project was removed, nothing tells what is a secret, and the text is left out.
 func (t *tools) about(ctx context.Context, env string) func(project, text string, limit int) string {
 	seen := map[string]func(string) string{}
 	return func(project, text string, limit int) string {
@@ -110,13 +122,27 @@ func (t *tools) about(ctx context.Context, env string) func(project, text string
 			return said(text, limit)
 		}
 		if seen[project] == nil {
-			var variables map[string]string
-			if found, err := t.arcane.Project(ctx, env, project); err == nil {
-				if files, err := t.files(ctx, env, found.ID); err == nil {
-					variables, _ = compose.Env(files.EnvContent)
+			var projects []types.Project
+			if project == anyProject {
+				projects, _ = arcane.All[types.Project](ctx, t.arcane, nil, "agents", env, "projects")
+			} else if found, err := t.arcane.Project(ctx, env, project); err == nil {
+				projects = append(projects, found)
+			}
+			variables, readable := map[string]string{}, project == anyProject
+			for _, p := range projects {
+				if files, err := t.files(ctx, env, p.ID); err == nil {
+					content, ok := compose.Env(files.EnvContent)
+					readable = readable || ok
+					for name, value := range content {
+						variables[p.Name+"."+name] = value // a dot separates a name from what stands before it, as in a label
+					}
 				}
 			}
-			seen[project] = t.hiding(ctx, env, variables)
+			if seen[project] = t.hiding(ctx, env, variables); !readable {
+				seen[project] = func(string) string {
+					return "(not shown: the project or its .env file cannot be read, so its secrets are unknown)"
+				}
+			}
 		}
 		return said(seen[project](text), limit)
 	}
