@@ -2,8 +2,13 @@
 package compose
 
 import (
+	"cmp"
+	"errors"
+	"io"
+	"maps"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -20,20 +25,44 @@ const (
 )
 
 var (
-	secretWord = map[string]bool{"pass": true, "pwd": true, "key": true, "auth": true, "dsn": true, "cookie": true, "pat": true}
+	secretWord = words("pass pwd pw key keys auth dsn cookie pat creds jwt")
 	// AUTH_URL, TOKEN_TTL or PASSWORD_FILE are about a secret and do not hold one. A login inside a URL is found anyway.
-	aboutSecret = map[string]bool{"file": true, "path": true, "dir": true, "url": true, "uri": true, "host": true, "port": true, "user": true, "username": true,
-		"name": true, "enabled": true, "length": true, "ttl": true, "expiry": true, "expiration": true, "timeout": true, "method": true, "mode": true, "type": true, "algorithm": true}
-	reference    = regexp.MustCompile(`\$\{[^{}]*\}`)
-	secretPart   = regexp.MustCompile(`password|passwd|passphrase|requirepass|secret|token|apikey|credential|privatekey|authorization`)
+	aboutSecret = words("file path dir url uri host port user username name enabled length ttl expiry expiration timeout method mode type algorithm issuer in days hours minutes seconds size limit")
+	// DBPASS and MASTERKEY are written as one word.
+	endsSecret   = regexp.MustCompile(`(key|pass)$`)
+	endsHarmless = regexp.MustCompile(`(monkey|donkey|turkey|hotkey|whiskey|compass|bypass|overpass|keepass)$`)
+	secretPart   = regexp.MustCompile(`password|passwd|passphrase|requirepass|masterauth|secret|token|apikey|credential|privatekey|authorization`)
 	basicAuth    = regexp.MustCompile(`(basicauth|digestauth)\.users$`)
-	onlyVariable = regexp.MustCompile(`^\$(\w+|\{\w+(:?\?[^{}]*)?\})$`)
-	urlLogin     = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@"']+)@`)
-	pemBlock     = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?(-----END [A-Z0-9 ]+-----|\z)`)
-	xmlElement   = regexp.MustCompile(`<([\w.-]+)>([^<]+)</`)
-	quotedPair   = regexp.MustCompile(`(["']([\w.-]+)["']\s*:\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,{}\[\]"']+)`)
-	assignment   = regexp.MustCompile(`^(\s*(?:[#;-]\s*|export\s+)*["']?([\w.-]+)["']?\s*[:=]\s*)(\S.*)$`)
+
+	reference = regexp.MustCompile(`\$\{[^{}]*\}`)
+	variable  = regexp.MustCompile(`\$\$?(\w+|\{\w+(:?\?[^{}]*)?\})`) // without a default value, which would be a secret itself
+	scheme    = regexp.MustCompile(`^(?i)(bearer|basic|digest|token)\s+`)
+
+	pemBlock   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?(-----END [A-Z0-9 ]+-----|\z)`)
+	urlLogin   = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@"':]*)(:[^\s"']*)?@`)
+	urlPort    = regexp.MustCompile(`^:\d{1,5}[/?]`)
+	assignment = regexp.MustCompile(`^(\s*(?:[#;-]\s*|export\s+)*["']?([\w.-]+)["']?\s*(?:=|:\s)\s*)(\S.*)$`)
+
+	// Group 1 is the name and group 2 the value.
+	anyValue = `\[hidden\]|\\+"[^"]*"|"(?:[^"\\]|\\.)*"?|'[^']*'?|(?i:bearer|basic|digest|token)\s+\S+|[^\s"']\S*`
+	xmlPair  = regexp.MustCompile(`<([\w.-]+)>([^<]+)</`)
+	xmlEntry = regexp.MustCompile(`(?i:key|name)=["']([\w.-]+)["']\s+value=("[^"]*"|'[^']*')`)
+	pair     = regexp.MustCompile(`([\w.-]+)(?:\\*["']?\s*=\s*|\\*["']\s*[:,]\s*|\s*:\s+)(` + anyValue + `)`)
+	flag     = regexp.MustCompile(`(?:^|\s)(--?[A-Za-z][\w-]*|requirepass|masterauth)\s+(` + anyValue + `)`)
+	// In a message "password:x" is a password; in a compose file "secrets:/run/x" is a volume and "my-token:1.2" an image.
+	tightPair = regexp.MustCompile(`(?i)([\w.-]*(?:password|passwd|pwd|secret|token|api_?key)):([^\s/]\S*)`)
+	// These hold a secret whatever the name.
+	command = regexp.MustCompile(`((?:mysql|mariadb)\S*\s(?:.*\s)?-p|curl\s(?:.*\s)?(?:-u|--user)[\s=]*["']?[^\s:]+:)([^\s"']+)`)
+	hookURL = regexp.MustCompile(`(https://(?:(?:\w+\.)?discord(?:app)?\.com/api/webhooks/[^\s"'/]+/|hooks\.slack\.com/\w+/[^\s"'/]+/[^\s"'/]+/|api\.telegram\.org/bot))([^\s"'/]+)`)
 )
+
+func words(list string) map[string]bool {
+	set := map[string]bool{}
+	for _, word := range strings.Fields(list) {
+		set[word] = true
+	}
+	return set
+}
 
 // SecretName reports whether a variable, key, label or flag of this name holds a secret.
 func SecretName(name string) bool {
@@ -58,7 +87,7 @@ func SecretName(name string) bool {
 		return false
 	}
 	for _, word := range words {
-		if secretWord[word] {
+		if secretWord[word] || endsSecret.MatchString(word) && !endsHarmless.MatchString(word) {
 			return true
 		}
 	}
@@ -67,73 +96,109 @@ func SecretName(name string) bool {
 
 // literal reports whether a value under a secret's name is the secret itself and not a reference to it.
 func literal(value string) bool {
-	value = strings.Trim(strings.TrimSpace(value), `"'`)
-	switch strings.ToLower(value) {
-	case "", "true", "false", "null", strings.ToLower(Placeholder), Hidden:
-		return false
-	}
-	return !onlyVariable.MatchString(value)
+	value = strings.TrimRight(strings.Trim(strings.TrimSpace(value), `\"'`), `,;)"'`)
+	return !harmless(value) && strings.IndexFunc(variable.ReplaceAllString(scheme.ReplaceAllString(value, ""), ""), func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) >= 0
 }
 
-// hideInText hides secrets in one string: URL logins, NAME=value, --flag value, name: value, private keys.
+func harmless(value string) bool {
+	switch strings.ToLower(value) {
+	case "", "true", "false", "null", strings.ToLower(Placeholder), Hidden:
+		return true
+	}
+	return false
+}
+
+// hideInText hides secrets in one string of a file: URL logins, NAME=value, --flag value, name: value, private keys.
 func hideInText(text string) string {
-	text = pemBlock.ReplaceAllString(text, Hidden)
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(pemBlock.ReplaceAllString(text, Hidden), "\n")
 	for i, line := range lines {
+		// "${NAME:?Set the password: ...}" is one word and not a text to search.
+		var references []string
+		line = reference.ReplaceAllStringFunc(line, func(match string) string {
+			references = append(references, match)
+			return "\x00" + string(rune(0xE000+len(references)-1))
+		})
+		restore := func(text string) string {
+			for i, original := range references {
+				text = strings.ReplaceAll(text, "\x00"+string(rune(0xE000+i)), original)
+			}
+			return text
+		}
+		secret := func(_, value string) bool { return literal(restore(value)) }
+		named := func(name, value string) bool { return SecretName(name) && secret(name, value) }
+
 		line = urlLogin.ReplaceAllStringFunc(line, func(match string) string {
-			parts := urlLogin.FindStringSubmatch(match)
-			user, password, found := strings.Cut(parts[2], ":")
-			if !found && !literal(user) || found && !literal(password) {
+			m := urlLogin.FindStringSubmatch(match)
+			if m[3] == "" && !secret("", m[2]) || m[3] != "" && (!secret("", m[3][1:]) || urlPort.MatchString(m[3])) {
 				return match
 			}
-			return parts[1] + Hidden + "@"
+			return m[1] + Hidden + "@"
 		})
-		line = hideValue(xmlElement, line, func(m []string) (string, string, string) { return "<" + m[1] + ">", m[2], "</" })
-		line = hideValue(quotedPair, line, func(m []string) (string, string, string) { return m[1], m[3], "" })
-		if m := assignment.FindStringSubmatch(line); m != nil && SecretName(m[2]) && literal(m[3]) {
-			lines[i] = m[1] + Hidden
-			continue
+		for _, pattern := range []*regexp.Regexp{hookURL, command} {
+			line = hide(line, pattern, secret)
 		}
-		// "${NAME:?Set the password}" is one word.
-		line = reference.ReplaceAllStringFunc(line, func(match string) string { return strings.ReplaceAll(match, " ", "\x00") })
-		words := strings.Split(line, " ")
-		for w, word := range words {
-			name, value, found := strings.Cut(word, "=")
-			if found && SecretName(name) && literal(value) {
-				words[w] = name + "=" + Hidden
-			} else if !found && strings.HasPrefix(word, "-") && w+1 < len(words) && SecretName(word) && literal(words[w+1]) {
-				words[w+1] = Hidden
-			}
+		for _, pattern := range []*regexp.Regexp{xmlPair, xmlEntry} {
+			line = hide(line, pattern, named)
 		}
-		lines[i] = strings.ReplaceAll(strings.Join(words, " "), "\x00", " ")
+		if m := assignment.FindStringSubmatch(line); m != nil && named(m[2], m[3]) {
+			line = m[1] + Hidden
+		}
+		lines[i] = restore(hide(hide(line, pair, named), flag, named))
 	}
 	return strings.Join(lines, "\n")
 }
 
-// hideValue hides the values a pattern finds under a secret's name: parts splits a match into the name, the value and the rest.
-func hideValue(pattern *regexp.Regexp, line string, parts func([]string) (string, string, string)) string {
-	return pattern.ReplaceAllStringFunc(line, func(match string) string {
-		m := pattern.FindStringSubmatch(match)
-		before, value, after := parts(m)
-		if !SecretName(strings.Trim(before, `<>"': `)) || !literal(value) {
-			return match
+// hide replaces the values a pattern finds, where is says so. After a harmless name the search goes on inside its value.
+func hide(line string, pattern *regexp.Regexp, is func(name, value string) bool) string {
+	var out strings.Builder
+	for {
+		m := pattern.FindStringSubmatchIndex(line)
+		if m == nil {
+			return out.String() + line
 		}
-		return before + `"` + Hidden + `"` + after
-	})
+		next := m[3]
+		if value := line[m[4]:m[5]]; is(line[m[2]:m[3]], value) {
+			quote := value[:len(value)-len(strings.TrimLeft(value, `\"'`))]
+			out.WriteString(line[:m[4]] + quote + Hidden + quote)
+			next = m[5]
+		} else {
+			out.WriteString(line[:next])
+		}
+		line = line[next:]
+	}
 }
 
-// HideValues hides the values of secret variables wherever a text quotes them.
-func HideValues(text string, env map[string]string) string {
+// hideKnown hides the values of secret variables wherever a text quotes them, the longest first.
+func hideKnown(text string, env map[string]string) string {
+	var known []string
 	for name, value := range env {
-		if SecretName(name) && value != "" && value != Placeholder {
-			text = strings.ReplaceAll(text, value, Hidden)
+		if !SecretName(name) {
+			m := urlLogin.FindStringSubmatch(value)
+			if m == nil || m[3] == "" || urlPort.MatchString(m[3]) {
+				continue
+			}
+			value = m[3][1:]
+		}
+		if len(value) >= 4 && !harmless(value) { // shorter ones would hide half of the text
+			known = append(known, value)
 		}
 	}
-	return hideInText(text)
+	slices.SortFunc(known, func(a, b string) int { return cmp.Or(len(b)-len(a), strings.Compare(a, b)) })
+	for _, value := range known {
+		text = strings.ReplaceAll(text, value, Hidden)
+	}
+	return text
 }
 
+// HideValues hides the values of secret variables and whatever else looks like a secret.
+func HideValues(text string, env map[string]string) string { return hideInText(hideKnown(text, env)) }
+
 // HideInText hides secrets in a message or a file without a known structure.
-func HideInText(text string) string { return hideInText(text) }
+func HideInText(text string) string {
+	return hide(hideInText(text), tightPair, func(_, value string) bool { return literal(value) })
+}
 
 // hideInNode hides the secrets of a YAML tree in place and returns the names they stood under.
 func hideInNode(node *yaml.Node, name string) (found []string) {
@@ -168,6 +233,10 @@ func hideInNode(node *yaml.Node, name string) (found []string) {
 			}
 			found = append(found, hideInNode(item, inherited)...)
 		}
+	case yaml.AliasNode: // DB_PASSWORD: *pw
+		if node.Alias.Kind == yaml.ScalarNode {
+			found = hideInNode(node.Alias, name)
+		}
 	case yaml.DocumentNode:
 		for _, item := range node.Content {
 			found = append(found, hideInNode(item, "")...)
@@ -191,10 +260,22 @@ func hideInComments(node *yaml.Node) {
 	}
 }
 
+// parse reads a file with one YAML document. Compose merges further ones, which nobody here would look at.
+func parse(text string, into any) error {
+	file := yaml.NewDecoder(strings.NewReader(text))
+	if err := file.Decode(into); err != nil && err != io.EOF {
+		return err
+	}
+	if file.Decode(new(yaml.Node)) != io.EOF {
+		return errors.New("it holds more than one YAML document (---)")
+	}
+	return nil
+}
+
 // HideInYAML returns the text without its secrets, and the names of what was hidden. Without secrets the text is untouched.
 func HideInYAML(text string) (string, []string, error) {
 	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+	if err := parse(text, &doc); err != nil {
 		return "", nil, err
 	}
 	before, err := yaml.Marshal(&doc)
@@ -214,10 +295,26 @@ func HideInYAML(text string) (string, []string, error) {
 
 // HideInFile hides secrets in a file of a project directory; what cannot be parsed is treated as plain text.
 func HideInFile(name, text string) string {
-	if ext := path.Ext(name); ext == ".yaml" || ext == ".yml" || ext == ".json" {
-		if safe, _, err := HideInYAML(text); err == nil {
-			return hideInText(safe)
+	for _, part := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if SecretName(strings.TrimSuffix(part, path.Ext(part))) { // secrets/db.txt, api_token
+			return Hidden
 		}
 	}
-	return hideInText(text)
+	switch ext := path.Ext(name); {
+	case ext == ".env" || strings.HasPrefix(path.Base(strings.ReplaceAll(name, `\`, "/")), ".env"):
+		env, ok := Env(text)
+		if !ok {
+			return Hidden
+		}
+		var lines strings.Builder
+		for _, name := range slices.Sorted(maps.Keys(env)) {
+			lines.WriteString(name + "=" + HideInEnv(env)[name] + "\n")
+		}
+		return lines.String()
+	case ext == ".yaml" || ext == ".yml" || ext == ".json":
+		if safe, _, err := HideInYAML(text); err == nil {
+			return safe
+		}
+	}
+	return HideInText(text)
 }

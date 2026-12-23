@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// Diff lists the lines that differ, "- old" and "+ new", at most limit of them.
-func Diff(before, after string, limit int) []string {
+// Diff lists the lines that differ, "- old" and "+ new".
+func Diff(before, after string) []string {
 	a, b := strings.Split(strings.TrimRight(before, "\n"), "\n"), strings.Split(strings.TrimRight(after, "\n"), "\n")
 	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
 		a, b = a[1:], b[1:]
@@ -39,9 +39,6 @@ func Diff(before, after string, limit int) []string {
 		default:
 			lines, j = append(lines, "+ "+b[j]), j+1
 		}
-	}
-	if len(lines) > limit {
-		lines = append(lines[:limit], fmt.Sprintf("... and %d more changed lines", len(lines)-limit))
 	}
 	return lines
 }

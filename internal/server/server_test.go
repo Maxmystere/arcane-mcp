@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/Maxmystere/arcane-mcp/internal/arcane"
+	"github.com/Maxmystere/arcane-mcp/internal/compose"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -34,13 +35,13 @@ type fakeArcane struct {
 const leak = "DB_PASSWORD=" + planted + " postgres://me:" + planted + "@db/x"
 
 func newFake(t *testing.T) *fakeArcane {
-	activity := `{"id":"a1","type":"project_deploy","status":"failed","resourceName":"demo","latestMessage":"` + leak + `","error":"` + leak + `","startedAt":"2026-01-02T03:04:05Z","metadata":{"x":"` + leak + `"}}`
+	activity := `{"id":"a1","type":"project_deploy","status":"failed","resourceType":"project","resourceName":"demo","latestMessage":"` + leak + `","error":"` + leak + `","startedAt":"2026-01-02T03:04:05Z","metadata":{"x":"` + leak + `"}}`
 	return &fakeArcane{t: t, compose: "services:\n  a:\n    image: x\n", answers: map[string]string{
 		"agents":    `[{"id":"0","name":"local","status":"online","enabled":true}]`,
 		"agents/0":  `{"id":"0","name":"nas"}`,
 		"variables": `[]`,
 		"agents/0/containers": `[{"id":"c1","names":["/web-1"],"image":"x","imageId":"i1","state":"running","labels":{"com.docker.compose.project":"web","com.docker.compose.service":"w","traefik.http.routers.w.rule":"Host(` + "`taken.test`" + `)","x.password":"` + planted + `"}},
-			{"id":"c2","names":["/old-job"],"state":"exited","labels":{},"mounts":[{"type":"volume","name":"job-data"}]}]`,
+			{"id":"c2","names":["/old-job"],"image":"handmade:1","imageId":"i9","state":"exited","labels":{},"mounts":[{"type":"volume","name":"job-data"}]}]`,
 		"agents/0/containers/web-1": `{"id":"c1","name":"/web-1","image":"x","state":{"status":"running","running":true},"labels":{"x.password":"` + planted + `","com.docker.x":"y"},"secretEnvKeys":["PLAIN"],
 			"config":{"cmd":["run","--token","` + planted + `"],"env":["DB_PASSWORD=` + planted + `","PLAIN=` + planted + `","TZ=Europe/Paris","A_URL=redis://:` + planted + `@r"]},
 			"mounts":[{"type":"volume","name":"v1","destination":"/data"}],"networkSettings":{"networks":{"n":{"ipAddress":"10.0.0.2"}}}}`,
@@ -88,7 +89,7 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST agents/0/projects/p1/deploy", "POST agents/0/projects/p2/deploy":
 		fmt.Fprintf(w, `{"activityId":"a1"}`+"\n"+`{"log":"%s"}`+"\n"+`{"done":true}`+"\n", leak)
 	case "POST agents/0/projects/p1", "DELETE agents/0/projects/p1", "POST agents/0/system/prune", "POST agents/0/system/upgrade/jobs":
-		data(map[string]any{"activityId": "a1", "message": leak, "status": "queued"})
+		data(map[string]any{"activityId": "a1", "message": leak, "status": "queued", "success": true})
 	case "PATCH agents/0/projects/p1":
 		data(project)
 	case "POST agents/0/images/updates/check":
@@ -280,7 +281,7 @@ func TestWarningsAreNeverCut(t *testing.T) {
 	for range 50 {
 		c.warnings, c.details = append(c.warnings, "w"), append(c.details, "d")
 	}
-	if question := c.question(); strings.Count(question, "WARNING") != 50 || !strings.Contains(question, "and 30 more") {
+	if question := c.question(); strings.Count(question, "WARNING") != 51 || !strings.Contains(question, "10 more lines are NOT SHOWN") {
 		t.Error(question)
 	}
 }
@@ -471,7 +472,7 @@ func TestPruneQuestion(t *testing.T) {
 	u := connect(t, true)
 	u.answer = []any{"no"}
 	u.call("prune_system", nil)
-	for _, want := range []string{"Clean up host nas?", "Stopped containers (1): old-job", "Unused networks (1): old_default", "1.5 GB (1): mine:1", "cannot be restored: v1", "goes too: job-data", "by hand: mine:1"} {
+	for _, want := range []string{"Clean up host nas?", "Stopped containers (1): old-job", "Unused networks (1): old_default", "1.5 GB (1): mine:1", "cannot be restored: v1", "goes too: job-data", "these images go too: handmade:1", "by hand: mine:1"} {
 		if !strings.Contains(u.questions[0], want) {
 			t.Errorf("no %q in\n%s", want, u.questions[0])
 		}
@@ -533,6 +534,61 @@ func TestLogs(t *testing.T) {
 		t.Error(text)
 	}
 	if text, failed := u.call("get_container_logs", map[string]any{"container": "web-1", "search": "absent"}); failed || !strings.Contains(text, `"shown":0`) {
+		t.Error(text)
+	}
+}
+
+// A value of .env or of the container's variables is hidden even where nothing around it says what it is.
+func TestKnownValuesAreHidden(t *testing.T) {
+	u := connect(t, true)
+	u.fake.env = "DB_PASSWORD=" + planted + "\n"
+	for path, answer := range u.fake.answers {
+		u.fake.answers[path] = strings.ReplaceAll(answer, leak, "invalid reference: repo/"+planted+":x")
+	}
+	u.fake.answers["events/agent/0"] = strings.Replace(u.fake.answers["events/agent/0"], `{`, `{"resourceType":"project","resourceName":"demo",`, 1)
+	for tool, args := range map[string]map[string]any{"get_activity": {"activity_id": "a1"}, "list_activities": nil, "list_events": nil} {
+		if text, failed := u.call(tool, args); failed || strings.Contains(text, planted) || !strings.Contains(text, "repo/[hidden]") {
+			t.Errorf("%s: %s", tool, text)
+		}
+	}
+}
+
+func TestSearchCannotGuessASecret(t *testing.T) {
+	u := connect(t, true)
+	for _, guess := range []string{"planted-s", "DB_PASSWORD=p"} {
+		if text, failed := u.call("get_container_logs", map[string]any{"container": "web-1", "search": guess}); failed || !strings.Contains(text, `"matching_lines":0`) {
+			t.Errorf("%s: %s", guess, text)
+		}
+	}
+	keep := wantedLines("", nil)
+	for _, line := range []string{"-----BEGIN PRIVATE KEY-----", planted, "-----END PRIVATE KEY-----"} {
+		if got, _ := keep(line); got != compose.Hidden {
+			t.Error(got)
+		}
+	}
+	if got, ok := keep("after"); got != "after" || !ok {
+		t.Error(got)
+	}
+}
+
+// Following a redirect turned every change into a GET that did nothing.
+func TestRedirectIsAnError(t *testing.T) {
+	var asked int
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		http.Redirect(w, r, "/other", http.StatusMovedPermanently)
+	}))
+	defer web.Close()
+	_, err := arcane.Send[any](t.Context(), arcane.New(web.URL, "k"), http.MethodPost, nil, nil, "agents")
+	if err == nil || !strings.Contains(err.Error(), "ARCANE_BASE_URL") || asked != 1 {
+		t.Error(err, asked)
+	}
+}
+
+func TestHonestAboutHalfDoneChanges(t *testing.T) {
+	u := connect(t, true)
+	u.answer = []any{"volumes"}
+	if text, _ := u.call("prune_system", nil); !strings.Contains(text, "partly_or_not_removed") {
 		t.Error(text)
 	}
 }

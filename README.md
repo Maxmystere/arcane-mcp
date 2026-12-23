@@ -81,7 +81,7 @@ The server speaks plain HTTP. Keep it in a private Docker network, or put a prox
 
 | Variable | |
 |---|---|
-| `ARCANE_BASE_URL` | Address of Arcane, such as `http://arcane:3552` |
+| `ARCANE_BASE_URL` | Address of Arcane itself, such as `http://arcane:3552`; one that redirects is refused |
 | `ARCANE_API_KEY` | The API key |
 | `ARCANE_MCP_LISTEN` | Address to listen on; `:8000` in the image. Empty: MCP over standard input and output |
 | `ARCANE_MCP_HTTP_TOKEN` | What clients must send, at least 16 characters |

@@ -112,6 +112,9 @@ func (t *tools) pruneSystem(ctx context.Context, req *mcp.CallToolRequest, in ho
 	if err != nil {
 		return nil, err
 	}
+	if !started.Success || len(started.Errors) > 0 {
+		return nil, fmt.Errorf("the clean-up failed, some things may be removed already: %s", strings.Join(started.Errors, "; "))
+	}
 	// Arcane answers at once and removes in the background.
 	id := value(started.ActivityID)
 	for wait := time.Now().Add(2 * time.Minute); id != "" && time.Now().Before(wait); {
@@ -120,7 +123,11 @@ func (t *tools) pruneSystem(ctx context.Context, req *mcp.CallToolRequest, in ho
 			return nil, fmt.Errorf("it was started (activity %s), but its end is unknown: %w", id, err)
 		}
 		if a := run.Activity; a.Status != types.ActivityStatusQueued && a.Status != types.ActivityStatusRunning {
-			return map[string]any{"removed": picked, "result": shortActivity(a)}, nil
+			key := "removed"
+			if a.Status != types.ActivityStatusSuccess {
+				key = "partly_or_not_removed"
+			}
+			return map[string]any{key: picked, "result": shortActivity(a, t.about(ctx, in.id()))}, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -133,7 +140,7 @@ func (t *tools) pruneSystem(ctx context.Context, req *mcp.CallToolRequest, in ho
 
 // prunable fills in what could go and offers only what exists.
 func (t *tools) prunable(ctx context.Context, env string, c *change) error {
-	containers, err := arcane.All[types.ContainerSummary](ctx, t.arcane, nil, "agents", env, "containers")
+	containers, err := arcane.All[types.ContainerSummary](ctx, t.arcane, map[string]string{"includeInternal": "true", "includeHidden": "true"}, "agents", env, "containers")
 	if err != nil {
 		return err
 	}
@@ -146,7 +153,7 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 	if err != nil {
 		return err
 	}
-	volumes, err := arcane.All[types.Volume](ctx, t.arcane, idle, "agents", env, "volumes")
+	volumes, err := arcane.All[types.Volume](ctx, t.arcane, map[string]string{"inUse": "false", "includeInternal": "true"}, "agents", env, "volumes")
 	if err != nil {
 		return err
 	}
@@ -155,14 +162,29 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 		return err
 	}
 
-	var stopped, freed, free, untagged, tagged, local, data []string
-	for _, item := range containers {
-		if slices.Contains([]string{"exited", "created", "dead"}, item.State) {
-			stopped = append(stopped, containerName(item))
+	var stopped, freed, released, free, untagged, tagged, local, data []string
+	needed := map[string]bool{} // by containers that stay
+	idling := func(c types.ContainerSummary) bool {
+		return slices.Contains([]string{"exited", "created", "dead"}, c.State)
+	}
+	for _, stays := range []bool{true, false} {
+		for _, item := range containers {
+			if idling(item) == stays {
+				continue
+			}
+			if !stays {
+				stopped = append(stopped, containerName(item))
+			}
+			if stays {
+				needed[item.ImageID] = true
+			} else if !needed[item.ImageID] {
+				needed[item.ImageID], released = true, append(released, item.Image)
+			}
 			for _, m := range item.Mounts {
-				if m.Type == "volume" {
+				if m.Type == "volume" && !stays && !needed[m.Name] {
 					freed = append(freed, m.Name)
 				}
+				needed[m.Name] = true
 			}
 		}
 	}
@@ -215,6 +237,7 @@ func (t *tools) prunable(ctx context.Context, env string, c *change) error {
 	}
 	warn("Not downloadable again, built or loaded by hand: ", local)
 	warn("Unused volume, its data cannot be restored: ", data)
+	warn("With stopped containers and images both chosen, these images go too: ", released)
 	warn("With stopped containers and volumes both chosen, this data goes too: ", freed)
 	return nil
 }

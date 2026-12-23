@@ -67,6 +67,23 @@ func (t *tools) hostName(ctx context.Context, env string) string {
 // said is a text written by Arcane or a container, safe and short enough for an agent.
 func said(text string, limit int) string { return oneLine(compose.HideInText(text), limit) }
 
+// about returns said for texts about a project, which may quote any value of its .env file.
+func (t *tools) about(ctx context.Context, env string) func(project, text string, limit int) string {
+	seen := map[string]map[string]string{}
+	return func(project, text string, limit int) string {
+		variables, known := seen[project]
+		if !known && project != "" && text != "" {
+			if found, err := t.arcane.Project(ctx, env, project); err == nil {
+				if files, err := t.files(ctx, env, found.ID); err == nil {
+					variables, _ = compose.Env(files.EnvContent)
+				}
+			}
+			seen[project] = variables
+		}
+		return said(compose.HideValues(text, variables), limit)
+	}
+}
+
 func value[T any](p *T) (v T) {
 	if p != nil {
 		v = *p

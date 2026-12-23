@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -15,7 +16,6 @@ import (
 	"github.com/compose-spec/compose-go/v2/template"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/sirupsen/logrus"
-	"go.yaml.in/yaml/v3"
 )
 
 func init() { logrus.SetOutput(io.Discard) } // compose-go logs unset variables; Check reports them
@@ -60,7 +60,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	sources, included, unset := []types.ConfigFile{}, false, []string{}
 	for i, text := range files {
 		var raw map[string]any
-		if err := yaml.Unmarshal([]byte(text), &raw); err != nil {
+		if err := parse(text, &raw); err != nil {
 			return report, fmt.Errorf("the compose file is not valid YAML: %w", err)
 		}
 		sources = append(sources, types.ConfigFile{Filename: fmt.Sprintf("compose%d.yaml", i), Content: []byte(text)})
@@ -92,10 +92,13 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	if included {
 		report.Warnings = append(report.Warnings, "It includes other compose files, which were not checked.")
 	}
-	for _, service := range project.Services {
+	for _, service := range project.AllServices() {
 		line := service.Name + ": " + service.Image
 		if service.Build != nil {
 			line += " (built here)"
+		}
+		if len(service.Profiles) > 0 {
+			line += " (only with the profile " + strings.Join(service.Profiles, " or ") + ")"
 		}
 		for _, port := range service.Ports {
 			line += fmt.Sprintf(", port %s->%d", port.Published, port.Target)
@@ -115,6 +118,9 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	mounts := map[string]string{}
 	for key, volume := range project.Volumes {
 		mounts["Volume "+key] = volume.DriverOpts["device"]
+		if strings.Contains(volume.DriverOpts["o"], "dir=/") {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Volume %.60s shows host folders (%.120s).", key, volume.DriverOpts["o"]))
+		}
 	}
 	for key, config := range project.Configs {
 		mounts["Config "+key] = slashed(config.File)
@@ -138,7 +144,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	}
 	for _, lines := range [][]string{report.Services, report.Warnings} {
 		for i := range lines {
-			lines[i] = HideValues(lines[i], known) // ${DB_PASSWORD} may stand anywhere, even in an image name
+			lines[i] = hideKnown(lines[i], known) // ${DB_PASSWORD} may stand anywhere, even in an image name
 		}
 	}
 	return report, nil
@@ -150,12 +156,61 @@ func spaceless(rule string) string {
 
 // dangers lists the settings that give a service power over the host.
 func dangers(s types.ServiceConfig) (found []string) {
+	found = powers(s.ContainerSpec)
+	for _, hook := range s.PreStart {
+		for _, danger := range powers(hook.ContainerSpec) {
+			found = append(found, "has a pre_start hook that "+danger)
+		}
+	}
+	for _, hook := range slices.Concat(s.PostStart, s.PreStop) {
+		if hook.Privileged {
+			found = append(found, "runs a privileged hook: full control of the host")
+		}
+	}
+	if s.Provider != nil {
+		found = append(found, "runs the program "+s.Provider.Type+" next to Arcane")
+	}
+	if s.Extends != nil {
+		found = append(found, "extends another file, which was not checked")
+	}
+	if b := s.Build; b != nil {
+		if b.Privileged || b.Network == "host" || len(b.Entitlements) > 0 {
+			found = append(found, "is built with extra rights on the host")
+		}
+		for _, folder := range append(slices.Sorted(maps.Values(b.AdditionalContexts)), b.Context) {
+			if folder = slashed(folder); sensitive(folder) {
+				found = append(found, "is built from "+onHost(folder))
+			}
+		}
+	}
+	return found
+}
+
+func powers(s types.ContainerSpec) (found []string) {
 	if s.Privileged {
 		found = append(found, "runs privileged: full control of the host")
 	}
-	for setting, value := range map[string]string{"network": s.NetworkMode, "pid": s.Pid, "ipc": s.Ipc, "user": s.UserNSMode} {
+	if s.UseAPISocket {
+		found = append(found, "gets the Docker socket: full control of the host")
+	}
+	for setting, value := range map[string]string{"network": s.NetworkMode, "pid": s.Pid, "ipc": s.Ipc, "user": s.UserNSMode, "cgroup": s.Cgroup, "uts": s.Uts} {
 		if value == "host" {
 			found = append(found, "shares the host's "+setting+" namespace")
+		} else if other, ok := strings.CutPrefix(value, "container:"); ok {
+			found = append(found, "shares the "+setting+" namespace of the container "+other)
+		}
+	}
+	for _, from := range s.VolumesFrom {
+		if other, ok := strings.CutPrefix(from, "container:"); ok {
+			found = append(found, "gets all volumes of the container "+other)
+		}
+	}
+	for _, rule := range s.DeviceCgroupRules {
+		found = append(found, "may use host devices ("+rule+")")
+	}
+	for _, file := range s.EnvFiles {
+		if file.Path = slashed(file.Path); sensitive(file.Path) {
+			found = append(found, "reads variables from "+onHost(file.Path))
 		}
 	}
 	for _, capability := range s.CapAdd {
@@ -182,17 +237,6 @@ func dangers(s types.ServiceConfig) (found []string) {
 		} else if sensitive(volume.Source) {
 			found = append(found, "mounts "+onHost(volume.Source))
 		}
-	}
-	for _, hook := range slices.Concat(s.PostStart, s.PreStop) {
-		if hook.Privileged {
-			found = append(found, "runs a privileged hook: full control of the host")
-		}
-	}
-	if s.Provider != nil {
-		found = append(found, "runs the program "+s.Provider.Type+" next to Arcane")
-	}
-	if s.Extends != nil {
-		found = append(found, "extends another file, which was not checked")
 	}
 	return found
 }
@@ -223,12 +267,15 @@ func sensitive(folder string) bool {
 	if folder == outside || strings.HasPrefix(folder, outside+"/") {
 		return !strings.HasPrefix(folder+"/", own+"/")
 	}
-	for _, root := range []string{"/etc", "/root", "/boot", "/dev", "/proc", "/sys", "/run", "/var/run", "/var/lib/docker", "/usr", "/bin", "/lib"} {
+	for _, root := range []string{"/etc", "/root", "/boot", "/dev", "/proc", "/sys", "/run", "/var/run", "/var/lib/docker", "/var/spool", "/usr", "/bin", "/sbin", "/lib", "/lib64"} {
 		if folder == root || strings.HasPrefix(folder, root+"/") {
 			return folder != "/etc/localtime" && folder != "/etc/timezone"
 		}
 	}
-	return folder == "/" || folder == "/home" || folder == "/var" || folder == "/var/lib"
+	if parts := strings.Split(folder, "/"); parts[1] == "home" { // /home/me/app is fine, /home/me and /home/me/.ssh are not
+		return len(parts) < 4 || strings.HasPrefix(parts[3], ".")
+	}
+	return folder == "/" || folder == "/var" || folder == "/var/lib"
 }
 
 // NormalName is the name as compose would write it.

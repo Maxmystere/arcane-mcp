@@ -23,7 +23,7 @@ func HideInEnv(env map[string]string) map[string]string {
 		if SecretName(name) && value != "" && value != Placeholder { // even "$x": nothing is a reference any more
 			value = Hidden
 		}
-		safe[name] = hideInText(value)
+		safe[name] = HideValues(value, env) // it may repeat another variable
 	}
 	return safe
 }
@@ -59,7 +59,10 @@ func clean(name, value string) (string, error) {
 		return "", fmt.Errorf("the value of %.60s may not contain line breaks or single quotes", name)
 	}
 	if SecretName(name) && literal(value) || hideInText(value) != value {
-		return "", fmt.Errorf("%.60s is a secret: send exactly %s as its value (what arrived is something else, %d characters long). The user sets the real one in Arcane; no tool can", name, Placeholder, len(value))
+		return "", fmt.Errorf("%.60s is a secret, so send exactly %s as its value (what arrived is something else, %d characters long). The user sets the real one in Arcane; no tool can", name, Placeholder, len(value))
+	}
+	if strings.Contains(value, Hidden) {
+		return "", fmt.Errorf("the value of %.60s contains %s: it was copied from an answer that hides a secret", name, Hidden)
 	}
 	return value, nil
 }
@@ -81,23 +84,27 @@ func SetEnv(text string, set map[string]string, remove []string) (EnvEdit, error
 	}
 	wanted := maps.Clone(old)
 	for _, name := range slices.Sorted(maps.Keys(set)) {
-		value, err := clean(name, set[name])
-		if err != nil {
-			return edit, err
-		}
 		before, exists := old[name]
-		if value == Placeholder && before != "" && before != Placeholder {
+		value := set[name]
+		if SecretName(name) && masked.MatchString(strings.TrimSpace(value)) {
+			value = Placeholder
+		}
+		if (strings.Contains(value, Placeholder) || strings.Contains(value, Hidden)) && before != "" && !strings.Contains(before, Placeholder) {
 			edit.Kept = append(edit.Kept, name)
 			continue
+		}
+		value, err := clean(name, value)
+		if err != nil {
+			return edit, err
 		}
 		if exists && before == value {
 			continue
 		}
 		wanted[name] = value
 		edit.replace(name, fmt.Sprintf("%s='%s'\n", name, value))
-		line := ".env: " + name + " = " + HideInEnv(map[string]string{name: value})[name]
+		line := ".env: " + name + " = " + HideInEnv(wanted)[name]
 		if exists {
-			line += " (was " + HideInEnv(map[string]string{name: before})[name] + ")"
+			line += " (was " + HideInEnv(old)[name] + ")"
 		}
 		edit.Changes = append(edit.Changes, line)
 	}

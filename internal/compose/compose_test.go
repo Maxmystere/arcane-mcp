@@ -13,6 +13,7 @@ func TestSecretName(t *testing.T) {
 		"traefik.http.middlewares.auth.basicauth.users": true,
 		"POSTGRES_PASSWORD_FILE":                        false, "KEYCLOAK_URL": false, "PASSIVE": false, "AUTHOR": false, "COMPASS": false, "DOMAIN": false,
 		"AUTH_URL": false, "TOKEN_TTL": false, "PASSWORD_MIN_LENGTH": false, "LD_SUPERUSER_NAME": false, "KEY": true, "NAME": false,
+		"TS_AUTHKEY": true, "APP_KEYS": true, "DBPASS": true, "DB_PW": true, "CREDS_IV": true, "JWT": true, "ACCESSKEY": true, "BYPASS": false, "HOTKEY": false, "WEBHOOK_URL": false,
 		"traefik.http.middlewares.auth.forwardauth.address": false, "traefik.http.routers.token.rule": false,
 	} {
 		if SecretName(name) != want {
@@ -217,13 +218,10 @@ func TestSetEnv(t *testing.T) {
 
 func TestDiff(t *testing.T) {
 	before, after := "a\nb\nc\nd\ne\n", "a\nB\nc\nd\nnew\ne\n"
-	if got := Diff(before, after, 10); !slices.Equal(got, []string{"- b", "+ B", "+ new"}) {
+	if got := Diff(before, after); !slices.Equal(got, []string{"- b", "+ B", "+ new"}) {
 		t.Error(got)
 	}
-	if got := Diff(before, after, 1); len(got) != 2 || !strings.Contains(got[1], "2 more") {
-		t.Error(got)
-	}
-	if got := Diff(before, before, 1); got != nil {
+	if got := Diff(before, before); got != nil {
 		t.Error(got)
 	}
 }
@@ -233,5 +231,103 @@ func TestCommentsInSentences(t *testing.T) {
 	safe, _, err := HideInYAML(text)
 	if err != nil || !strings.Contains(safe, "ask the user for it") || strings.Contains(safe, planted) {
 		t.Errorf("%v\n%s", err, safe)
+	}
+}
+
+func TestSecretsInText(t *testing.T) {
+	for _, text := range []string{
+		"postgres://app:pa/" + planted + "@db/app", "postgres://app:p@" + planted + "@db/app", "https://x.io/hook?chat=1&token=" + planted,
+		"https://hooks.slack.com/services/T00/B00/" + planted, "https://discord.com/api/webhooks/12/" + planted, "https://api.telegram.org/bot12:" + planted + "/x",
+		"Server=db;User Id=sa;Password=" + planted + ";", "2026-01-02T03:04:05Z Initial admin password: " + planted, "INFO password:" + planted,
+		"GET / Authorization: Bearer " + planted, `{"msg":"{\"password\":\"` + planted + `\"}"}`, "requirepass " + planted, "mysqladmin ping -uroot -p" + planted,
+		"curl -u admin:" + planted + " http://x", "run --password  " + planted, "run --user --password " + planted, `<add key="Password" value="` + planted + `"/>`,
+		`level=info password="my ` + planted + `" y`, "define('DB_PASSWORD', '" + planted + "');", "PASSWORD=a " + planted, `{"a": 1, "token":12, "password":"x\"` + planted + `"}`,
+	} {
+		if safe := HideInText(text); strings.Contains(safe, planted) || !strings.Contains(safe, Hidden) {
+			t.Errorf("%s -> %s", text, safe)
+		} else if again := HideInText(safe); again != safe {
+			t.Errorf("not stable: %s -> %s", safe, again)
+		}
+	}
+}
+
+func TestSecretFiles(t *testing.T) {
+	for name, text := range map[string]string{
+		"secrets/db_password.txt": planted, "secrets.yaml": "wifi: " + planted, "redis.conf": "requirepass " + planted + "\nmasterauth " + planted,
+		".env": "A=1\nDB_PASSWORD=\"x\n" + planted + "\"\nDB_TOKEN='$" + planted + "'\n", "app.env": "DB_PASSWORD=" + planted + "\nSMTP=${DB_PASSWORD}\n",
+		"two.yaml": "a: 1\n---\npassword: " + planted,
+	} {
+		if safe := HideInFile(name, text); strings.Contains(safe, planted) {
+			t.Errorf("%s: %s", name, safe)
+		}
+	}
+	if safe := HideInFile("config/app.yml", "port: 1 # x\n"); safe != "port: 1 # x\n" {
+		t.Error(safe)
+	}
+}
+
+func TestUsualComposeLinesAreAccepted(t *testing.T) {
+	for _, line := range []string{
+		"volumes: [\"secrets:/run/x\", \"keys:/keys\", \"./pass:/pass\"]", "image: ghcr.io/x/my-token:1.2",
+		"healthcheck: {test: \"mysqladmin ping -uroot -p$$MYSQL_ROOT_PASSWORD || exit 1\"}", "healthcheck: {test: \"redis-cli --pass $$REDIS_PASSWORD ping\"}",
+		"environment: {DATABASE_URL: \"postgres://app:${DB_PASSWORD:?set: it}@db:5432/app\", WEBHOOK_URL: \"https://n8n.example.org/\"}",
+		"environment: [\"FEED=http://rss:1200/user/@name\", \"CONN=Server=db;Password=${DB_PASSWORD}\"]",
+		"labels: [\"traefik.http.middlewares.m.headers.customrequestheaders.Authorization=Bearer ${TOKEN}\"]",
+	} {
+		text := "services:\n  auth:\n    " + line + "\n"
+		if safe, found, err := HideInYAML(text); err != nil || len(found) > 0 {
+			t.Errorf("%s: %v %v\n%s", line, found, err, safe)
+		}
+	}
+	if report := check(t, "services: {auth: {image: 'x/my-token:1.2'}}", nil); report.Services[0] != "auth: x/my-token:1.2" {
+		t.Error(report.Services)
+	}
+}
+
+func TestOneDocumentAndAliases(t *testing.T) {
+	two := "services: {a: {image: x}}\n---\nservices: {a: {environment: {DB_PASSWORD: " + planted + "}}}\n"
+	if _, _, err := HideInYAML(two); err == nil {
+		t.Error("the second document was not looked at")
+	}
+	if _, err := Check(t.Context(), "demo", []string{two}, nil, nil, nil); err == nil {
+		t.Error("the second document was not checked")
+	}
+	if safe, found, _ := HideInYAML("x-pw: &pw " + planted + "\nservices: {a: {environment: {DB_PASSWORD: *pw}}}\n"); strings.Contains(safe, planted) || len(found) == 0 {
+		t.Error(safe)
+	}
+}
+
+func TestHiddenTextNeverReplacesASecret(t *testing.T) {
+	text := "DATABASE_URL=postgres://app:" + planted + "@db/app\nOPTS='--password " + planted + "'\n"
+	for name, value := range map[string]string{"DATABASE_URL": "postgres://[hidden]@db/app", "OPTS": "--password [hidden]"} {
+		if edit, err := SetEnv(text, map[string]string{name: value}, nil); err != nil || edit.Text != text || !slices.Equal(edit.Kept, []string{name}) {
+			t.Errorf("%s: %v %q", name, err, edit)
+		}
+	}
+	if edit, err := SetEnv(text, map[string]string{"DATABASE_URL": "postgres://app:CHANGE_ME@db/app"}, nil); err != nil || edit.Text != text {
+		t.Errorf("%v %q", err, edit)
+	}
+	if _, err := SetEnv(text, map[string]string{"NEW": "postgres://[hidden]@db/app"}, nil); err == nil {
+		t.Error("[hidden] was saved")
+	}
+	if safe := HideValues("x abcdef y", map[string]string{"A_KEY": "abcd", "B_KEY": "abcdef"}); safe != "x [hidden] y" {
+		t.Error(safe)
+	}
+}
+
+func TestMoreWaysToTheHost(t *testing.T) {
+	for line, want := range map[string]string{
+		"pre_start: [{image: y, privileged: true, volumes: ['/:/host'], command: [x]}]": "pre_start hook that runs privileged", "use_api_socket: true": "Docker socket",
+		"volumes_from: ['container:arcane']": "all volumes of the container arcane", "device_cgroup_rules: ['b *:* rwm']": "host devices",
+		"build: {context: ../x}": "built from a path outside", "build: {context: ., privileged: true}": "extra rights", "env_file: [../other/.env]": "reads variables from a path outside",
+		"volumes: ['/home/me/.ssh:/x']": "/home/me/.ssh", "volumes: ['/var/spool/cron:/x']": "/var/spool/cron", "pid: container:arcane": "namespace of the container arcane",
+		"privileged: true\n    profiles: [z]": "privileged", "volumes: ['v:/v']\nvolumes:\n  v: {driver_opts: {type: overlay, device: overlay, o: 'lowerdir=/,upperdir=/tmp/u'}}": "shows host folders",
+	} {
+		if report := check(t, "services:\n  a:\n    image: x\n    "+line+"\n", nil); !strings.Contains(strings.Join(report.Warnings, "\n"), want) {
+			t.Errorf("%s: %q", line, report.Warnings)
+		}
+	}
+	if report := check(t, "services: {a: {image: x, build: ., env_file: [.env], volumes: ['/home/me/app:/a', '/srv/x:/b'], network_mode: 'service:b'}, b: {image: y}}", nil); len(report.Warnings) != 0 {
+		t.Error(report.Warnings)
 	}
 }

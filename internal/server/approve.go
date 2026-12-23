@@ -59,8 +59,8 @@ func (c change) question() string {
 		text += "\n- WARNING: " + oneLine(line, 300)
 	}
 	for i, line := range c.details {
-		if i == 20 {
-			text += fmt.Sprintf("\n- and %d more", len(c.details)-i)
+		if i == 40 {
+			text += fmt.Sprintf("\n- WARNING: %d more lines are NOT SHOWN here", len(c.details)-i)
 			break
 		}
 		text += "\n- " + oneLine(line, 300)

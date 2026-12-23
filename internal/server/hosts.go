@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
 	"slices"
@@ -147,7 +148,6 @@ func (t *tools) inspectContainer(ctx context.Context, _ *mcp.CallToolRequest, in
 	out := containerDetails{
 		Name: strings.TrimPrefix(c.Name, "/"), Image: c.Image, State: c.State.Status, ExitCode: c.State.ExitCode, Started: c.State.StartedAt, Restart: c.HostConfig.RestartPolicy,
 		User: c.Config.User, Root: c.HostConfig.Privileged, Ports: ports(c.Ports), Networks: map[string]string{}, Env: map[string]string{}, Labels: map[string]string{},
-		Command: said(strings.Join(append(c.Config.Entrypoint, c.Config.Cmd...), " "), 500),
 	}
 	if c.State.Health != nil {
 		out.Health = c.State.Health.Status
@@ -171,10 +171,9 @@ func (t *tools) inspectContainer(ctx context.Context, _ *mcp.CallToolRequest, in
 		}
 		out.Mounts = append(out.Mounts, m.Destination+" <- "+source)
 	}
-	for _, variable := range c.Config.Env {
-		name, content, _ := strings.Cut(variable, "=")
-		out.Env[name] = content
-	}
+	variables := containerEnv(c)
+	out.Command = said(compose.HideValues(strings.Join(append(c.Config.Entrypoint, c.Config.Cmd...), " "), variables), 500)
+	maps.Copy(out.Env, variables)
 	for _, name := range c.SecretEnvKeys {
 		out.Env[name] = compose.Hidden
 	}
@@ -186,6 +185,15 @@ func (t *tools) inspectContainer(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	out.Labels = compose.HideInEnv(out.Labels)
 	return out, nil
+}
+
+func containerEnv(c types.ContainerDetails) map[string]string {
+	env := map[string]string{}
+	for _, variable := range c.Config.Env {
+		name, content, _ := strings.Cut(variable, "=")
+		env[name] = content
+	}
+	return env
 }
 
 type logsIn struct {
@@ -203,16 +211,53 @@ type logLines struct {
 
 var terminalCodes = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
+func hideInLog(line string, env map[string]string) string {
+	return compose.HideInText(compose.HideValues(line, env))
+}
+
+// wantedLines picks the lines of a log. The search sees what the agent sees: else it could guess a hidden value piece by piece.
+func wantedLines(search string, env map[string]string) func(string) (string, bool) {
+	search = strings.ToLower(search)
+	inKey := 0 // lines a private key may still have
+	return func(line string) (string, bool) {
+		line = terminalCodes.ReplaceAllString(line, "")
+		if strings.Contains(line, "-----BEGIN ") {
+			inKey = 100
+		}
+		if inKey > 0 {
+			inKey--
+			if strings.Contains(line, "-----END ") {
+				inKey = 0
+			}
+			return compose.Hidden, search == ""
+		}
+		if search == "" {
+			return line, true // hidden later, if it is still among the newest
+		}
+		if !strings.Contains(strings.ToLower(line), search) {
+			return "", false
+		}
+		line = hideInLog(line, env)
+		return line, strings.Contains(strings.ToLower(line), search)
+	}
+}
+
 func (t *tools) getContainerLogs(ctx context.Context, _ *mcp.CallToolRequest, in logsIn) (any, error) {
 	if in.Tail <= 0 {
 		in.Tail = 100
 	}
-	lines, matching, err := t.arcane.Logs(ctx, in.id(), in.Container, min(in.Tail, 1000), in.Search)
+	c, err := arcane.Data[types.ContainerDetails](ctx, t.arcane, nil, "agents", in.id(), "containers", in.Container)
 	if err != nil {
 		return nil, err
 	}
-	// Hidden as one text: a private key spans lines. The newest lines win when it is too long.
-	lines = strings.Split(compose.HideInText(terminalCodes.ReplaceAllString(strings.Join(lines, "\n"), "")), "\n")
+	lines, matching, err := t.arcane.Logs(ctx, in.id(), in.Container, min(in.Tail, 1000), wantedLines(in.Search, containerEnv(c)))
+	if err != nil {
+		return nil, err
+	}
+	for i, line := range lines {
+		lines[i] = hideInLog(line, containerEnv(c))
+	}
+	// The newest lines win when it is too long.
 	length, first := 0, len(lines)
 	for first > 0 && length < maxText {
 		first--

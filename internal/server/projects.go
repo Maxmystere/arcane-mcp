@@ -145,7 +145,7 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 	}{{files.ComposeContent, &out.Compose}, {files.OverrideContent, &out.Override}} {
 		safe, hidden, err := compose.HideInYAML(file.text)
 		if err != nil {
-			return nil, errors.New("the compose file is not valid YAML, so its secrets cannot be hidden; the user can open it in Arcane")
+			return nil, errors.New("the compose file is not valid YAML, or holds several documents, so its secrets cannot be hidden; the user can open it in Arcane")
 		}
 		if *file.safe = cut(safe); len(hidden) > 0 {
 			out.Notes = append(out.Notes, "Written directly in the compose file and hidden here: "+strings.Join(hidden, ", ")+". Do not save this text; the user should move them to .env.")
@@ -262,7 +262,11 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		if err := withoutSecrets(in.Compose); err != nil {
 			return nil, err
 		}
-		changes = append(changes, compose.Diff(compose.HideInText(text), in.Compose, 40)...)
+		shown, _, err := compose.HideInYAML(text)
+		if err != nil {
+			shown = compose.HideInText(text)
+		}
+		changes = append(changes, compose.Diff(shown, in.Compose)...)
 		text, edit.ComposeContent = in.Compose, &in.Compose
 	}
 	if env.Text != files.EnvContent {
@@ -434,11 +438,12 @@ func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolReques
 	if err := t.start(ctx, in.id(), ready.ID, ready.env, &out); err != nil {
 		return nil, fmt.Errorf("the images were downloaded, but the project did not start with them: %w", err)
 	}
+	out.Done = "updated"
 	after, err := t.images(ctx, in.id(), ready.Name)
 	if err != nil {
-		return nil, err
+		out.Notes = append(out.Notes, "Which images changed is unknown: "+said(err.Error(), 200))
+		return out, nil
 	}
-	out.Done = "updated"
 	for service, image := range after {
 		if before[service] != image {
 			out.Notes = append(out.Notes, "New image: "+service)
@@ -514,7 +519,7 @@ func (t *tools) deploy(ctx context.Context, env, id, action string, variables ma
 	// Without Build, Arcane downloads a public image of the same name for a service that has to be built.
 	run, err := t.arcane.Deploy(ctx, env, id, action, types.ProjectDeployOptions{Build: true})
 	for i, line := range run.Log {
-		run.Log[i] = oneLine(compose.HideValues(line, variables), 300)
+		run.Log[i] = said(compose.HideValues(line, variables), 300)
 	}
 	if err != nil {
 		reason := compose.HideValues(err.Error(), variables)

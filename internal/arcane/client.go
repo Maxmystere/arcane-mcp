@@ -28,7 +28,11 @@ type Client struct {
 }
 
 func New(base, key string) *Client {
-	return &Client{strings.TrimRight(base, "/"), key, &http.Client{Timeout: 30 * time.Minute}}
+	return &Client{strings.TrimRight(base, "/"), key, &http.Client{
+		Timeout: 30 * time.Minute,
+		// Following a redirect would turn a change into a harmless GET, and hand the key to another server.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 // segment is what an ID in a path may look like: UUIDs, "0", Docker names. No "/", no "..", nothing to escape.
@@ -60,6 +64,9 @@ func (c *Client) do(ctx context.Context, method string, path []string, query url
 		return resp, nil
 	}
 	defer resp.Body.Close()
+	if to := resp.Header.Get("Location"); resp.StatusCode < 400 && to != "" {
+		return nil, fmt.Errorf("nothing was done: %s redirects to %s. The user has to set ARCANE_BASE_URL to the address Arcane really has", c.base, to)
+	}
 	return nil, refusal(resp)
 }
 
@@ -254,16 +261,15 @@ func (c *Client) Deploy(ctx context.Context, env, id, action string, options typ
 	return out, errors.New("Arcane's answer ended early: the project may or may not be running, check list_containers")
 }
 
-// Logs returns the newest lines of a container's log that contain search, and how many lines matched.
+// Logs returns the newest lines of a container's log that keep accepts, as it returns them, and how many there were.
 // Arcane only offers the whole log as a download, oldest line first.
-func (c *Client) Logs(ctx context.Context, env, container string, tail int, search string) (lines []string, matched int, err error) {
+func (c *Client) Logs(ctx context.Context, env, container string, tail int, keep func(string) (string, bool)) (lines []string, matched int, err error) {
 	resp, err := c.do(ctx, http.MethodGet, []string{"agents", env, "containers", container, "logs", "download"}, nil, "", nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	const longestLine, largestLog = 8 << 10, 200 << 20
-	search = strings.ToLower(search)
 	reader, size := bufio.NewReader(resp.Body), 0
 	var line []byte
 	for {
@@ -283,9 +289,9 @@ func (c *Client) Logs(ctx context.Context, env, container string, tail int, sear
 		if more {
 			continue
 		}
-		if strings.Contains(strings.ToLower(string(line)), search) {
+		if text, ok := keep(string(line)); ok {
 			matched++
-			if lines = append(lines, string(line)); len(lines) > 2*tail {
+			if lines = append(lines, text); len(lines) > 2*tail {
 				lines = append(lines[:0], lines[len(lines)-tail:]...)
 			}
 		}
