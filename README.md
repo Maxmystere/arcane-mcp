@@ -9,8 +9,8 @@ for amd64 and arm64.
 - **The agent never sees your secrets.** Passwords, keys and tokens in compose files, `.env` files, containers and
   logs are hidden. For a new password the agent writes `CHANGE_ME`; you set the real value in Arcane, and the
   project does not start before you did.
-- **Compose files are checked first**: missing variables, a Traefik router or host that is already taken, and
-  settings that give a container control of the host. You see the findings in the question.
+- **Compose files are checked first**: missing variables, and settings that give a container
+  control of the host. You see the findings in the question.
 
 This is what you see before a change:
 

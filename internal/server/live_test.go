@@ -277,14 +277,12 @@ func (l *live) scenarios(host string) {
 
 	// Create and start in one answer; what Arcane does not mention is in the question.
 	name = l.project("c")
-	rule := "Host(`" + name + ".test`)"
-	routed := app + "    labels: {traefik.http.routers.R.rule: \"" + rule + "\"}\n"
 	l.answer = "start"
-	l.ok("create_project", map[string]any{"name": name, "compose": strings.Replace(routed, ".R.", "."+name+".", 1)})
+	l.ok("create_project", map[string]any{"name": name, "compose": app})
 	l.answer = "no"
-	l.call("create_project", map[string]any{"name": name + "2", "compose": strings.Replace(routed, ".R.", ".other-"+name+".", 1) + "    privileged: true\n    environment: {X: '${NOT_SET}'}\n"})
+	l.call("create_project", map[string]any{"name": name + "2", "compose": app + "    privileged: true\n    environment: {X: '${NOT_SET}'}\n"})
 	last := l.questions[len(l.questions)-1]
-	for _, want := range []string{"already used by " + name + "-app-1", "privileged", "empty: NOT_SET"} {
+	for _, want := range []string{"privileged", "empty: NOT_SET"} {
 		if !strings.Contains(last, want) {
 			l.Errorf("no %q in the question: %s", want, last)
 		}

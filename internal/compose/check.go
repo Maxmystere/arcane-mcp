@@ -7,7 +7,6 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -27,25 +26,10 @@ type Report struct {
 	Waiting  []string // variables that still hold the placeholder
 }
 
-// Router is a Traefik router another container already defines.
-type Router struct{ Name, Rule, Owner string }
-
-var routerLabel = regexp.MustCompile(`^traefik\.http\.routers\.([^.]+)\.rule$`)
-
-// Routers reads the Traefik routers out of container labels.
-func Routers(labels map[string]string, owner string) (found []Router) {
-	for label, rule := range labels {
-		if m := routerLabel.FindStringSubmatch(label); m != nil {
-			found = append(found, Router{m[1], rule, owner})
-		}
-	}
-	return found
-}
-
 // Check loads the file as Arcane will and reports what Arcane does not mention.
 // An error is a file Arcane would refuse too; it carries compose's own words, never a value.
 // files are the compose file and, if there is one, its override file.
-func Check(ctx context.Context, name string, files []string, env, globals map[string]string, taken []Router) (Report, error) {
+func Check(ctx context.Context, name string, files []string, env, globals map[string]string) (Report, error) {
 	var report Report
 	known := types.Mapping{}
 	for key, value := range globals {
@@ -107,13 +91,6 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 		for _, danger := range dangers(service) {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%.60s %s.", service.Name, danger))
 		}
-		for _, mine := range Routers(service.Labels, "") {
-			for _, other := range taken {
-				if mine.Name == other.Name || spaceless(mine.Rule) == spaceless(other.Rule) {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("Traefik router %.60s with %.120s is already used by %s (router %s).", mine.Name, mine.Rule, other.Owner, other.Name))
-				}
-			}
-		}
 	}
 	mounts := map[string]string{}
 	for key, volume := range project.Volumes {
@@ -148,10 +125,6 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 		}
 	}
 	return report, nil
-}
-
-func spaceless(rule string) string {
-	return strings.ToLower(strings.NewReplacer(" ", "", `"`, "`").Replace(rule))
 }
 
 // dangers lists the settings that give a service power over the host.

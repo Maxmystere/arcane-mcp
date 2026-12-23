@@ -74,9 +74,9 @@ func TestEnv(t *testing.T) {
 	}
 }
 
-func check(t *testing.T, text string, env map[string]string, taken ...Router) Report {
+func check(t *testing.T, text string, env map[string]string) Report {
 	t.Helper()
-	report, err := Check(t.Context(), "demo", []string{text}, env, map[string]string{"GLOBAL": "g"}, taken)
+	report, err := Check(t.Context(), "demo", []string{text}, env, map[string]string{"GLOBAL": "g"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,11 +93,10 @@ services:
     cap_add: [SYS_ADMIN]
     environment: {A: "${UNSET}", B: "${WITH_DEFAULT:-b}", C: "${EMPTY_DEFAULT:-}", D: "${GLOBAL}", E: "${SET}"}
     volumes: ["/var/run/docker.sock:/var/run/docker.sock", "/etc:/host", "/etc/localtime:/etc/localtime:ro", "./data:/data"]
-    labels: ["traefik.http.routers.r.rule=Host(`+"`${SET}.test`"+`)"]
 volumes: {root: {driver_opts: {type: none, o: bind, device: /}}}
-`, map[string]string{"PRIV": "true", "SET": "app", "PW": Placeholder}, Router{"other", "Host( `app.test` )", "web-1"}, Router{"free", "Host(`b.test`)", "web-2"})
+`, map[string]string{"PRIV": "true", "SET": "app", "PW": Placeholder})
 	all := strings.Join(report.Warnings, "\n")
-	for _, want := range []string{"empty: UNSET.", "privileged", "pid namespace", "SYS_ADMIN", "Docker socket", "host path /etc.", "already used by web-1", "host path /."} {
+	for _, want := range []string{"empty: UNSET.", "privileged", "pid namespace", "SYS_ADMIN", "Docker socket", "host path /etc.", "host path /."} {
 		if !strings.Contains(all, want) {
 			t.Errorf("no warning about %q in:\n%s", want, all)
 		}
@@ -105,7 +104,7 @@ volumes: {root: {driver_opts: {type: none, o: bind, device: /}}}
 	if !strings.Contains(report.Warnings[len(report.Warnings)-1], "UNSET") {
 		t.Error("the least important warning comes last")
 	}
-	if len(report.Warnings) != 8 {
+	if len(report.Warnings) != 7 {
 		t.Errorf("%d warnings:\n%s", len(report.Warnings), all)
 	}
 	if !slices.Equal(report.Waiting, []string{"PW"}) {
@@ -119,11 +118,11 @@ func TestLoadErrors(t *testing.T) {
 		"services: {a: {image: x, not_a_key: 1}}":                               "not_a_key",
 		"services: [": "not valid YAML",
 	} {
-		if _, err := Check(t.Context(), "demo", []string{text}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := Check(t.Context(), "demo", []string{text}, nil, nil); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", text, err)
 		}
 	}
-	_, err := Check(t.Context(), "demo", []string{"services: {a: {image: x, ports: ['${DB_PASSWORD}']}}"}, map[string]string{"DB_PASSWORD": planted}, nil, nil)
+	_, err := Check(t.Context(), "demo", []string{"services: {a: {image: x, ports: ['${DB_PASSWORD}']}}"}, map[string]string{"DB_PASSWORD": planted}, nil)
 	if err == nil || strings.Contains(err.Error(), planted) {
 		t.Errorf("the error must exist and not quote the value: %v", err)
 	}
@@ -189,7 +188,7 @@ func TestCorrectFilesAreAccepted(t *testing.T) {
 }
 
 func TestOverrideFileIsChecked(t *testing.T) {
-	report, err := Check(t.Context(), "demo", []string{"services: {a: {image: x}}", "services: {a: {privileged: true, environment: {A: $NOPE}}}"}, nil, nil, nil)
+	report, err := Check(t.Context(), "demo", []string{"services: {a: {image: x}}", "services: {a: {privileged: true, environment: {A: $NOPE}}}"}, nil, nil)
 	if all := strings.Join(report.Warnings, " "); err != nil || !strings.Contains(all, "privileged") || !strings.Contains(all, "NOPE") {
 		t.Error(report, err)
 	}
@@ -298,7 +297,7 @@ func TestOneDocumentAndAliases(t *testing.T) {
 	if _, _, err := HideInYAML(two); err == nil {
 		t.Error("the second document was not looked at")
 	}
-	if _, err := Check(t.Context(), "demo", []string{two}, nil, nil, nil); err == nil {
+	if _, err := Check(t.Context(), "demo", []string{two}, nil, nil); err == nil {
 		t.Error("the second document was not checked")
 	}
 	if safe, found, _ := HideInYAML("x-pw: &pw " + planted + "\nservices: {a: {environment: {DB_PASSWORD: *pw}}}\n"); strings.Contains(safe, planted) || len(found) == 0 {

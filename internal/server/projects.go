@@ -531,21 +531,11 @@ func (t *tools) deploy(ctx context.Context, env, id, action string, variables ma
 	return run, nil
 }
 
-// check looks at the files next to what the host already runs.
+// check looks at the files with the variables of their host.
 func (t *tools) check(ctx context.Context, env, name string, files []string, variables map[string]string) (compose.Report, error) {
 	globals, err := t.arcane.Globals(ctx, env)
 	if err != nil {
 		return compose.Report{}, err
 	}
-	containers, err := arcane.All[types.ContainerSummary](ctx, t.arcane, nil, "agents", env, "containers")
-	if err != nil {
-		return compose.Report{}, err
-	}
-	var taken []compose.Router
-	for _, c := range containers {
-		if c.Labels[projectLabel] != name {
-			taken = append(taken, compose.Routers(c.Labels, containerName(c))...)
-		}
-	}
-	return compose.Check(ctx, name, files, variables, globals, taken)
+	return compose.Check(ctx, name, files, variables, globals)
 }

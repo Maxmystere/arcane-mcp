@@ -3,6 +3,13 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Removed
+
+- **The check for Traefik routers and hosts that are already taken.** It only helped with one proxy, and that is not the
+  job of this server. Passwords in `basicauth.users` labels stay hidden.
+
 ## [3.1.0] — 2026-12-23
 
 - **Long questions come in parts**, with "Show more" as another answer, instead of leaving lines out. You can only agree
