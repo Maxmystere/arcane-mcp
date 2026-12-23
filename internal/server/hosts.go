@@ -171,9 +171,8 @@ func (t *tools) inspectContainer(ctx context.Context, _ *mcp.CallToolRequest, in
 		}
 		out.Mounts = append(out.Mounts, m.Destination+" <- "+source)
 	}
-	variables := containerEnv(c)
-	out.Command = said(compose.HideValues(strings.Join(append(c.Config.Entrypoint, c.Config.Cmd...), " "), variables), 500)
-	maps.Copy(out.Env, variables)
+	out.Command = said(compose.HideValues(strings.Join(append(c.Config.Entrypoint, c.Config.Cmd...), " "), containerSecrets(c)), 500)
+	maps.Copy(out.Env, containerEnv(c))
 	for _, name := range c.SecretEnvKeys {
 		out.Env[name] = compose.Hidden
 	}
@@ -192,6 +191,15 @@ func containerEnv(c types.ContainerDetails) map[string]string {
 	for _, variable := range c.Config.Env {
 		name, content, _ := strings.Cut(variable, "=")
 		env[name] = content
+	}
+	return env
+}
+
+// containerSecrets is containerEnv for hiding: what Arcane knows to be secret gets a name that says so.
+func containerSecrets(c types.ContainerDetails) map[string]string {
+	env := containerEnv(c)
+	for _, name := range c.SecretEnvKeys {
+		env[name+"_SECRET"] = env[name]
 	}
 	return env
 }
@@ -250,12 +258,13 @@ func (t *tools) getContainerLogs(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, err
 	}
-	lines, matching, err := t.arcane.Logs(ctx, in.id(), in.Container, min(in.Tail, 1000), wantedLines(in.Search, containerEnv(c)))
+	secrets := containerSecrets(c)
+	lines, matching, err := t.arcane.Logs(ctx, in.id(), in.Container, min(in.Tail, 1000), wantedLines(in.Search, secrets))
 	if err != nil {
 		return nil, err
 	}
 	for i, line := range lines {
-		lines[i] = hideInLog(line, containerEnv(c))
+		lines[i] = hideInLog(line, secrets)
 	}
 	// The newest lines win when it is too long.
 	length, first := 0, len(lines)

@@ -3,6 +3,11 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.0.1] — 2026-12-23
+
+- The value of a variable marked as secret in Arcane is also hidden in logs and commands, whatever its name.
+- `get_project` says that its image updates come from the last `check_image_updates`.
+
 ## [3.0.0] — 2026-12-23
 
 Rewritten in Go, and much smaller: 26 tools for looking after Compose projects instead of 121 for all of Arcane.

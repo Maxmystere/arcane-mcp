@@ -553,6 +553,17 @@ func TestKnownValuesAreHidden(t *testing.T) {
 	}
 }
 
+// Arcane can put its global variables into every container; one marked as secret may have any name.
+func TestSecretsMarkedInArcane(t *testing.T) {
+	u := connect(t, true)
+	u.fake.answers["agents/0/containers/web-1"] = `{"name":"/web-1","secretEnvKeys":["ODD"],"config":{"cmd":["run","` + planted + `"],"env":["ODD=` + planted + `"]}}`
+	for tool, args := range map[string]map[string]any{"inspect_container": {"container": "web-1"}, "get_container_logs": {"container": "web-1"}} {
+		if text, failed := u.call(tool, args); failed || strings.Contains(text, planted) || strings.Contains(text, "ODD_SECRET") {
+			t.Errorf("%s: %s", tool, text)
+		}
+	}
+}
+
 func TestSearchCannotGuessASecret(t *testing.T) {
 	u := connect(t, true)
 	for _, guess := range []string{"planted-s", "DB_PASSWORD=p"} {
