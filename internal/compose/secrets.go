@@ -35,6 +35,7 @@ var (
 	basicAuth    = regexp.MustCompile(`(basicauth|digestauth)\.users$`)
 
 	reference = regexp.MustCompile(`\$\{[^{}]*\}`)
+	referred  = regexp.MustCompile(`^\$\{(\w+)(.*)\}$`)
 	fallback  = regexp.MustCompile(`(\$\{(\w+):?-)([^{}]+)\}`)
 	variable  = regexp.MustCompile(`\$\$?(\w+|\{\w+(:?\?[^{}]*)?\})`) // without a default value, which would be a secret itself
 	scheme    = regexp.MustCompile(`^(?i)(bearer|basic|digest|token)\s+`)
@@ -59,6 +60,17 @@ var (
 
 // placeholder finds CHANGE_ME in any case and in "CHANGE_ME_IN_ARCANE", but not in "EXCHANGE_METHOD".
 var placeholder = regexp.MustCompile(`(?i)(?:^|[^a-z])` + Placeholder + `(?:[^a-z]|$)`)
+
+// waits reports whether a value still holds the placeholder. A reference does not once its variable is set, nor does its
+// error message, as in ${DB_PASSWORD:?replace CHANGE_ME}.
+func waits(value string, known map[string]string) bool {
+	return placeholder.MatchString(reference.ReplaceAllStringFunc(value, func(match string) string {
+		if m := referred.FindStringSubmatch(match); m != nil && (known[m[1]] != "" || strings.HasPrefix(strings.TrimPrefix(m[2], ":"), "?")) {
+			return ""
+		}
+		return match
+	}))
+}
 
 func words(list string) map[string]bool {
 	set := map[string]bool{}
@@ -209,9 +221,12 @@ func HideValues(text string, env map[string]string, marked ...string) string {
 	return hideInText(hideKnown(text, env, marked...))
 }
 
+// misread is how compose's errors quote what they could not read of a .env or compose file, which may be a secret.
+var misread = regexp.MustCompile(`(?s)((?:in variable name|unterminated quoted value|Invalid template:|escape any \$ with another \$\.)\s+)\S.*`)
+
 // HideInText hides secrets in a message or a file without a known structure.
 func HideInText(text string) string {
-	return hide(hideInText(text), tightPair, func(_, value string) bool { return literal(value) })
+	return hide(hideInText(misread.ReplaceAllString(text, "${1}"+Hidden)), tightPair, func(_, value string) bool { return literal(value) })
 }
 
 // hideInNode hides the secrets of a YAML tree in place and returns the names they stood under.
@@ -303,6 +318,17 @@ func hideBelow(text string) string {
 	return strings.Join(lines, "\n")
 }
 
+// documents reads every YAML document of a file, up to the first error.
+func documents(text string) (all []map[string]any) {
+	for file := yaml.NewDecoder(strings.NewReader(text)); ; {
+		var doc map[string]any
+		if file.Decode(&doc) != nil {
+			return all
+		}
+		all = append(all, doc)
+	}
+}
+
 // parse reads a file with one YAML document. Compose merges further ones, which nobody here would look at.
 func parse(text string, into any) error {
 	file := yaml.NewDecoder(strings.NewReader(text))
@@ -365,7 +391,7 @@ func HideInFile(name, text string) string {
 	}
 	switch ext := path.Ext(name); {
 	case ext == ".env" || strings.HasPrefix(path.Base(strings.ReplaceAll(name, `\`, "/")), ".env"):
-		env, ok := Env(text)
+		env, ok := Env(text, nil)
 		if !ok {
 			return Hidden
 		}

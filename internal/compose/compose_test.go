@@ -60,7 +60,7 @@ func newEnv(env map[string]string) (string, error) {
 }
 
 func TestEnv(t *testing.T) {
-	env, ok := Env("DOMAIN=example.org\nDB_PASSWORD='" + planted + "'\nURL=http://me:" + planted + "@h/\nSECRET_KEY=\"a\n" + planted + "\"\nNEW_TOKEN=CHANGE_ME\n")
+	env, ok := Env("DOMAIN=example.org\nDB_PASSWORD='"+planted+"'\nURL=http://me:"+planted+"@h/\nSECRET_KEY=\"a\n"+planted+"\"\nNEW_TOKEN=CHANGE_ME\n", nil)
 	safe := HideInEnv(env)
 	if !ok || safe["DOMAIN"] != "example.org" || safe["NEW_TOKEN"] != Placeholder || safe["DB_PASSWORD"] != Hidden {
 		t.Errorf("%v %v", ok, safe)
@@ -74,7 +74,7 @@ func TestEnv(t *testing.T) {
 		t.Errorf("a secret from the model must be refused without quoting it: %v", err)
 	}
 	text, err := newEnv(map[string]string{"A": "x $y #z", "DB_PASSWORD": Placeholder})
-	if back, _ := Env(text); err != nil || back["A"] != "x $y #z" || back["DB_PASSWORD"] != Placeholder {
+	if back, _ := Env(text, nil); err != nil || back["A"] != "x $y #z" || back["DB_PASSWORD"] != Placeholder {
 		t.Errorf("%q does not read back: %v %v", text, back, err)
 	}
 }
@@ -434,5 +434,50 @@ func TestDiffOfHugeFiles(t *testing.T) {
 	before, after := strings.Repeat("a: 1\n", 2100), strings.Repeat("b: 1\n", 2100)
 	if got := Diff(before, after); len(got) != 4200 || got[0] != "- a: 1" || got[4199] != "+ b: 1" {
 		t.Error(len(got))
+	}
+}
+
+func TestWaiting(t *testing.T) {
+	set := map[string]string{"DB_PASSWORD": "x"}
+	for value, want := range map[string]bool{
+		"CHANGE_ME": true, "${DB_PASSWORD:-CHANGE_ME}": false, "${OTHER:-CHANGE_ME}": true, "${DB_PASSWORD:?replace CHANGE_ME}": false, "${OTHER:?replace CHANGE_ME}": false, "${DB_PASSWORD} CHANGE_ME": true,
+	} {
+		// Compose itself refuses a missing variable, so only the list counts.
+		report, _ := Check(t.Context(), "demo", []string{"services: {a: {image: x, environment: {P: '" + value + "'}}}"}, set, nil)
+		if (len(report.Waiting) > 0) != want {
+			t.Errorf("%s: %v", value, report.Waiting)
+		}
+	}
+	// A comment does not wait, a further document does.
+	for text, want := range map[string]int{"# CHANGE_ME\nservices: {}\n---\nx: 1\n": 0, "services: {}\n---\nx: CHANGE_ME\n": 1} {
+		if report, err := Check(t.Context(), "demo", []string{text}, nil, nil); err == nil || len(report.Waiting) != want {
+			t.Errorf("%q: %v %v", text, report.Waiting, err)
+		}
+	}
+}
+
+func TestReferencesInEnv(t *testing.T) {
+	text := "A=1\nB=${A}\nDB_PASSWORD=${GLOBAL}\nC=x${GLOBAL}\n"
+	if env, ok := Env(text, nil); !ok || env["B"] != "1" || env["DB_PASSWORD"] != "${GLOBAL}" || env["C"] != "x${GLOBAL}" {
+		t.Error(env)
+	}
+	if env, ok := Env(text, map[string]string{"GLOBAL": "g", "A": "2"}); !ok || env["B"] != "2" || env["DB_PASSWORD"] != "g" || env["C"] != "xg" {
+		t.Error(env)
+	}
+	if env, ok := Env(text, map[string]string{}); !ok || env["DB_PASSWORD"] != "" {
+		t.Error(env)
+	}
+	if edit, err := SetEnv(text, map[string]string{"DB_PASSWORD": "true"}, nil); err == nil {
+		t.Errorf("a password that refers to another variable was replaced: %q", edit.Text)
+	}
+	if edit, err := SetEnv(text, map[string]string{"DB_PASSWORD": Placeholder, "C": "y"}, nil); err != nil || !slices.Equal(edit.Kept, []string{"DB_PASSWORD"}) || !slices.Equal(edit.Changes, []string{".env: C = y (was x[hidden])"}) {
+		t.Errorf("%v %q", err, edit)
+	}
+}
+
+func TestVolumeOptionsAreShownInFull(t *testing.T) {
+	report := check(t, "services: {a: {image: x}}\nvolumes: {v: {driver_opts: {type: overlay, device: overlay, o: 'lowerdir=/srv/"+strings.Repeat("a", 200)+",password="+planted+",upperdir=/etc'}}}\n", nil)
+	if all := strings.Join(report.Warnings, "\n"); !strings.Contains(all, "upperdir=/etc") && !strings.Contains(all, Hidden) || strings.Contains(all, planted) {
+		t.Error(all)
 	}
 }

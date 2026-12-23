@@ -87,14 +87,6 @@ func searched[In, Out any](ctx context.Context, t *tools, p page, search string,
 	return out, nil
 }
 
-// quoted is the project whose values a text about a resource may quote.
-func quoted(failed bool, resourceType, resourceName *string) string {
-	if failed && value(resourceType) == "project" && value(resourceName) != "" {
-		return *resourceName
-	}
-	return anyProject
-}
-
 // on names a project and its host in a question.
 func (t *tools) on(ctx context.Context, project, env string) string {
 	return project + " on " + t.hostName(ctx, env)
@@ -110,51 +102,91 @@ func (t *tools) hostName(ctx context.Context, env string) string {
 // said is a text written by Arcane or a container, safe and short enough for an agent.
 func said(text string, limit int) string { return oneLine(compose.HideInText(text), limit) }
 
-// anyProject stands for texts that may quote a project's values, but do not say which project's.
+// source tells whose values a text of Arcane may quote. The zero source is a text that quotes none.
+type source struct {
+	project string // or anyProject, when the text does not say which one
+	failed  bool   // it is about a failure: left out if the secrets are unknown, as any value may stand in it
+}
+
 const anyProject = "*"
 
-// about returns said for texts about a project, which may quote any value of its .env file. If that cannot be read, as after
-// the project was removed, nothing tells what is a secret, and the text is left out.
-func (t *tools) about(ctx context.Context, env string) func(project, text string, limit int) string {
-	seen := map[string]func(string) string{}
-	return func(project, text string, limit int) string {
-		if project == "" || text == "" {
+// sourceOf is the source of a text about a resource.
+func sourceOf(failed bool, resourceType, resourceName *string) source {
+	if value(resourceType) == "project" && value(resourceName) != "" {
+		return source{*resourceName, failed}
+	}
+	return source{anyProject, failed}
+}
+
+// ofName is the source of the resource's name: that of a project quotes nothing, and says which one failed.
+func (s source) ofName() source {
+	if s.project != anyProject {
+		return source{}
+	}
+	return s
+}
+
+// about returns said for texts that may quote any value of a project's .env file. If that cannot be read, as after the
+// project was removed, nothing tells what is a secret, and the text about a failure is left out.
+func (t *tools) about(ctx context.Context, env string) func(from source, text string, limit int) string {
+	type secrets struct {
+		hide  func(string) string
+		known bool
+	}
+	seen := map[string]secrets{}
+	return func(from source, text string, limit int) string {
+		if from.project == "" || text == "" {
 			return said(text, limit)
 		}
-		if seen[project] == nil {
-			var projects []types.Project
-			if project == anyProject {
-				projects, _ = arcane.All[types.Project](ctx, t.arcane, nil, "agents", env, "projects")
-			} else if found, err := t.arcane.Project(ctx, env, project); err == nil {
-				projects = append(projects, found)
-			}
-			variables, readable := map[string]string{}, project == anyProject
-			for _, p := range projects {
-				if files, err := t.files(ctx, env, p.ID); err == nil {
-					content, ok := compose.Env(files.EnvContent)
-					readable = readable || ok
-					for name, value := range content {
-						variables[p.Name+"."+name] = value // a dot separates a name from what stands before it, as in a label
-					}
-				}
-			}
-			if seen[project] = t.hiding(ctx, env, variables); !readable {
-				seen[project] = func(string) string {
-					return "(not shown: the project or its .env file cannot be read, so its secrets are unknown)"
-				}
-			}
+		s, ok := seen[from.project]
+		if !ok {
+			s.hide, s.known = t.secretsOf(ctx, env, from.project)
+			seen[from.project] = s
 		}
-		return said(seen[project](text), limit)
+		if from.failed && !s.known {
+			return "(not shown: a project or its .env file cannot be read, so its secrets are unknown)"
+		}
+		return said(s.hide(text), limit)
 	}
 }
 
-// hiding returns what hides the secrets of a project's variables and of the host's global ones, as far as they can be read.
-func (t *tools) hiding(ctx context.Context, env string, variables map[string]string) func(string) string {
+// secretsOf returns what hides the secrets of a project, or of all, and whether every .env file could be read.
+func (t *tools) secretsOf(ctx context.Context, env, project string) (hide func(string) string, known bool) {
+	var projects []types.Project
+	var err error
+	if project == anyProject {
+		projects, err = arcane.All[types.Project](ctx, t.arcane, nil, "agents", env, "projects")
+	} else {
+		projects = make([]types.Project, 1)
+		projects[0], err = t.arcane.Project(ctx, env, project)
+	}
+	if err != nil {
+		return t.hiding(ctx, env), false
+	}
+	known = true
+	var dotenvs []string
+	for _, p := range projects {
+		files, err := t.files(ctx, env, p.ID)
+		known = known && err == nil
+		dotenvs = append(dotenvs, files.EnvContent)
+	}
+	return t.hiding(ctx, env, dotenvs...), known
+}
+
+// hiding returns what hides the secrets of .env files and of the host's global variables, as far as they can be read.
+func (t *tools) hiding(ctx context.Context, env string, dotenvs ...string) func(string) string {
 	globals, _ := t.arcane.Globals(ctx, env)
 	known, marked := map[string]string{}, []string{}
 	for _, v := range globals {
 		if known[v.Key] = v.Value; v.IsSecret {
 			marked = append(marked, v.Key)
+		}
+	}
+	variables := map[string]string{}
+	for i, text := range dotenvs {
+		content, _ := compose.Env(text, known)
+		for name, value := range content {
+			variables[fmt.Sprintf("%d.%s", i, name)] = value // a dot separates a name from what stands before it, as in a label
 		}
 	}
 	return func(text string) string {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -42,10 +43,11 @@ type updateReport struct {
 
 func (t *tools) checkImageUpdates(ctx context.Context, _ *mcp.CallToolRequest, in checkUpdatesIn) (any, error) {
 	out := updateReport{Updates: []imageUpdate{}}
+	about, from := t.about(ctx, in.id()), source{cmp.Or(in.Project, anyProject), true}
 	add := func(ref string, u types.ImageUpdateInfo) {
 		out.Checked++
 		if u.Error != "" {
-			out.Failed = append(out.Failed, ref+": "+said(u.Error, 200))
+			out.Failed = append(out.Failed, about(from, ref+": "+u.Error, 300))
 		} else if u.HasUpdate {
 			out.Updates = append(out.Updates, newImageUpdate(ref, u))
 		}

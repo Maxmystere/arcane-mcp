@@ -51,15 +51,22 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	}
 	sources, included, unset := []types.ConfigFile{}, false, []string{}
 	for i, text := range files {
+		for _, raw := range documents(text) { // first of all, as a file that cannot be checked may still start
+			if waits(fmt.Sprint(raw), known) {
+				report.Waiting = append(report.Waiting, "a "+Placeholder+" written in the compose file")
+			}
+			for key := range template.ExtractVariables(raw, template.DefaultPattern) {
+				if _, own := env[key]; !own && placeholder.MatchString(globals[key]) {
+					report.Waiting = append(report.Waiting, "the global variable "+key)
+				}
+			}
+		}
 		var raw map[string]any
 		if err := parse(text, &raw); err != nil {
 			return report, fmt.Errorf("the compose file is not valid YAML: %w", err)
 		}
 		sources = append(sources, types.ConfigFile{Filename: fmt.Sprintf("compose%d.yaml", i), Content: []byte(text)})
 		included = included || raw["include"] != nil
-		if placeholder.MatchString(fmt.Sprint(raw)) {
-			report.Waiting = append(report.Waiting, "a "+Placeholder+" written in the compose file")
-		}
 		for key, variable := range template.ExtractVariables(raw, template.DefaultPattern) {
 			_, set := known[key]
 			if !set && !variable.Required && variable.DefaultValue == "" && variable.PresenceValue == "" && !strings.Contains(text, "${"+key+":-") && !strings.Contains(text, "${"+key+"-") {
@@ -107,7 +114,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	for key, volume := range project.Volumes {
 		mounts["Volume "+key] = volume.DriverOpts["device"]
 		if strings.Contains(volume.DriverOpts["o"], "dir=/") {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("Volume %.60s shows host folders (%s).", key, brief(hideInText(volume.DriverOpts["o"]), 120)))
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Volume %.60s shows host folders (%s).", key, HideValues(volume.DriverOpts["o"], known)))
 		}
 	}
 	for key, config := range project.Configs {

@@ -320,6 +320,33 @@ func (l *live) scenarios(host string) {
 			l.Errorf("%s: %d matches tell that a guess was right", tool, n)
 		}
 	}
+	l.ok("check_image_updates", map[string]any{"project": name})
+
+	// Arcane puts global variables into the .env file, and starts a file with two documents.
+	name = l.project("g")
+	global := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+	for key, content := range map[string]string{global + "_TAG": "1.36", global + "_PW": "CHANGE_ME"} {
+		id := arcaneAPI(l.T, "POST", "variables", map[string]any{"key": key, "value": content, "environmentIds": []string{l.env}, "allEnvironments": false, "isSecret": false, "injectIntoContainers": false})["data"].(map[string]any)["variable"].(map[string]any)["id"].(string)
+		l.Cleanup(func() { arcaneAPI(l.T, "DELETE", "variables/"+id, nil) })
+	}
+	l.answer = "create"
+	l.ok("create_project", map[string]any{"name": name, "compose": app})
+	save := func(compose, env string) {
+		arcaneAPI(l.T, "PATCH", "agents/"+l.env+"/projects/"+l.id(name), map[string]any{"composeContent": compose, "envContent": env})
+	}
+	save(strings.Replace(app, "1.36", "${VERSION}", 1), "VERSION=${"+global+"_TAG}\nDB_PASSWORD=${"+global+"_PW}\n")
+	l.wantError("start_project", map[string]any{"project": name}, "DB_PASSWORD still has to be set")
+	l.answer = "save"
+	l.wantError("update_project", map[string]any{"project": name, "env": map[string]any{"DB_PASSWORD": "true"}}, "is set already")
+	save(app+"    environment: {P: '${"+global+"_PW}'}\n", "")
+	l.wantError("start_project", map[string]any{"project": name}, "the global variable "+global+"_PW")
+	save(app+"    environment: {P: CHANGE_ME}\n---\nx-a: 1\n", "")
+	l.wantError("start_project", map[string]any{"project": name}, "written in the compose file")
+	save(strings.Replace(app, "1.36", "${VERSION}", 1), "VERSION=${"+global+"_TAG}\n")
+	l.answer = "yes"
+	if l.ok("start_project", map[string]any{"project": name}); !strings.Contains(l.questions[len(l.questions)-1], "app: busybox:1.36") {
+		l.Errorf("the question does not show the image that starts: %s", l.questions[len(l.questions)-1])
+	}
 }
 
 // What concerns a whole host.

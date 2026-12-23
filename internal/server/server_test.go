@@ -35,6 +35,9 @@ type fakeArcane struct {
 	running int
 	log     string // of a deployment
 	pulled  func() // runs during a download
+	failing string // a path that cannot be read
+	refuse  string // why changes of projects fail
+	updates string // the answer to a check for image updates
 	changes []string
 	body    string // of the last change
 	answers map[string]string
@@ -84,6 +87,15 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		f.changes, f.body = append(f.changes, r.Method+" "+strings.TrimPrefix(r.URL.RequestURI(), "/api/")), string(raw)
 	}
+	if path == f.failing {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if f.refuse != "" && r.Method != http.MethodGet && strings.HasPrefix(path, "agents/0/projects") {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"detail": f.refuse})
+		return
+	}
 	switch r.Method + " " + path {
 	case "GET agents/0/projects":
 		data([]any{project})
@@ -106,6 +118,10 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST agents/0/images/updates/check":
 		data(map[string]any{"x:1": map[string]any{"hasUpdate": true, "updateType": "digest"}, "y:1": map[string]any{"error": leak}, "z:1": nil})
 	case "POST agents/0/updater/projects/p1/check":
+		if f.updates != "" {
+			data(json.RawMessage(f.updates))
+			return
+		}
 		data(map[string]any{"updateInfoByRef": map[string]any{"x:1": map[string]any{"hasUpdate": true, "updateType": "tag", "currentVersion": "1", "latestVersion": "2"}}})
 	default:
 		answer, known := f.answers[path]
@@ -983,6 +999,126 @@ func TestPruneShowsAndBindsEverything(t *testing.T) {
 		for i := range 60 {
 			if !regexp.MustCompile(fmt.Sprintf(`stopped-container-%d\b`, i)).MatchString(strings.Join(u.questions, "\n")) {
 				t.Errorf("stopped-container-%d is not shown", i)
+			}
+		}
+	}
+}
+
+// What Arcane says when a file was broken on the host, as seen with 3.4.2. call looks for the secret in every answer.
+func TestRefusalsHideSecrets(t *testing.T) {
+	for reason, env := range map[string]string{
+		"load compose project: invalid hostPort: " + planted:                                                      "DB_PASSWORD=" + planted,
+		"failed to pull image x:" + planted + "-base: not found":                                                  "DB_PASSWORD=${BASE}-base",
+		"parse env: line 2: unexpected character \"\\\"\" in variable name \"" + planted + "\\\" x\"":             "",
+		"parse env: line 2: unterminated quoted value \"" + planted:                                               "",
+		"parse env: Invalid template: \"" + planted + "${x\"":                                                     "",
+		"invalid interpolation format for a.b.\nYou may need to escape any $ with another $.\n" + planted + "${x": "",
+	} {
+		for tool, answer := range map[string]string{"restart_project": "yes", "stop_project": "yes", "remove_project": "keep", "start_project": "yes", "update_project_images": "yes", "update_project": "save"} {
+			u := connect(t, true)
+			u.answer, u.fake.refuse, u.fake.env = answer, reason, env+"\n"
+			u.fake.answers["variables"] = `[{"key":"BASE","value":"` + planted + `","allEnvironments":true}]`
+			args := map[string]any{"project": "demo"}
+			if tool == "update_project" {
+				args["env"] = map[string]any{"A": "b"}
+			}
+			if text, failed := u.call(tool, args); !failed || !strings.Contains(text, "[hidden]") {
+				t.Errorf("%s: %s", tool, text)
+			}
+		}
+	}
+	u := connect(t, true)
+	u.answer, u.fake.refuse, u.fake.failing = "yes", "invalid hostPort: "+planted, "agents/0/projects/p1/compose"
+	if text, failed := u.call("stop_project", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "files cannot be read") {
+		t.Error(text)
+	}
+	u = connect(t, true)
+	u.answer, u.fake.refuse = "create", "invalid hostPort: "+planted
+	u.fake.answers["variables"] = `[{"key":"REG_TOKEN","value":"` + planted + `","allEnvironments":true}]`
+	if text, failed := u.call("create_project", simple); !failed || !strings.Contains(text, "[hidden]") {
+		t.Error(text)
+	}
+}
+
+func TestSecretsInImageNames(t *testing.T) {
+	event := `[{"title":"Image error: x:` + planted + `","description":"x:` + planted + ` not found","severity":"error","type":"image.error","resourceType":"image","resourceName":"x:` + planted + `","timestamp":"2026-01-02T03:04:05Z"}]`
+	u := connect(t, true)
+	u.fake.env, u.fake.answers["events/agent/0"] = "DB_PASSWORD="+planted+"\n", event
+	u.fake.updates = `{"updateInfoByRef":{"x:` + planted + `":{"error":"no manifest for x:` + planted + `"}}}`
+	if text, _ := u.call("check_image_updates", map[string]any{"project": "demo"}); !strings.Contains(text, "x:[hidden]: no manifest") {
+		t.Error(text)
+	}
+	if text, _ := u.call("list_events", nil); !strings.Contains(text, "Image error: x:[hidden]") {
+		t.Error(text)
+	}
+	// Without the .env files nothing tells what is a secret.
+	u.fake.failing = "agents/0/projects/p1/compose"
+	if text, _ := u.call("list_events", nil); strings.Count(text, "(not shown") != 2 {
+		t.Error(text)
+	}
+	if text, _ := u.call("list_events", map[string]any{"search": planted[:9]}); !strings.Contains(text, `"total":0`) {
+		t.Error(text)
+	}
+	u.fake.failing = "agents/0/projects"
+	if text, _ := u.call("list_events", nil); strings.Count(text, "(not shown") != 2 {
+		t.Error(text)
+	}
+}
+
+func TestUnfinishedActivitiesHideSecrets(t *testing.T) {
+	for _, status := range []string{"running", "cancelled"} {
+		activity := `{"id":"a1","type":"project_deploy","status":"` + status + `","resourceType":"project","resourceName":"demo","latestMessage":"Pulling x:` + planted + `","startedAt":"2026-01-02T03:04:05Z"}`
+		u := connect(t, true)
+		u.fake.env, u.fake.answers["agents/0/activities"] = "DB_PASSWORD="+planted+"\n", "["+activity+"]"
+		u.fake.answers["agents/0/activities/a1"] = `{"activity":` + activity + `,"messages":[]}`
+		for tool, args := range map[string]map[string]any{"list_activities": nil, "get_activity": {"activity_id": "a1"}} {
+			if text, _ := u.call(tool, args); !strings.Contains(text, "Pulling x:[hidden]") {
+				t.Errorf("%s: %s", tool, text)
+			}
+		}
+	}
+}
+
+func TestSecondDocument(t *testing.T) {
+	u := connect(t, true)
+	u.answer, u.fake.compose = "no", "services:\n  a:\n    image: x\n    environment:\n      DB_PASSWORD: |\n        "+planted+"\n---\nx-a: 1\n"
+	if u.call("update_project", map[string]any{"project": "demo", "compose": simple["compose"]}); !strings.Contains(strings.Join(u.questions, ""), "[hidden]") {
+		t.Error(u.questions)
+	}
+	u.answer, u.fake.compose = "yes", "services: {a: {image: x, environment: {DB_PASSWORD: CHANGE_ME}}}\n---\nx-a: 1\n"
+	if text, failed := u.call("start_project", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "not started") || len(u.fake.changes) > 0 {
+		t.Error(text, u.fake.changes)
+	}
+}
+
+// Arcane puts global variables into the .env file, and they win over a variable of the same name.
+func TestGlobalVariablesInEnv(t *testing.T) {
+	u := connect(t, true)
+	u.answer = "yes"
+	u.fake.answers["variables"] = `[{"key":"TAG","value":"1.36","allEnvironments":true},{"key":"GPW","value":"CHANGE_ME","allEnvironments":true}]`
+	u.fake.compose, u.fake.env = "services: {a: {image: 'busybox:${VERSION}'}}\n", "TAG=1\nVERSION=${TAG}\n"
+	if u.call("start_project", map[string]any{"project": "demo"}); !strings.Contains(u.questions[0], "busybox:1.36") {
+		t.Error(u.questions)
+	}
+	for compose, want := range map[string]string{"services: {a: {image: x, environment: {P: '${GPW}'}}}": "the global variable GPW", "services: {a: {image: x, environment: {P: '${DB_PASSWORD}'}}}": "DB_PASSWORD"} {
+		u.fake.compose, u.fake.env, u.fake.changes = compose, "DB_PASSWORD=${GPW}\n", nil
+		if text, failed := u.call("start_project", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, want) || len(u.fake.changes) > 0 {
+			t.Error(text, u.fake.changes)
+		}
+	}
+}
+
+// The name of what an event or activity is about is searched, but never as it is.
+func TestNamesHideSecrets(t *testing.T) {
+	u := connect(t, true)
+	name := `"resourceType":"image","resourceName":"https://me:` + planted + `@registry.test/x"`
+	u.fake.answers["events/agent/0"] = `[{"title":"a","description":"b","severity":"success","type":"x",` + name + `,"timestamp":"2026-01-02T03:04:05Z"}]`
+	u.fake.answers["agents/0/activities"] = `[{"id":"a1","type":"x","status":"success",` + name + `,"startedAt":"2026-01-02T03:04:05Z"}]`
+	for _, tool := range []string{"list_events", "list_activities"} {
+		u.call(tool, nil)
+		for search, want := range map[string]string{planted[:9]: `"total":0`, "registry.test": `"total":1`} {
+			if text, _ := u.call(tool, map[string]any{"search": search}); !strings.Contains(text, want) {
+				t.Errorf("%s %s: %s", tool, search, text)
 			}
 		}
 	}

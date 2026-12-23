@@ -56,7 +56,10 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   delete answer when they are done. Prune answers at once and works in the background: poll its activity.
 - **Images**: `up` with a `build:` section downloads a public image of the same name unless `build` is true.
   `pull` skips services that are built. `redeploy` goes on with old images when the download fails.
-- **Secrets**: `/projects/{id}/runtime` holds the values of `.env` in plain text.
+- **Secrets**: `/projects/{id}/runtime` holds the values of `.env` in plain text. Errors quote values, and lines of files
+  that cannot be parsed: use `refused`, `hiding` or `about`.
+- **Global variables** also replace references inside `.env`, where they win over a variable of the file. The value of
+  one marked as secret is never returned. Files with several YAML documents start.
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.
 - **Deleting** without `removeFiles` moves the files to `.arcane-trash-…` beside the project folder.
 - **Lists** of events and activities have `total: -1` without `includeTotal=true`.

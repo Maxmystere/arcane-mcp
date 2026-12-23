@@ -11,9 +11,23 @@ import (
 	"github.com/compose-spec/compose-go/v2/dotenv"
 )
 
-// Env parses a .env file. The error never quotes the file.
-func Env(text string) (map[string]string, bool) {
+// Env parses a .env file, with the global variables its values refer to. Without them (nil) a reference stays as it is
+// written: an empty value would look as if nothing was set. The error never quotes the file.
+func Env(text string, globals map[string]string) (map[string]string, bool) {
 	env, err := dotenv.ParseWithLookup(strings.NewReader(text), nil)
+	if err != nil {
+		return env, false
+	}
+	own := env
+	env, err = dotenv.ParseWithLookup(strings.NewReader(text), func(name string) (string, bool) {
+		if value, ok := globals[name]; ok {
+			return value, true
+		}
+		if _, ok := own[name]; ok || globals != nil {
+			return "", false
+		}
+		return "${" + name + "}", true
+	})
 	return env, err == nil
 }
 
@@ -68,7 +82,7 @@ type EnvEdit struct {
 // A placeholder never replaces a secret that is already set.
 func SetEnv(text string, set map[string]string, remove []string) (EnvEdit, error) {
 	edit := EnvEdit{Text: text}
-	old, ok := Env(text)
+	old, ok := Env(text, nil)
 	if !ok {
 		return edit, fmt.Errorf("the .env file cannot be parsed; the user has to change it in Arcane")
 	}
@@ -109,7 +123,7 @@ func SetEnv(text string, set map[string]string, remove []string) (EnvEdit, error
 		}
 	}
 	// A value over several lines, a name written twice: better refuse than damage the file.
-	after, ok := Env(edit.Text)
+	after, ok := Env(edit.Text, nil)
 	for name, value := range wanted {
 		_, touched := set[name]
 		ok = ok && (after[name] == value || !touched && strings.Contains(text, "$")) // others may refer to a changed one

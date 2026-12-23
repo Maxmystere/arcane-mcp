@@ -7,17 +7,23 @@ versions follow [SemVer](https://semver.org/).
 
 ### Fixed
 
-- **A project never starts with `CHANGE_ME` as a password**, not even when the API key may not read global variables, and
-  also when it is written in lower case. Before, a failed check let it start.
-- **An agent can no longer replace a password** by an empty value, `true` or `$something`, nor save one as a default value
-  (`${DB_PASSWORD:-value}`) or in a comment.
+- **A project never starts with `CHANGE_ME` as a password**, not even when the API key may not read global variables, when
+  it is written in lower case, comes from a global variable, or stands in a file with several YAML documents. Before, a
+  failed check let it start. One that is only mentioned, as in `${DB_PASSWORD:?replace CHANGE_ME}`, no longer blocks it.
+- **An agent can no longer replace a password** by an empty value, `true` or `$something`, also not one that refers to
+  another variable (`DB_PASSWORD=${OTHER}`), nor save one as a default value (`${DB_PASSWORD:-value}`) or in a comment.
+- **Global variables used in `.env` count**: the question shows the image and settings that really start, and passwords
+  put together that way are hidden.
 - **More secrets are hidden**: default values in compose files, copies of a secret in a container's labels and other
   variables, global variables in what Arcane prints, reasons of failed checks, long warnings, and values below their name
-  in files with several YAML documents or that cannot be parsed.
+  in files with several YAML documents or that cannot be parsed, also in the question about a change.
+- **Errors no longer quote secrets** when a project cannot be stopped, restarted, removed or checked for updates, nor
+  lines of a `.env` or compose file that Arcane cannot read.
 - **Searching activities and events no longer tells about secrets.** Arcane searches their texts with the secrets in them,
-  so an agent could guess one piece by piece from the number of matches. Only what the agent can see is matched now.
+  so an agent could guess one piece by piece from the number of matches. Only the texts without their secrets are matched now.
 - **Failures that Arcane notes about an image** and not about the project, such as a failed download, no longer show the
-  project's secrets. The reason of a failure is left out when its project was removed: its secrets are unknown then.
+  project's secrets. The reason of a failure is left out when its secrets are unknown: its project was removed, or, if
+  it does not name one, any project of the host cannot be read.
 - **You are asked again** when the override file changed, or when something else would be cleaned up than what was shown.
   `update_project_images` starts nothing if the project's files changed during the download.
 - A folder below `~` is recognized as a host path.

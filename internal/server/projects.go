@@ -154,7 +154,7 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 	if len(files.IncludeFiles) > 0 {
 		out.Notes = append(out.Notes, "The compose file includes other files; read them with path.")
 	}
-	env, ok := compose.Env(files.EnvContent)
+	env, ok := compose.Env(files.EnvContent, nil)
 	if !ok {
 		out.Notes = append(out.Notes, "The .env file cannot be parsed, so it is not shown.")
 	}
@@ -187,8 +187,7 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, err
 	}
-	saved, _ := compose.Env(env.Text)
-	report, err := t.check(ctx, in.id(), in.Name, []string{in.Compose}, saved)
+	report, err := t.check(ctx, in.id(), in.Name, []string{in.Compose}, env.Text)
 	if err != nil {
 		return nil, err
 	}
@@ -207,14 +206,14 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 
 	created, err := t.arcane.Create(ctx, in.id(), types.CreateProject{Name: in.Name, ComposeContent: in.Compose, EnvContent: &env.Text})
 	if err != nil {
-		return nil, err
+		return nil, errors.New(t.hiding(ctx, in.id(), env.Text)(err.Error()))
 	}
 	out := outcome{Project: created.Name, Done: "created, not started", Warnings: report.Warnings, Waiting: report.Waiting}
 	if len(report.Waiting) > 0 {
 		out.Next = "Ask the user to set these variables in Arcane, then call start_project."
 	}
 	if decision[0] == "start" {
-		if err := t.start(ctx, in.id(), created.ID, saved, &out); err != nil {
+		if err := t.start(ctx, in.id(), created.ID, env.Text, &out); err != nil {
 			return nil, fmt.Errorf("project %s was created but did not start: %w", created.Name, err)
 		}
 	}
@@ -265,11 +264,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		if err := withoutSecrets(in.Compose); err != nil {
 			return nil, err
 		}
-		shown, _, err := compose.HideInYAML(text)
-		if err != nil {
-			shown = compose.HideInText(text)
-		}
-		diff = compose.Diff(shown, in.Compose)
+		diff = compose.Diff(compose.HideInFile("compose.yaml", text), in.Compose)
 		text, edit.ComposeContent = in.Compose, &in.Compose
 	}
 	if env.Text != files.EnvContent {
@@ -282,8 +277,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	if edit.ComposeContent == nil && edit.EnvContent == nil {
 		return out, nil
 	}
-	variables, _ := compose.Env(env.Text)
-	report, err := t.check(ctx, in.id(), found.Name, compact(text, files.OverrideContent), variables)
+	report, err := t.check(ctx, in.id(), found.Name, compact(text, files.OverrideContent), env.Text)
 	if err != nil {
 		return nil, err
 	}
@@ -303,14 +297,14 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	if _, err := arcane.Send[types.Project](ctx, t.arcane, http.MethodPatch, nil, edit, "agents", in.id(), "projects", found.ID); err != nil {
-		return nil, errors.New(t.hiding(ctx, in.id(), variables)(err.Error()))
+		return nil, errors.New(t.hiding(ctx, in.id(), env.Text)(err.Error()))
 	}
 	out.Done, out.Warnings, out.Waiting = "saved, not applied", report.Warnings, report.Waiting
 	if len(report.Waiting) > 0 {
 		out.Next = "Ask the user to set these variables in Arcane, then call start_project to apply the change."
 	}
 	if decision[0] == "apply" {
-		if err := t.start(ctx, in.id(), found.ID, variables, &out); err != nil {
+		if err := t.start(ctx, in.id(), found.ID, env.Text, &out); err != nil {
 			return nil, fmt.Errorf("the change to %s was saved but could not be applied: %w", found.Name, err)
 		}
 	}
@@ -349,7 +343,7 @@ func (t *tools) startProject(ctx context.Context, req *mcp.CallToolRequest, in p
 
 type readyProject struct {
 	types.Project
-	env    map[string]string
+	env    string // the .env file
 	report compose.Report
 	bind   string // the files that were checked
 }
@@ -369,17 +363,15 @@ func (t *tools) ready(ctx context.Context, in projectIn) (readyProject, error) {
 	if err != nil {
 		return readyProject{}, err
 	}
-	out := readyProject{Project: found, bind: allFiles(files)}
-	env, ok := compose.Env(files.EnvContent)
-	out.env = env
-	out.report, err = t.check(ctx, in.id(), found.Name, compact(files.ComposeContent, files.OverrideContent), env)
+	out := readyProject{Project: found, env: files.EnvContent, bind: allFiles(files)}
+	out.report, err = t.check(ctx, in.id(), found.Name, compact(files.ComposeContent, files.OverrideContent), out.env)
 	if len(out.report.Waiting) > 0 {
-		return out, fmt.Errorf("not started: %s still has to be set. Ask the user to replace %s in the project's .env file in Arcane", strings.Join(out.report.Waiting, ", "), compose.Placeholder)
+		return out, fmt.Errorf("not started: %s still has to be set. Ask the user to replace %s in Arcane, in the project's .env file if nothing else is named", strings.Join(out.report.Waiting, ", "), compose.Placeholder)
 	}
 	if err != nil { // the file exists already, so Arcane has the last word on it
-		out.report.Warnings = append(out.report.Warnings, "It could not be checked completely: "+said(t.hiding(ctx, in.id(), env)(err.Error()), 300))
+		out.report.Warnings = append(out.report.Warnings, "It could not be checked completely: "+said(t.hiding(ctx, in.id(), out.env)(err.Error()), 300))
 	}
-	if !ok {
+	if _, ok := compose.Env(out.env, nil); !ok {
 		out.report.Warnings = append(out.report.Warnings, "Its .env file could not be read.")
 	}
 	return out, nil
@@ -413,7 +405,7 @@ func (t *tools) act(ctx context.Context, req *mcp.CallToolRequest, in projectIn,
 		return nil, err
 	}
 	answer, err := arcane.Send[types.MessageResponse](ctx, t.arcane, http.MethodPost, query, struct{}{}, "agents", in.id(), "projects", found.ID)
-	return outcome{Project: found.Name, Done: done, ActivityID: value(answer.ActivityID)}, err
+	return outcome{Project: found.Name, Done: done, ActivityID: value(answer.ActivityID)}, t.refused(ctx, in.id(), found.ID, err)
 }
 
 func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolRequest, in projectIn) (any, error) {
@@ -506,7 +498,19 @@ func (t *tools) removeProject(ctx context.Context, req *mcp.CallToolRequest, in 
 	if deleting {
 		out.Done = "removed, with its volumes and files"
 	}
-	return out, err
+	return out, t.refused(ctx, in.id(), found.ID, err)
+}
+
+// refused is why Arcane did not act on a project, without the project's secrets.
+func (t *tools) refused(ctx context.Context, env, id string, err error) error {
+	if err == nil {
+		return nil
+	}
+	files, unreadable := t.files(ctx, env, id)
+	if unreadable != nil { // most likely the reason, and nothing tells which secrets the other one quotes
+		return fmt.Errorf("Arcane did not do it, and the project's files cannot be read: %w", unreadable)
+	}
+	return errors.New(t.hiding(ctx, env, files.EnvContent)(err.Error()))
 }
 
 type outcome struct {
@@ -520,8 +524,8 @@ type outcome struct {
 	Next       string   `json:"next,omitempty"`
 }
 
-func (t *tools) start(ctx context.Context, env, id string, variables map[string]string, out *outcome) error {
-	run, err := t.deploy(ctx, env, id, "up", variables)
+func (t *tools) start(ctx context.Context, env, id, dotenv string, out *outcome) error {
+	run, err := t.deploy(ctx, env, id, "up", dotenv)
 	if err != nil {
 		return err
 	}
@@ -529,10 +533,10 @@ func (t *tools) start(ctx context.Context, env, id string, variables map[string]
 	return nil
 }
 
-func (t *tools) deploy(ctx context.Context, env, id, action string, variables map[string]string) (arcane.Deployment, error) {
+func (t *tools) deploy(ctx context.Context, env, id, action, dotenv string) (arcane.Deployment, error) {
 	// Without Build, Arcane downloads a public image of the same name for a service that has to be built.
 	run, err := t.arcane.Deploy(ctx, env, id, action, types.ProjectDeployOptions{Build: true})
-	hide := t.hiding(ctx, env, variables)
+	hide := t.hiding(ctx, env, dotenv)
 	for i, line := range run.Log {
 		run.Log[i] = said(hide(line), 300)
 	}
@@ -548,7 +552,7 @@ func (t *tools) deploy(ctx context.Context, env, id, action string, variables ma
 
 // check looks at the files with the variables of their host. If those cannot be read that is an error, but the report
 // still holds what the files alone tell, above all the placeholders.
-func (t *tools) check(ctx context.Context, env, name string, files []string, variables map[string]string) (compose.Report, error) {
+func (t *tools) check(ctx context.Context, env, name string, files []string, dotenv string) (compose.Report, error) {
 	variablesOfHost, noGlobals := t.arcane.Globals(ctx, env)
 	globals := map[string]string{}
 	for _, v := range variablesOfHost {
@@ -556,6 +560,7 @@ func (t *tools) check(ctx context.Context, env, name string, files []string, var
 			globals[v.Key] = "secret" // Arcane keeps the value to itself
 		}
 	}
+	variables, _ := compose.Env(dotenv, globals)
 	report, err := compose.Check(ctx, name, files, variables, globals)
 	return report, errors.Join(noGlobals, err)
 }
