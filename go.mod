@@ -3,7 +3,7 @@ module github.com/Maxmystere/arcane-mcp
 go 1.27.5
 
 require (
-	getarcane.dev/types/v3 v3.4.2
+	getarcane.dev/types/v3 v3.5.0
 	github.com/compose-spec/compose-go/v2 v2.18.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.9.1

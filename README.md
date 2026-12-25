@@ -34,7 +34,7 @@ Change project linkding on host nas?
 A long change comes in parts, with "Show more" as another answer. You can only agree once you have seen every warning.
 If a change does not fit in eight parts, the first warning says that its end is not shown.
 
-It needs Arcane 3 (tested with 3.4.2) and a client that supports MCP *elicitation*, which is how a server asks the
+It needs Arcane 3 (tested with 3.5.0) and a client that supports MCP *elicitation*, which is how a server asks the
 user something. With another client the reading tools work and every change is refused.
 
 ## Install
@@ -91,8 +91,15 @@ mcp_servers:
     url: http://arcane-mcp:8000/mcp
     headers:
       Authorization: Bearer ${ARCANE_MCP_TOKEN}
-    timeout: 900 # includes the time you take to answer, and the download of images
+    timeout: 1800 # the whole call: the time you take to answer, and the download of images
+    elicitation:
+      timeout: 900 # the time you have for each question
+agent:
+  clarify_timeout: 900 # the same for every question Hermes shows, not only those of this server
 ```
+
+Hermes waits as long as the shortest of the three, and only 90 seconds without `clarify_timeout`. A question that runs
+out counts as a no: nothing is changed.
 
 Claude Code:
 

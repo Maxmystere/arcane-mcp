@@ -3,6 +3,19 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.2.1] — 2026-12-25
+
+### Fixed
+
+- **Projects with `extra_hosts` can be read, changed and started again.** Every form of it made `get_project`,
+  `get_project_file`, `start_project` and others fail with "Arcane's answer could not be read". So did `configs` with
+  a `mode`. The file itself was never the problem.
+
+### Changed
+
+- Tested with Arcane 3.5.0.
+- The README shows all three timeouts of Hermes. With only the one it named before, a question ran out after 90 seconds.
+
 ## [3.2.0] — 2026-12-24
 
 ### Fixed
