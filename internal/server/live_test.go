@@ -111,10 +111,15 @@ func (l *live) id(name string) string {
 	return ""
 }
 
-const app = `services:
+const app = `configs: {c: {content: x}}
+services:
   app:
     image: busybox:1.36
     init: true
+    extra_hosts: ["db:10.0.0.2"]
+    ulimits: {nofile: 1024}
+    mem_limit: 64m
+    configs: [{source: c, target: /c, mode: 0444}]
     command: ["sh", "-c", "echo note-live > /conf/note.txt; sleep 3600"]
     volumes: ["./conf:/conf"]
 `
@@ -360,7 +365,7 @@ func TestLiveHosts(t *testing.T) {
 				t.Errorf("host: %v", info)
 			}
 			l.ok("list_networks", map[string]any{"search": "bridge"})
-			if up := l.ok("check_arcane_upgrade", nil); up["current_version"] != "v3.4.2" {
+			if up := l.ok("check_arcane_upgrade", nil); up["current_version"] != "v3.5.0" {
 				t.Errorf("version: %v", up)
 			}
 			if raw, err := l.session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_environments"}); err != nil || !strings.Contains(raw.Content[0].(*mcp.TextContent).Text, `"env_id":"`+env+`"`) {

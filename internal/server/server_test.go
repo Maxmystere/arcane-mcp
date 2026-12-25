@@ -25,7 +25,7 @@ import (
 
 const planted = "planted-secret-7f3a"
 
-// fakeArcane answers like v3.4.2, with a credential in every text, and records every request that is not a read.
+// fakeArcane answers like v3.5.0, with a credential in every text, and records every request that is not a read.
 type fakeArcane struct {
 	t       *testing.T
 	mu      sync.Mutex
@@ -43,6 +43,10 @@ type fakeArcane struct {
 	answers map[string]string
 }
 
+// service is a service as Arcane writes it. The compose library cannot read back all of what it writes.
+const service = `{"command":["x"],"entrypoint":null,"environment":{"P":"` + planted + `"},"extra_hosts":["db=10.0.0.2","v6=::1"],"ulimits":{"nofile":1024,"nproc":{"soft":1,"hard":2}},
+	"configs":[{"source":"c","mode":"0444"}],"build":{"context":".","ssh":["default"],"extra_hosts":["db=10.0.0.2"]},"mem_limit":"1024"}`
+
 const leak = "DB_PASSWORD=" + planted + " postgres://me:" + planted + "@db/x"
 
 func newFake(t *testing.T) *fakeArcane {
@@ -57,7 +61,7 @@ func newFake(t *testing.T) *fakeArcane {
 			"config":{"cmd":["run","--token","` + planted + `"],"env":["DB_PASSWORD=` + planted + `","PLAIN=` + planted + `","TZ=Europe/Paris","A_URL=redis://:` + planted + `@r"]},
 			"mounts":[{"type":"volume","name":"v1","destination":"/data"}],"networkSettings":{"networks":{"n":{"ipAddress":"10.0.0.2"}}}}`,
 		"agents/0/projects/p1/workspace/file":  `{"content":"user = a\npassword = ` + planted + `\n"}`,
-		"agents/0/projects/p1/runtime":         `{"status":"running","serviceCount":1,"runningCount":1,"runtimeServices":[{"name":"a","image":"x","status":"running","serviceConfig":{"environment":{"P":"` + planted + `"}}}]}`,
+		"agents/0/projects/p1/runtime":         `{"status":"running","serviceCount":1,"runningCount":1,"runtimeServices":[{"name":"a","image":"x","status":"running","serviceConfig":` + service + `}]}`,
 		"agents/0/volumes":                     `[{"name":"v1","labels":{},"containerNames":{"c1":"/web-1"},"inUse":false}]`,
 		"agents/0/volumes/sizes":               `[{"name":"v1","size":2000000,"refCount":0}]`,
 		"agents/0/networks":                    `[{"name":"bridge","isDefault":true},{"name":"old_default","driver":"bridge","ipam":{"config":[{"subnet":"10.1.0.0/16"}]}}]`,
@@ -81,7 +85,8 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	inSpec(f.t, r)
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
-	project := map[string]any{"id": "p1", "name": "demo", "status": "stopped", "path": "/x", "serviceCount": 1, "runningCount": f.running}
+	project := map[string]any{"id": "p1", "name": "demo", "status": "stopped", "path": "/x", "serviceCount": 1, "runningCount": f.running,
+		"services": json.RawMessage("[" + service + "]"), "volumes": map[string]any{"v": map[string]any{"name": "demo_v"}}, "networks": map[string]any{"n": nil}}
 	data := func(value any) { _ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": value}) }
 	if r.Method != http.MethodGet {
 		raw, _ := io.ReadAll(r.Body)

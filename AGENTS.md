@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Go MCP server that lets an AI agent manage Docker Compose projects through the Arcane API (v3, tested with 3.4.2).
+Go MCP server that lets an AI agent manage Docker Compose projects through the Arcane API (v3, tested with 3.5.0).
 26 tools, one binary, HTTP or stdio. `README.md` is for the people who run it.
 
 ## Rules
@@ -58,6 +58,8 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   `pull` skips services that are built. `redeploy` goes on with old images when the download fails.
 - **Secrets**: `/projects/{id}/runtime` holds the values of `.env` in plain text. Errors quote values, and lines of files
   that cannot be parsed: use `refused`, `hiding` or `about`.
+- **Projects** carry the parsed compose file (`services`, `serviceConfig`), which compose-go writes in forms it cannot read
+  back, such as `extra_hosts` as a list. `lean` in `client.go` skips it; do not use these fields.
 - **Global variables** also replace references inside `.env`, where they win over a variable of the file. The value of
   one marked as secret is never returned. Files with several YAML documents start.
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.

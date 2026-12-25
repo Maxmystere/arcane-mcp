@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"getarcane.dev/types/v3"
+	compose "github.com/compose-spec/compose-go/v2/types"
 )
 
 // Client talks to one Arcane manager. Remote hosts are reached through it, by environment ID.
@@ -91,13 +93,29 @@ func refusal(resp *http.Response) error {
 	return fmt.Errorf("Arcane refused (HTTP %d): %s", resp.StatusCode, reason)
 }
 
+// lean leaves out the parsed compose file in Arcane's answers. Nothing here uses it, and compose-go cannot read all of
+// what it writes, such as extra_hosts. The types of Arcane need a copy without their own decoder, which knows no options.
+var lean = json.WithUnmarshalers(json.JoinUnmarshalers(
+	json.UnmarshalFromFunc(func(in *jsontext.Decoder, out *types.Project) error {
+		type plain types.Project
+		return json.UnmarshalDecode(in, (*plain)(out))
+	}),
+	json.UnmarshalFromFunc(func(in *jsontext.Decoder, out *types.ProjectRuntimeService) error {
+		type plain types.ProjectRuntimeService
+		return json.UnmarshalDecode(in, (*plain)(out))
+	}),
+	json.UnmarshalFromFunc(func(in *jsontext.Decoder, _ *compose.ServiceConfig) error { return in.SkipValue() }),
+	json.UnmarshalFromFunc(func(in *jsontext.Decoder, _ *compose.Volumes) error { return in.SkipValue() }),
+	json.UnmarshalFromFunc(func(in *jsontext.Decoder, _ *compose.Networks) error { return in.SkipValue() }),
+))
+
 func read[T any](resp *http.Response, err error) (T, error) {
 	var out T
 	if err != nil {
 		return out, err
 	}
 	defer resp.Body.Close()
-	if err := json.UnmarshalRead(resp.Body, &out); err != nil {
+	if err := json.UnmarshalRead(resp.Body, &out, lean); err != nil {
 		return out, fmt.Errorf("Arcane's answer could not be read: %w", err)
 	}
 	return out, nil
