@@ -3,6 +3,21 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.3.2] — 2026-12-26
+
+### Changed
+
+- The question warns when a change removes the default value of a password that is not set in `.env` or as a global variable.
+
+### Fixed
+
+- **An empty default value is no secret**: files with `API_KEY: ${API_KEY:-}` are shown as they are, and an agent can save them.
+- Of `DB_PASSWORD: ${DB_PASSWORD:-value}` only the default value is hidden, no longer the reference around it. The agent
+  is told that you can override it in `.env`.
+- When a project cannot start because of a default such as `${SECRET_KEY_BASE:-CHANGE_ME}`, the message names the variable.
+- **A password that starts with `$$`** is hidden, and an agent cannot save one. In commands, `$$NAME` is still a variable,
+  also when an environment variable or a label holds the command.
+
 ## [3.3.1] — 2026-12-26
 
 ### Changed
