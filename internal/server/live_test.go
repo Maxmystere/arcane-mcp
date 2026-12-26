@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strings"
@@ -95,7 +96,7 @@ func (l *live) total(tool string, args map[string]any) int {
 }
 
 func (l *live) project(suffix string) string {
-	name := fmt.Sprintf("live-%x-%s", time.Now().UnixNano()&0xffffffff, suffix)
+	name := fmt.Sprintf("live-%x-%s", rand.Uint32(), suffix)
 	l.Cleanup(func() {
 		if id := l.id(name); id != "" {
 			arcaneAPI(l.T, "DELETE", "agents/"+l.env+"/projects/"+id, map[string]any{"removeFiles": true, "removeVolumes": true})
