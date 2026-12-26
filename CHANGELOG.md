@@ -3,6 +3,14 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.3.1] — 2026-12-26
+
+### Changed
+
+- The question before a project is recreated says that a stopped project starts, what is lost, and when images are
+  downloaded. Where a question lists the services, it says which images are built at every start.
+- No answer has a comma any more, since Hermes splits answers at commas.
+
 ## [3.3.0] — 2026-12-26
 
 ### Added
