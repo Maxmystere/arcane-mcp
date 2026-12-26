@@ -688,6 +688,104 @@ func TestUpdateProject(t *testing.T) {
 	}
 }
 
+// Like https://github.com/Freika/dawarich/blob/master/docker/docker-compose.yml.
+func TestDefaultsInCompose(t *testing.T) {
+	const db, key = "      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-", "      PHOTON_API_KEY: ${PHOTON_API_KEY:-}\n      # OTP_ENCRYPTION_PRIMARY_KEY: ${OTP_ENCRYPTION_PRIMARY_KEY:-}\n"
+	u := connect(t, true)
+	u.answer = "save"
+	u.fake.compose = "services:\n  a:\n    image: x\n    environment:\n" + db + planted + "}\n" + key
+	text, failed := u.call("get_project_file", map[string]any{"project": "demo"})
+	for _, want := range []string{"DATABASE_PASSWORD: ${DATABASE_PASSWORD:-[hidden]}", "PHOTON_API_KEY: ${PHOTON_API_KEY:-}", "PRIMARY_KEY: ${OTP_ENCRYPTION_PRIMARY_KEY:-}", "hidden here: the default of DATABASE_PASSWORD. ", "override a default by setting its variable in .env"} {
+		if failed || !strings.Contains(text, want) {
+			t.Errorf("no %q in\n%s", want, text)
+		}
+	}
+	for value, want := range map[string]string{db + "[hidden]}\n": "copied from an answer", db + "postgres}\n": "a secret (the default of DATABASE_PASSWORD)", "": "saved"} {
+		text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": "services:\n  a:\n    image: x:2\n    environment:\n" + value + key})
+		if failed != (value != "") || !strings.Contains(text, want) {
+			t.Errorf("%q: %s", value, text)
+		}
+	}
+}
+
+func TestEscapedDollarIsRefused(t *testing.T) {
+	u := connect(t, true)
+	u.answer = "save"
+	compose := "services: {a: {image: x, environment: {DB_PASSWORD: $$planted7f3a}}}"
+	if text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": compose}); !failed || !strings.Contains(text, "a secret (DB_PASSWORD)") || len(u.fake.changes) > 0 {
+		t.Error(text)
+	}
+	u.fake.compose = compose
+	if text, failed := u.call("get_project_file", map[string]any{"project": "demo"}); failed || strings.Contains(text, "planted7f3a") {
+		t.Error(text)
+	}
+}
+
+func TestLosingADefaultPasswordIsAWarning(t *testing.T) {
+	file := func(value string) string {
+		return "services:\n  a:\n    image: x\n    environment:\n      API_KEY: ${API_KEY:-}\n      DB_PASSWORD: " + value + "\n"
+	}
+	for _, test := range []struct {
+		before, after, env string
+		warns              bool
+	}{
+		{"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD:-}", "", true}, {"${PG-" + planted + "}", "${PG-}", "PG=\n", true},
+		{"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD:-}", "DB_PASSWORD=" + planted + "\n", false}, {"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD:?set it}", "DB_PASSWORD=x1\n", false}, {"${DB_PASSWORD-}", "${DB_PASSWORD:-}", "", false},
+		{"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD}", "DB_PASSWORD=\n", true}, {"${DB_PASSWORD:-${PG:-" + planted + "}}", "${DB_PASSWORD:-}", "", true},
+		{"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD:-}", "OLD=1\nDB_PASSWORD=" + planted + "\n", true}, {"${DB_PASSWORD:-$OTHER}", "${DB_PASSWORD:-}", "", false},
+		{"${DB_PASSWORD:-" + planted + "}", "$DB_PASSWORD", "DB_PASSWORD=\n", true}, {"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD?set it}", "DB_PASSWORD=\n", true}, {"${DB_PASSWORD:-" + planted + "}", "$DB_PASSWORD_2", "DB_PASSWORD=\n", false},
+		{"x1${DB_PASSWORD:-" + planted + "}${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD:-}", "", true}, {"${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD}", "", false}, // a warning of its own
+		{"'$${DB_PASSWORD:-" + planted + "}'", "'$${DB_PASSWORD:-}'", "", false}, {"'${DB_PASSWORD:-" + planted + "}$${DB_PASSWORD:-}'", "'$OTHER$${DB_PASSWORD:-}'", "", false}, {"${DB_PASSWORD:-" + planted + "}", "${REAL:?x} # not ${DB_PASSWORD:-}", "REAL=x1\n", false},
+		{"$A # ${DB_PASSWORD:-" + planted + "}", "${DB_PASSWORD:-}", "", false}, {"$A\n      TZ: ${TZ:-UTC}", "$A\n      TZ: ${TZ:-}", "", false},
+	} {
+		u := connect(t, true)
+		u.answer, u.fake.compose, u.fake.env = "save", file(test.before), test.env
+		text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": file(test.after), "remove_env": map[bool][]string{true: {"DB_PASSWORD"}}[strings.HasPrefix(test.env, "OLD")]})
+		if warned := strings.Contains(u.questions[0], " loses its default value in the compose file, and neither .env nor a global variable sets it."); failed || warned != test.warns || strings.Contains(text, "loses its default") != test.warns || strings.Contains(u.questions[0], "API_KEY loses") {
+			t.Errorf("%s to %s: %s\n%s", test.before, test.after, text, u.questions[0])
+		} else if strings.Count(u.questions[0], "loses its default") > 1 {
+			t.Error(u.questions[0])
+		}
+	}
+	// One place never had a default, and the file stays as it is.
+	u := connect(t, true)
+	u.answer, u.fake.compose = "save", file("${DB_PASSWORD:-}")+"      PG: ${DB_PASSWORD:-"+planted+"}\n"
+	if text, failed := u.call("update_project", map[string]any{"project": "demo", "env": map[string]any{"TZ": "UTC"}}); failed || strings.Contains(text, "loses its default") {
+		t.Error(text)
+	}
+}
+
+// A global variable is as good as one in .env, where an empty entry wins over it.
+func TestLosingADefaultWithAGlobalVariable(t *testing.T) {
+	file := func(value string) string {
+		return "services: {a: {image: x, environment: ['URL=x://u:" + value + "@db']}}\n"
+	}
+	for _, secret := range []string{`"value":"x1"`, `"value":"","isSecret":true`} {
+		for env, warns := range map[string]bool{"": false, "PG=\n": true} {
+			u := connect(t, true)
+			u.answer, u.fake.compose, u.fake.env = "save", file("${PG:-"+planted+"}"), env
+			u.fake.answers["variables"] = `[{"key":"PG",` + secret + `,"allEnvironments":true}]`
+			text, failed := u.call("update_project", map[string]any{"project": "demo", "compose": file("${PG:-}")})
+			if failed || strings.Contains(text, "PG loses its default") != warns {
+				t.Errorf("%s %q: %s", secret, env, text)
+			}
+		}
+	}
+}
+
+func TestStartNamesWhatIsMissing(t *testing.T) {
+	u := connect(t, true)
+	u.answer = "yes"
+	u.fake.compose, u.fake.env = "services: {a: {image: x, environment: {SECRET_KEY_BASE: '${SECRET_KEY_BASE:-\"CHANGE_ME\"}'}}}", "SECRET_KEY_BASE=\n"
+	if text, failed := u.call("start_project", map[string]any{"project": "demo"}); !failed || !strings.Contains(text, "not started: SECRET_KEY_BASE still has to be set. Ask the user to set ") || len(u.fake.changes) > 0 {
+		t.Error(text)
+	}
+	u.fake.env = "SECRET_KEY_BASE=" + planted + "\n"
+	if text, failed := u.call("start_project", map[string]any{"project": "demo"}); failed || !strings.Contains(text, "started") {
+		t.Error(text)
+	}
+}
+
 func TestLogs(t *testing.T) {
 	u := connect(t, true)
 	if text, failed := u.call("get_container_logs", map[string]any{"container": "web-1", "tail": 2}); failed || !strings.Contains(text, `"matching_lines":4`) || !strings.Contains(text, `3 ERROR broken\n4 end`) || strings.Contains(text, "start") {

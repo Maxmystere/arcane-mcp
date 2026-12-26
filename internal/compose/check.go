@@ -32,14 +32,19 @@ type Report struct {
 	Services []string // "web: nginx:1.27, ports 8080->80"
 	Warnings []string // what Arcane deploys without a word
 	Waiting  []string // variables that still hold the placeholder
+	known    map[string]string
 }
 
 // Check loads the file as Arcane will and reports what Arcane does not mention.
 // An error is a file Arcane would refuse too; it carries compose's own words, never a value.
 // files are the compose file and, if there is one, its override file.
-func Check(ctx context.Context, name string, files []string, env, globals map[string]string) (Report, error) {
-	var report Report
+func Check(ctx context.Context, name string, files []string, env, globals map[string]string) (report Report, err error) {
+	defer func() {
+		slices.Sort(report.Waiting)
+		report.Waiting = slices.Compact(report.Waiting)
+	}()
 	known := types.Mapping{}
+	report.known = known
 	for key, value := range globals {
 		known[key] = value
 	}
@@ -52,9 +57,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	sources, included, unset := []types.ConfigFile{}, false, []string{}
 	for i, text := range files {
 		for _, raw := range documents(text) { // first of all, as a file that cannot be checked may still start
-			if waits(fmt.Sprint(raw), known) {
-				report.Waiting = append(report.Waiting, "a "+Placeholder+" written in the compose file")
-			}
+			report.Waiting = append(report.Waiting, waiting(fmt.Sprint(raw), known)...)
 			for key := range template.ExtractVariables(raw, template.DefaultPattern) {
 				if _, own := env[key]; !own && placeholder.MatchString(globals[key]) {
 					report.Waiting = append(report.Waiting, "the global variable "+key)
@@ -130,7 +133,6 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	}
 	sort.Strings(report.Services)
 	sort.Strings(report.Warnings)
-	sort.Strings(report.Waiting)
 	report.Warnings = slices.Compact(report.Warnings)
 	if len(unset) > 0 {
 		sort.Strings(unset)

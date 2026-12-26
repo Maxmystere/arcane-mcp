@@ -148,7 +148,7 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 			return nil, errors.New("the compose file is not valid YAML, or holds several documents, so its secrets cannot be hidden; the user can open it in Arcane")
 		}
 		if *file.safe = cut(safe); len(hidden) > 0 {
-			out.Notes = append(out.Notes, "Written directly in the compose file and hidden here: "+strings.Join(hidden, ", ")+". Do not save this text; the user should move them to .env.")
+			out.Notes = append(out.Notes, "Written directly in the compose file and hidden here: "+strings.Join(hidden, ", ")+". Do not save this text. The user should override a default by setting its variable in .env, if it is not set yet, and move any other secret there.")
 		}
 	}
 	if len(files.IncludeFiles) > 0 {
@@ -282,6 +282,9 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		return nil, err
 	}
 
+	for _, name := range report.Emptied(files.ComposeContent, text) {
+		report.Warnings = append(report.Warnings, name+" loses its default value in the compose file, and neither .env nor a global variable sets it.")
+	}
 	c := change{action: "Change project", target: t.on(ctx, found.Name, in.id()), warnings: report.Warnings, details: env.Changes, diff: diff, bind: files.ComposeHash + "\x00" + text + "\x00" + files.OverrideContent + "\x00" + env.Text}
 	if len(report.Waiting) > 0 {
 		c.warnings = append(c.warnings, "It is not applied yet: first set "+strings.Join(report.Waiting, ", ")+" in Arcane.")
@@ -380,7 +383,7 @@ func (t *tools) ready(ctx context.Context, in projectIn) (readyProject, error) {
 	out := readyProject{Project: found, env: files.EnvContent, bind: allFiles(files)}
 	out.report, err = t.check(ctx, in.id(), found.Name, compact(files.ComposeContent, files.OverrideContent), out.env)
 	if len(out.report.Waiting) > 0 {
-		return out, fmt.Errorf("not started: %s still has to be set. Ask the user to replace %s in Arcane, in the project's .env file if nothing else is named", strings.Join(out.report.Waiting, ", "), compose.Placeholder)
+		return out, fmt.Errorf("not started: %s still has to be set. Ask the user to set the real value in Arcane, in the project's .env file if nothing else is named", strings.Join(out.report.Waiting, ", "))
 	}
 	if err != nil { // the file exists already, so Arcane has the last word on it
 		out.report.Warnings = append(out.report.Warnings, "It could not be checked completely: "+said(t.hiding(ctx, in.id(), out.env)(err.Error()), 300))

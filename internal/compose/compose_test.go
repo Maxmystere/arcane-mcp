@@ -359,6 +359,141 @@ func TestDefaultValuesAreSecrets(t *testing.T) {
 	}
 }
 
+// Only the default value is a secret. What cannot be told apart from it stays hidden as a whole.
+func TestDefaultOfASecret(t *testing.T) {
+	for line, want := range map[string]string{
+		"DB_PASSWORD: ${DB_PASSWORD:-" + planted + "}": "DB_PASSWORD: ${DB_PASSWORD:-[hidden]}", "DB_PASSWORD: ${PG-" + planted + "}": "DB_PASSWORD: ${PG-[hidden]}",
+		`DB_PASSWORD: ${DB_PASSWORD:-"` + planted + `"}`: "DB_PASSWORD: ${DB_PASSWORD:-[hidden]}", "DB_PASSWORD: ${DB_PASSWORD:-a$B" + planted + "}": "DB_PASSWORD: ${DB_PASSWORD:-[hidden]}",
+		"- DB_PASSWORD=${DB_PASSWORD:-" + planted + "}": "- DB_PASSWORD=${DB_PASSWORD:-[hidden]}", "- DB_PASSWORD=${PG:-" + planted + "}": "- DB_PASSWORD=${PG:-[hidden]}",
+		"URL: postgres://u:${DB_PASSWORD:-" + planted + "}@db": "URL: postgres://u:${DB_PASSWORD:-[hidden]}@db", "C: x --password ${DB_PASSWORD:-" + planted + "}": "C: x --password ${DB_PASSWORD:-[hidden]}",
+		"DB_PASSWORD: ${DB_PASSWORD:-x}" + planted: `DB_PASSWORD: "[hidden]"`, "DB_PASSWORD: ${DB_PASSWORD:-" + planted + "}!}": `DB_PASSWORD: "[hidden]"`,
+		"DB_PASSWORD: ${A:-${B:-" + planted + "}}": `DB_PASSWORD: "[hidden]"`, "DB_PASSWORD: ${A:-}" + planted: `DB_PASSWORD: "[hidden]"`,
+		"DB_PASSWORD: " + planted + "${DB_PASSWORD:-x}": `DB_PASSWORD: "[hidden]"`, "DB_PASSWORD: ${DB_PASSWORD:-}!%^&": `DB_PASSWORD: "[hidden]"`, "DB_PASSWORD: ${A:-}$$" + planted: `DB_PASSWORD: "[hidden]"`,
+		"URL: https://ghp_" + planted + ":${API_KEY:-}@git": "URL: https://[hidden]@git", "URL: https://ghp_" + planted + ":${API_KEY:-x}@git": "URL: https://[hidden]@git",
+		"URL: https://${GIT_USER:-ghp_" + planted + "}:${GIT_PASS:-}@git": "URL: https://[hidden]@git", "DB_PASSWORD: ${A:-}$$Planted7": `DB_PASSWORD: "[hidden]"`,
+		"# run x ${DB_PASSWORD:-" + planted + "} now\n  a: b": "# run x ${DB_PASSWORD:-[hidden]} now",
+		"- DB_PASSWORD=${DB_PASSWORD:-CHANGE_ME}":             "- DB_PASSWORD=${DB_PASSWORD:-[hidden]}", `- DB_PASSWORD="${PG:-` + planted + `}"`: `- DB_PASSWORD="${PG:-[hidden]}"`, "- DB_PASSWORD=${PG:-" + planted + "}!}": "- DB_PASSWORD=[hidden]",
+		"URL: postgres://u:${PG:-" + planted + "}@db/${NAME:-app}": "URL: postgres://u:${PG:-[hidden]}@db/${NAME:-app}", "URL: postgres://u:${DB_PASSWORD:-CHANGE_ME}@db": "URL: postgres://u:${DB_PASSWORD:-[hidden]}@db",
+		"URL: https://${GIT:-" + planted + "}@git": "URL: https://${GIT:-[hidden]}@git", "URL: https://ghp_" + planted + ":${PG:-x1}@git": "URL: https://[hidden]@git", "URL: postgres://u:${PG:-" + planted + "}!}@db": "URL: postgres://[hidden]@db",
+		"C: x --password ${PG:-" + planted + "}": "C: x --password ${PG:-[hidden]}", "C: mysql -u a -p${PG:-" + planted + "} db": "C: mysql -u a -p${PG:-[hidden]} db",
+		"- DB_PASSWORD=${DB_PASSWORD:-" + planted + "}!}": "- DB_PASSWORD=[hidden]", "- DB_PASSWORD=${DB_PASSWORD:-}" + planted: "- DB_PASSWORD=[hidden]",
+	} {
+		if safe, found, err := HideInYAML("x:\n  " + line + "\n"); err != nil || len(found) == 0 || !strings.Contains(safe, "  "+want+"\n") {
+			t.Errorf("%s: %v %v\n%s", line, found, err, safe)
+		}
+	}
+	// An empty default is none.
+	for _, line := range []string{"API_KEY: ${API_KEY:-}", "API_KEY: ${API_KEY-}", "- API_KEY=${API_KEY:-}", "# API_KEY: ${API_KEY:-}\n  a: b", "C: x --password ${API_KEY:-}", "URL: redis://:${API_KEY:-}@r",
+		"URL: postgres://${POSTGRES_APPLICATION_USER:-postgres}:${API_KEY:-}@db", "C: curl http://collector.monitoring.internal:8080/ping?mail=${MAIL:-}@example.org"} {
+		if text := "x:\n  " + line + "\n"; HideInFile("compose.yaml", text) != text {
+			t.Errorf("%s: %s", line, HideInFile("compose.yaml", text))
+		}
+	}
+	// Each default is named once, also in a list.
+	if _, found, _ := HideInYAML("a: {DB_PASSWORD: '${DB_PASSWORD:-x1}'}\nb: ['DB_PASSWORD=${DB_PASSWORD:-x1}', 'http://${API_KEY:-x1}/${API_KEY:-x1}']\n"); !slices.Equal(found, []string{"the default of API_KEY", "the default of DB_PASSWORD"}) {
+		t.Errorf("%q", found)
+	}
+	// So is one whose variable has a harmless name.
+	if _, found, _ := HideInYAML("b: ['DB_PASSWORD=${PG:-x1}', 'x://u:${PG:-x1}@h', 'x://u:${B:-x1}@h', 'TOKEN=x1']\n"); !slices.Equal(found, []string{"b (inside the text)", "the default of B", "the default of PG"}) {
+		t.Errorf("%q", found)
+	}
+	// What .env cannot override has the name of its place.
+	for text, want := range map[string]string{"command: 'x $${DB_PASSWORD:-" + planted + "}'": "command", "URL: 'https://ghp_" + planted + ":${API_KEY:-}@git'": "URL", "CERT: \"-----BEGIN PRIVATE KEY-----\\nx1\"": "CERT", "a: [x, \"DB_PASSWORD='${PG:-x1}'!\"]": "a"} {
+		if _, found, _ := HideInYAML(text + "\n"); !slices.Equal(found, []string{want + " (inside the text)"}) {
+			t.Errorf("%s: %q", text, found)
+		}
+	}
+	// An ordinary user is no token.
+	for _, user := range []string{"application_user1:${PW:-}", "x-access-token-for-the-bot:${PW}", "$APPLICATION_DATABASE_USER:${PW:-}"} {
+		if text := "URL: https://" + user + "@git\n"; HideInFile("compose.yaml", text) != text {
+			t.Error(HideInFile("compose.yaml", text))
+		}
+	}
+	// Scripts and messages.
+	for line, want := range map[string]string{
+		`export DB_PASSWORD="${DB_PASSWORD:-` + planted + `}"`: `export DB_PASSWORD="${DB_PASSWORD:-[hidden]}"`, `url = "redis://:${API_KEY:-}@r:6379/0"`: `url = "redis://:${API_KEY:-}@r:6379/0"`,
+		"echo ${DB_PASSWORD:-" + planted + "} done": "echo ${DB_PASSWORD:-[hidden]} done", "echo ${DB_PASSWORD:-x}" + planted: "echo ${DB_PASSWORD:[hidden]", "echo ${API_KEY:-}\"" + planted: "echo ${API_KEY:[hidden]", "echo ${DB_PASSWORD:-p}@" + planted + "} done": "echo ${DB_PASSWORD:[hidden] done",
+		"password:" + planted + "-} x": "password:[hidden] x", "echo ${DB_PASSWORD:-}" + planted + "} x": "echo ${DB_PASSWORD:[hidden] x",
+		"password:-" + planted: "password:[hidden]",
+	} {
+		if safe := HideInText(line); safe != want {
+			t.Errorf("%s: %s", line, safe)
+		}
+	}
+}
+
+// "$$" is a "$" for compose. Only a shell, as in a command, makes a variable of what follows.
+func TestEscapedDollar(t *testing.T) {
+	const pw = "$$planted7f3a"
+	for text, want := range map[string]string{
+		"environment: {DB_PASSWORD: " + pw + "}": `DB_PASSWORD: "[hidden]"`, "environment: [DB_PASSWORD=" + pw + "]": "DB_PASSWORD=[hidden]", "x-any: {db_password: " + pw + "}": `db_password: "[hidden]"`,
+		"environment: {URL: 'postgres://u:" + pw + "@db'}": "postgres://[hidden]@db", "environment: ['URL=postgres://u:" + pw + "@db']": "postgres://[hidden]@db", "build: {args: [TOKEN=" + pw + "]}": "TOKEN=[hidden]",
+		"labels: {x.password: " + pw + "}": `x.password: "[hidden]"`, "labels: [x.password=" + pw + "]": "x.password=[hidden]", "environment: {DB_PASSWORD: '$${planted7f3a}'}": `DB_PASSWORD: "[hidden]"`,
+		"environment: {DB_PASSWORD: '$" + pw + "'}": `DB_PASSWORD: "[hidden]"`, "environment: {P: 'cost $$5', DB_PASSWORD: '${A}" + pw + "'}": "P: 'cost $$5'",
+		"x-env: &e {URL: 'postgres://u:" + pw + "@db'}\na: {environment: *e}": "postgres://[hidden]@db", "x-env: &e [DB_PASSWORD=" + pw + "]\na: {environment: {<<: [*e]}}": "DB_PASSWORD=[hidden]",
+		"labels: ['x.url=postgres://u:" + pw + "@db']": "x.url=postgres://[hidden]@db", "labels: {x.url: 'postgres://u:" + pw + "@db'}": "postgres://[hidden]@db", "driver_opts: {o: 'username=u,password=" + pw + ",vers=3'}": "username=u,password=[hidden]",
+		"build: {context: 'https://u:" + pw + "@git/x'}": "https://[hidden]@git", "build: 'https://u:" + pw + "@git/x'": "https://[hidden]@git", "logging: {options: {loki-url: 'http://u:" + pw + "@loki'}}": "http://[hidden]@loki",
+		"services: {test: {environment: {URL: 'postgres://u:" + pw + "@db'}}}": "postgres://[hidden]@db", "services: {command: {environment: ['URL=postgres://u:" + pw + "@db']}}": "postgres://[hidden]@db",
+		"environment: {CONN: 'host=db password=" + pw + "'}": "host=db password=[hidden]", "environment: ['CONN=host=db password=" + pw + "']": "password=[hidden]", "environment: {CONN: 'Data Source=db;Password=" + pw + "'}": "Password=[hidden]",
+		"environment: {CONN: 'Application Name=a b;Server=db;Password=" + pw + ";'}": "Server=db;Password=[hidden]", "environment: {CONN: \"host = db user='a b' password = " + pw + "\"}": "password = [hidden]",
+		"environment: ['HOSTS=http://a:" + pw + "@b http://c']": "HOSTS=http://[hidden]@b http://c", "environment: {CONFIG: '{\"user\": \"a\", \"password\": \"" + pw + "\"}'}": `"password": "[hidden]"`, "environment: {CONFIG: \"user: a\\npassword: " + pw + "\"}": "password: [hidden]",
+		"environment: {CONFIG: '[{\"name\": \"a\", \"password\": \"" + pw + "\"}]'}": `"password": "[hidden]"`, "environment: {CONFIG: '{\"a b@c\": {\"auth\": \"" + pw + "\"}}'}": `"auth": "[hidden]"`, "environment: {CONFIG: \"{\\n  \\\"password\\\": \\\"" + pw + "\\\"\\n}\"}": "[hidden]",
+		"environment: {X: '$${DB_PASSWORD:-planted7f3a}'}": "$${DB_PASSWORD:-[hidden]}", "environment: ['URL=http://x/$${API_KEY:-planted7f3a}/ping']": "$${API_KEY:-[hidden]}/ping", "environment: {CONN: 'Server=db;Password=$${PG:-x planted7f3a tail}'}": "Server=db;Password=[hidden]",
+		"environment: {URL: 'postgresql+asyncpg://u:" + pw + "@db a'}": "asyncpg://[hidden]@db a", "environment: {CONN: 'host=\"a b\" db-password=" + pw + "'}": "db-password=[hidden]", "environment: {CONN: \"Server=a b;\\nPassword=" + pw + ";\\nX=y\"}": "Password=[hidden]",
+		"environment: {X: \"spring.user: a\\npassword: " + pw + "\"}": "password: [hidden]", "environment: ['DB_PASSWORD=$$1planted7f3a']": "DB_PASSWORD=[hidden]", "environment: {DB_PASSWORD: '$$1$$planted7f3a'}": "[hidden]", "labels: ['a-b.c/d=x://u:" + pw + "@db c']": "a-b.c/d=x://[hidden]@db c", "environment: ['DB_PASSWORD=! " + pw + "']": "DB_PASSWORD=[hidden]", "[x, 'x://u:" + pw + "@db']": "x://[hidden]@db",
+		"environment: {X: '$$pw=planted7f3a'}": "$$pw=[hidden]", "environment: {X: 'key$$pat=planted7f3a'}": "key$$pat=[hidden]",
+		"command: 'x $${DB_PASSWORD:-planted7f3a}'": "x $${DB_PASSWORD:-[hidden]}", "command: 'x --requirepass $${PG:-planted7f3a}'": "x --requirepass [hidden]",
+		"environment: ['CONN=User ID=sa;Password=" + pw + "']": "Password=[hidden]", "environment: ['DB_PASSWORD=my " + pw + "']": "DB_PASSWORD=[hidden]", "environment: ['DB_PASSWORD=-x " + pw + "']": "DB_PASSWORD=[hidden]", "environment: {DB_PASSWORD: 'my " + pw + "'}": `DB_PASSWORD: "[hidden]"`,
+		"environment: {P: '${DB_PASSWORD:-" + pw + "}'}": "${DB_PASSWORD:-[hidden]}", "command: 'run ${DB_PASSWORD:-" + pw + "}'": "run ${DB_PASSWORD:-[hidden]}",
+	} {
+		if safe, found, err := HideInYAML(text + "\n"); err != nil || len(found) != 1 || strings.Contains(safe, "planted") || !strings.Contains(safe, want) {
+			t.Errorf("%s: %q %v\n%s", text, found, err, safe)
+		}
+	}
+	for _, text := range []string{
+		"command: sh -c 'mysqldump -p$$DB_PASSWORD db'", "command: [sh, -c, 'redis-server --requirepass $$REDIS_PASSWORD']", "entrypoint: ['--token=$$TOKEN']", "healthcheck: {test: [CMD-SHELL, 'psql postgres://u:$$POSTGRES_PASSWORD@db']}",
+		"labels: [\"backup.archive-pre=sh -c 'mysqldump -p$$MYSQL_PASSWORD'\"]", "configs: {c: {content: 'export DB_PASSWORD=$$OTHER'}}", "environment: {PRICE: 5 $$, NAME: $$x, DB_PASSWORD: $OTHER}",
+		// These are read by a shell also when they are one word.
+		"command: ['TOKEN=$$TOKEN', --password, '$$PW']", "entrypoint: ['x://u:$$PW@db']", "healthcheck: {test: [CMD, pg_isready, -d, 'x://u:$$PW@db']}", "configs: {c: {content: 'password: $$PW'}}", "build: {dockerfile_inline: 'TOKEN=$$TOKEN'}",
+		"command: 'redis-cli -a \"$${REDIS_PASSWORD:-$$REDISCLI_AUTH}\" ping'", "labels: ['r.regex=^https?://a/\\?token=(.*)$$', 'r.replacement=https://b/?token=$${12}']", "environment: {IGNORE: 'password=.*$$'}", "environment: {X: '-Dtoken=$$T', Y: '\"--token=$$T\"'}",
+		"environment: [\"PRE=#!/bin/sh\\nmysqldump -p$$PW\"]", "environment: {PRE: '[ \"$$PW\" ] && mysqldump -p$$PW db'}",
+		// An image may run a variable as a command.
+		"environment: {PRE: 'mysqldump -p$$MYSQL_PASSWORD db'}", "environment: ['PRE=mysqldump -p$$MYSQL_PASSWORD db']", "environment: {PRE: \"docker exec db sh -c 'redis-cli --pass $$REDIS_PASSWORD; x --token=$$TOKEN'\"}",
+		"environment: {ARGS: '--requirepass $$REDIS_PASSWORD'}", "environment: ['ARGS=--password=$$DB_PASSWORD']", "environment: {PRE: 'pg_dump postgres://u:$$PGPASSWORD@db'}", "environment: {PRE: \"#!/bin/sh\\nmysqldump -p$$PW\"}",
+		"environment: {PRE: 'curl -H \"Authorization: Bearer $$TOKEN\" http://x'}", "labels: {ofelia.job-exec.x.command: 'pg_dump postgres://u:$$PGPASSWORD@db'}", "x-check: &c {test: [CMD, x, '--token=$$TOKEN']}\na: {healthcheck: *c}",
+		"environment: {CRONTAB: '*/15 * * * * mysqldump -h db -p$$MYSQL_PASSWORD app > /b.sql'}", "environment: {CRONTAB: \"*/5 * * * * x\\n0 3 * * * pg_dump postgres://u:$$PW@db/x\"}", "environment: {CRON: '@daily mysqldump -p$$PW app'}",
+		"environment: {PRE: \"# dump the database first\\ndocker exec db sh -c 'mysqldump -u root -p$$PW'\"}", "environment: ['PRE=[ -n \"$$PW\" ] && mysqldump -p$$PW db']", "environment: {PRE: '(mysqldump -p$$PW db | gzip) > /x'}",
+		"environment: {PRE: 'date; mysqldump -p$$PW db'}", "environment: {PRE: '$$HOME/backup.sh --password=$$PW'}", "environment: {PRE: 'TZ=UTC mysqldump -p$$PW db'}", "environment: ['PRE=TZ=UTC mysqldump -p$$PW db']", "environment: {PRE: 'export A=1; x --token=$$TOKEN'}",
+		"labels: ['cron.backup.job=*/30 * * * * redis-cli --pass $$REDIS_PASSWORD save']", "labels: ['r.replacement=https://b.example.com/invite?token=$${1}']", "labels: {r.replacement: 'https://$${1}:$$2@b/'}",
+		"build: {dockerfile_inline: \"# syntax=docker/dockerfile:1.7\\nFROM node:20\\nENV NPM_TOKEN=$$NPM_TOKEN\"}", "environment: {LOG_FORMAT: '$$remote_addr - [$$time_local] token=$$http_token'}",
+		"command: [sh, -c, 'redis-server --requirepass \"$${REDIS_PASSWORD:-}\" --save 60 1']", "x-pre: &p '*/5 * * * * mysqldump -p$$PW'\na: {environment: {PRE: *p}, labels: [*p]}",
+		"post_start: [{command: ['x', '--token=$$TOKEN']}]", "labels: ['t.replacement=https://$${1}/x', 't.regex=^https?://(.*)$$']",
+	} {
+		if safe, found, err := HideInYAML(text + "\n"); err != nil || len(found) > 0 {
+			t.Errorf("%s: %q %v\n%s", text, found, err, safe)
+		}
+	}
+}
+
+// A line that is commented out is read as what it was; a commented command keeps its variables.
+func TestEscapedDollarInAComment(t *testing.T) {
+	for line, want := range map[string]string{
+		"# DB_PASSWORD: $$planted7f3a": "# DB_PASSWORD: [hidden]", "# - DB_PASSWORD=$$planted7f3a": "# - DB_PASSWORD=[hidden]", `# DB_PASSWORD: "$$planted7f3a"`: `# DB_PASSWORD: [hidden]`,
+		"# URL: postgres://u:$$planted7f3a@db": "# URL: postgres://[hidden]@db", "# DB_PASSWORD: ${PG:-$$planted7f3a}": "# DB_PASSWORD: ${PG:-[hidden]}",
+		"# postgres://u:$$planted7f3a@db": "# postgres://[hidden]@db", "c: d # postgres://u:$$planted7f3a@db": "c: d # postgres://[hidden]@db",
+	} {
+		if safe := HideInFile("compose.yaml", "a:\n  "+line+"\n  b: c # x\n"); !strings.Contains(safe, "  "+want+"\n") {
+			t.Errorf("%s:\n%s", line, safe)
+		}
+	}
+	for _, line := range []string{"# command: mysqldump -p$$DB_PASSWORD db", "# command: ['--token=$$TOKEN']", "# test: [CMD-SHELL, 'psql postgres://u:$$PW@db']", "# - PRE=mysqldump -p$$PW db", `# PRE: "mysqldump -p$$PW db"`,
+		"# pg_dump postgres://u:$$PW@db", "# - --token=$$TOKEN", "# export TOKEN=$$OTHER", `# PRE: "*/5 * * * * mysqldump -p$$PW"`, "# TZ=UTC mysqldump -p$$PW db", `# "command": "mysqldump -p$$PW"`, `#     ["CMD-SHELL", "mysqladmin ping -u root -p$$PW"]`, "# t.regex=token=(.*)$$", "# DB_PASSWORD: $OTHER"} {
+		if text := "a:\n  " + line + "\n  b: c\n"; HideInFile("compose.yaml", text) != text {
+			t.Errorf("%s:\n%s", line, HideInFile("compose.yaml", text))
+		}
+	}
+}
+
 // Files HideInYAML refuses or cannot parse, with values that go on below their name.
 func TestSecretsBelowTheirName(t *testing.T) {
 	compose := "services:\n  a:\n    image: x:7878\n    environment:\n      DB_PASSWORD: |\n        " + planted + "\n    command:\n      - --password\n      - " + planted + "\n"
@@ -446,6 +581,17 @@ func TestWaiting(t *testing.T) {
 		report, _ := Check(t.Context(), "demo", []string{"services: {a: {image: x, environment: {P: '" + value + "'}}}"}, set, nil)
 		if (len(report.Waiting) > 0) != want {
 			t.Errorf("%s: %v", value, report.Waiting)
+		}
+	}
+	// A variable whose default waits is named, once.
+	inFile := "a CHANGE_ME written in the compose file"
+	for text, want := range map[string][]string{
+		"P: '${KEY:-\"CHANGE_ME\"}', Q: '${KEY-CHANGE_ME}'": {"KEY"}, "P: '${EMPTY:-CHANGE_ME}'": {"EMPTY"}, "P: 'x://u:${KEY:-change_me}@${B:-CHANGE_ME}'": {"B", "KEY"},
+		"P: '${KEY:-CHANGE_ME}', Q: CHANGE_ME": {"KEY", inFile}, "P: CHANGE_ME, Q: CHANGE_ME": {inFile}, "P: '${A:-${B:-CHANGE_ME}}'": {"B"}, "P: '${KEY:+CHANGE_ME}'": {inFile},
+	} {
+		file := "services: {a: {image: x, environment: {" + text + "}}}"
+		if report, _ := Check(t.Context(), "demo", []string{file, file}, map[string]string{"EMPTY": ""}, nil); !slices.Equal(report.Waiting, want) {
+			t.Errorf("%s: %q", text, report.Waiting)
 		}
 	}
 	// A comment does not wait, a further document does.
