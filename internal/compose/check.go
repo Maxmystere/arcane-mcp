@@ -97,7 +97,7 @@ func Check(ctx context.Context, name string, files []string, env, globals map[st
 	for _, service := range project.AllServices() {
 		line := service.Name + ": " + service.Image
 		if service.Build != nil {
-			line += " (built here)"
+			line += " (built here at every start)"
 		}
 		if len(service.Profiles) > 0 {
 			line += " (only with the profile " + strings.Join(service.Profiles, " or ") + ")"

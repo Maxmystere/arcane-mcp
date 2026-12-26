@@ -616,7 +616,7 @@ func TestChanges(t *testing.T) {
 func TestRecreate(t *testing.T) {
 	for recreate, want := range map[bool][]string{
 		false: {`"forceRecreate":false,"build":true`, "Start project demo", `"done":"started"`},
-		true:  {`"forceRecreate":true,"build":true`, "Recreate project demo on host nas?\n\n• Replaces all its containers", `"done":"recreated"`},
+		true:  {`"forceRecreate":true,"build":true`, "Recreate project demo on host nas?\n\n• Replaces all its containers, also unchanged ones, and starts the project if it is stopped.\n", `"done":"recreated"`},
 	} {
 		u := connect(t, true)
 		u.answer, u.fake.running = "yes", 1
@@ -642,7 +642,7 @@ func TestPruneQuestion(t *testing.T) {
 }
 
 func TestLabelsSuitHermes(t *testing.T) {
-	for tool, args := range calls {
+	check := func(tool string, args map[string]any) {
 		u := connect(t, true)
 		u.answer = "no"
 		u.call(tool, args)
@@ -651,12 +651,16 @@ func TestLabelsSuitHermes(t *testing.T) {
 				t.Errorf("%s offers %d choices: %s", tool, n, form)
 			}
 			for _, part := range strings.Split(form, `"title":"`)[1:] {
-				if label, _, _ := strings.Cut(part, `"`); tool == "prune_system" && strings.Contains(label, ",") {
+				if label, _, _ := strings.Cut(part, `"`); strings.Contains(label, ",") {
 					t.Errorf("%s: a comma splits the answer %q", tool, label)
 				}
 			}
 		}
 	}
+	for tool, args := range calls {
+		check(tool, args)
+	}
+	check("start_project", map[string]any{"project": "demo", "recreate": true})
 }
 
 func TestUpdateProject(t *testing.T) {

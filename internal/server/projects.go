@@ -335,11 +335,15 @@ func (t *tools) startProject(ctx context.Context, req *mcp.CallToolRequest, in s
 	}
 	c := change{
 		action: "Start project", target: t.on(ctx, ready.Name, in.id()), warnings: ready.report.Warnings, details: ready.report.Services,
-		bind: ready.bind, choices: []choice{{"yes", "Yes, start it"}},
+		bind: ready.bind, choices: []choice{{"yes", "Start it"}},
 	}
 	if in.Recreate {
-		c.action, c.choices = "Recreate project", []choice{{"yes", "Yes, recreate it"}}
-		c.details = append([]string{"Replaces all its containers, also unchanged ones; volumes and files stay."}, c.details...)
+		c.action, c.choices = "Recreate project", []choice{{"yes", "Recreate it"}}
+		c.details = append([]string{
+			"Replaces all its containers, also unchanged ones, and starts the project if it is stopped.",
+			"Volumes, mounted folders and the project's files stay. Anything else written inside a container is lost.",
+			"Missing images are downloaded, and newer ones too if Arcane is set to always pull.",
+		}, c.details...)
 	}
 	if _, err := t.approve.ask(req, c); err != nil {
 		return nil, err
@@ -429,7 +433,7 @@ func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolReques
 	}
 	if _, err := t.approve.ask(req, change{
 		action: "Update the images of project", target: t.on(ctx, ready.Name, in.id()), warnings: ready.report.Warnings,
-		details: append(details, ready.report.Services...), bind: ready.bind, choices: []choice{{"yes", "Yes, update"}},
+		details: append(details, ready.report.Services...), bind: ready.bind, choices: []choice{{"yes", "Update it"}},
 	}); err != nil {
 		return nil, err
 	}

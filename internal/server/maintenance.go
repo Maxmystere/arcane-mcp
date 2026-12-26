@@ -312,7 +312,7 @@ func (t *tools) upgradeArcane(ctx context.Context, req *mcp.CallToolRequest, in 
 		return nil, errors.New("Arcane cannot upgrade itself there: " + now.Reason)
 	}
 	if _, err := t.approve.ask(req, change{
-		action: "Upgrade Arcane on", target: now.Host, choices: []choice{{"yes", "Yes, upgrade"}},
+		action: "Upgrade Arcane on", target: now.Host, choices: []choice{{"yes", "Upgrade it"}},
 		details:  []string{"From " + now.Current + " to " + now.Newest, "What is new: " + now.Notes},
 		warnings: []string{"Arcane restarts and cannot be reached for a moment. Back up its data first."},
 	}); err != nil {
