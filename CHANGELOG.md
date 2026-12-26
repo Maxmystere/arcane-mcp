@@ -3,6 +3,14 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.3.3] — 2026-12-26
+
+### Fixed
+
+- **An agent that asks for `compose.yaml` or `.env` by name is told how to read them**: `get_project_file` without `path`,
+  on any host. Arcane refuses these names with "project configuration is not part of the workspace", which an agent could
+  take to mean that the files of a remote host can be neither read nor changed.
+
 ## [3.3.2] — 2026-12-26
 
 ### Changed
