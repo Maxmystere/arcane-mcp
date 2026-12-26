@@ -613,6 +613,20 @@ func TestChanges(t *testing.T) {
 	}
 }
 
+func TestRecreate(t *testing.T) {
+	for recreate, want := range map[bool][]string{
+		false: {`"forceRecreate":false,"build":true`, "Start project demo", `"done":"started"`},
+		true:  {`"forceRecreate":true,"build":true`, "Recreate project demo on host nas?\n\n• Replaces all its containers", `"done":"recreated"`},
+	} {
+		u := connect(t, true)
+		u.answer, u.fake.running = "yes", 1
+		text, failed := u.call("start_project", map[string]any{"project": "demo", "recreate": recreate})
+		if failed || !strings.Contains(u.fake.body, want[0]) || !strings.Contains(u.questions[0], want[1]) || !strings.Contains(text, want[2]) {
+			t.Errorf("recreate %v sent %s\n%s\n%s", recreate, u.fake.body, u.questions[0], text)
+		}
+	}
+}
+
 func TestPruneQuestion(t *testing.T) {
 	u := connect(t, true)
 	u.answer = []any{"no"}

@@ -145,6 +145,9 @@ Tools take an `env_id` for the host; without it they use the one Arcane runs on.
   password part of an image name: lists of containers and downloads show those.
 - An approval counts for exactly what was shown, for 15 minutes. If the project changed meanwhile, or you answer later,
   you are asked again.
+- When a container is replaced, containers of other projects that use its network (`network_mode: container:name`, as
+  behind a VPN) lose theirs, and a restart cannot repair them. Ask the agent to recreate those projects:
+  `start_project` with `recreate`.
 - In `.env` the agent can add, change or remove variables if you agree, but it cannot set or read a password. It may
   leave a new one empty; the question shows that.
 

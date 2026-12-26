@@ -178,6 +178,39 @@ func TestLive(t *testing.T) {
 	}
 }
 
+// A container that uses the network of another project's container loses it when that one is replaced.
+func TestLiveRecreate(t *testing.T) {
+	for env, host := range liveHosts(t) {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			l := dial(t, env, "2026-07-28")
+			vpn, user := l.project("vpn"), l.project("user")
+			// It says once a second whether it has a network.
+			compose := "services: {app: {image: busybox:1.36, init: true, network_mode: 'container:" + vpn + "-app-1', command: [sh, -c, 'while sleep 1; do ls /sys/class/net | grep -c eth0; done']}}"
+			online := func(want string) {
+				t.Helper()
+				time.Sleep(3 * time.Second)
+				if log := l.ok("get_container_logs", map[string]any{"container": user + "-app-1", "tail": 1})["log"].(string); !strings.HasSuffix(log, " "+want) {
+					t.Errorf("online: %s instead of %s", log, want)
+				}
+			}
+			l.answer = "start"
+			l.ok("create_project", map[string]any{"name": vpn, "compose": app})
+			l.ok("create_project", map[string]any{"name": user, "compose": compose})
+			online("1")
+			l.answer = "yes"
+			l.ok("start_project", map[string]any{"project": vpn, "recreate": true})
+			l.ok("start_project", map[string]any{"project": user})
+			online("0")
+			l.wantError("restart_project", map[string]any{"project": user}, "No such container")
+			if out := l.ok("start_project", map[string]any{"project": user, "recreate": true}); out["done"] != "recreated" {
+				t.Error(out)
+			}
+			online("1")
+		})
+	}
+}
+
 func (l *live) scenarios(host string) {
 	// No changes nothing.
 	name := l.project("a")

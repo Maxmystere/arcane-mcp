@@ -56,6 +56,9 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   delete answer when they are done. Prune answers at once and works in the background: poll its activity.
 - **Images**: `up` with a `build:` section downloads a public image of the same name unless `build` is true.
   `pull` skips services that are built. `redeploy` goes on with old images when the download fails.
+- **Shared networks**: a container with `network_mode: container:name` keeps the ID of that container. Once it is replaced,
+  `up` sees no change and `restart` fails with "No such container"; only `forceRecreate` helps. Compose handles
+  `service:name` by itself. A container's details do not include the network mode.
 - **Secrets**: `/projects/{id}/runtime` holds the values of `.env` in plain text. Errors quote values, and lines of files
   that cannot be parsed: use `refused`, `hiding` or `about`.
 - **Projects** carry the parsed compose file (`services`, `serviceConfig`), which compose-go writes in forms it cannot read

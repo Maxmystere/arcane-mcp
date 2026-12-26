@@ -36,7 +36,7 @@ func New(client *arcane.Client, version string) *mcp.Server {
 	add(s, read, "get_project_file", "Read a project's compose file and .env variables, or another file of its folder. Secrets are hidden.", t.getProjectFile)
 	add(s, write, "create_project", "Save a new Compose project that follows the conventions of one or two existing ones, read before with get_project_file; the user is asked first and may start it at once. Never invent or ask for a password, key or token: write ${NAME:?what to set} in the compose file and send CHANGE_ME in env, then the user sets the real value in Arcane.", t.createProject)
 	add(s, write, "update_project", "Change a project's compose file or .env variables, after reading them with get_project_file; the user sees the changes, is asked first and may apply them at once. Never invent or ask for a password, key or token: handle them as in create_project.", t.updateProject)
-	add(s, write, "start_project", "Start a project (compose up), replacing containers whose configuration changed. The user is asked first.", t.startProject)
+	add(s, write, "start_project", "Start a project (compose up), replacing containers whose configuration changed, or redeploy it with recreate, replacing all. The user is asked first.", t.startProject)
 	add(s, write, "stop_project", "Stop a project (compose down); its volumes and files stay. The user is asked first.", t.stopProject)
 	add(s, write, "restart_project", "Restart a project or one of its services, without applying changes. The user is asked first.", t.restartProject)
 	add(s, write, "update_project_images", "Download the newest images of a project's tags and replace its containers. The user is asked first.", t.updateProjectImages)

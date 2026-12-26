@@ -213,7 +213,7 @@ func (t *tools) createProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		out.Next = "Ask the user to set these variables in Arcane, then call start_project."
 	}
 	if decision[0] == "start" {
-		if err := t.start(ctx, in.id(), created.ID, env.Text, &out); err != nil {
+		if err := t.start(ctx, in.id(), created.ID, env.Text, false, &out); err != nil {
 			return nil, fmt.Errorf("project %s was created but did not start: %w", created.Name, err)
 		}
 	}
@@ -304,7 +304,7 @@ func (t *tools) updateProject(ctx context.Context, req *mcp.CallToolRequest, in 
 		out.Next = "Ask the user to set these variables in Arcane, then call start_project to apply the change."
 	}
 	if decision[0] == "apply" {
-		if err := t.start(ctx, in.id(), found.ID, env.Text, &out); err != nil {
+		if err := t.start(ctx, in.id(), found.ID, env.Text, false, &out); err != nil {
 			return nil, fmt.Errorf("the change to %s was saved but could not be applied: %w", found.Name, err)
 		}
 	}
@@ -323,19 +323,29 @@ func compact(texts ...string) (some []string) {
 
 // ── running ──
 
-func (t *tools) startProject(ctx context.Context, req *mcp.CallToolRequest, in projectIn) (any, error) {
-	ready, err := t.ready(ctx, in)
+type startProjectIn struct {
+	projectIn
+	Recreate bool `json:"recreate,omitempty" jsonschema:"Replace all its containers, also unchanged ones. Needed when they use the network of another project's container (network_mode: container:name) and that one was replaced: a restart cannot repair this."`
+}
+
+func (t *tools) startProject(ctx context.Context, req *mcp.CallToolRequest, in startProjectIn) (any, error) {
+	ready, err := t.ready(ctx, in.projectIn)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := t.approve.ask(req, change{
+	c := change{
 		action: "Start project", target: t.on(ctx, ready.Name, in.id()), warnings: ready.report.Warnings, details: ready.report.Services,
 		bind: ready.bind, choices: []choice{{"yes", "Yes, start it"}},
-	}); err != nil {
+	}
+	if in.Recreate {
+		c.action, c.choices = "Recreate project", []choice{{"yes", "Yes, recreate it"}}
+		c.details = append([]string{"Replaces all its containers, also unchanged ones; volumes and files stay."}, c.details...)
+	}
+	if _, err := t.approve.ask(req, c); err != nil {
 		return nil, err
 	}
 	out := outcome{Project: ready.Name, Warnings: ready.report.Warnings}
-	if err := t.start(ctx, in.id(), ready.ID, ready.env, &out); err != nil {
+	if err := t.start(ctx, in.id(), ready.ID, ready.env, in.Recreate, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -428,7 +438,7 @@ func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolReques
 		return nil, err
 	}
 	// Separate steps: Arcane's own redeploy goes on with the old images when the download fails.
-	if _, err := t.deploy(ctx, in.id(), ready.ID, "pull", ready.env); err != nil {
+	if _, err := t.deploy(ctx, in.id(), ready.ID, "pull", ready.env, false); err != nil {
 		return nil, fmt.Errorf("the images could not be downloaded, so no container was changed: %w", err)
 	}
 	out := outcome{Project: ready.Name, Done: "images downloaded; the project is still stopped"}
@@ -441,7 +451,7 @@ func (t *tools) updateProjectImages(ctx context.Context, req *mcp.CallToolReques
 	} else if allFiles(files) != ready.bind {
 		return nil, errors.New("the images were downloaded, but the project's files changed meanwhile, so no container was changed. Call start_project to ask the user about the new files")
 	}
-	if err := t.start(ctx, in.id(), ready.ID, ready.env, &out); err != nil {
+	if err := t.start(ctx, in.id(), ready.ID, ready.env, false, &out); err != nil {
 		return nil, fmt.Errorf("the images were downloaded, but the project did not start with them: %w", err)
 	}
 	out.Done = "updated"
@@ -524,18 +534,21 @@ type outcome struct {
 	Next       string   `json:"next,omitempty"`
 }
 
-func (t *tools) start(ctx context.Context, env, id, dotenv string, out *outcome) error {
-	run, err := t.deploy(ctx, env, id, "up", dotenv)
+func (t *tools) start(ctx context.Context, env, id, dotenv string, recreate bool, out *outcome) error {
+	run, err := t.deploy(ctx, env, id, "up", dotenv, recreate)
 	if err != nil {
 		return err
 	}
 	out.Done, out.ActivityID, out.Log = "started", run.ActivityID, run.Log
+	if recreate {
+		out.Done = "recreated"
+	}
 	return nil
 }
 
-func (t *tools) deploy(ctx context.Context, env, id, action, dotenv string) (arcane.Deployment, error) {
+func (t *tools) deploy(ctx context.Context, env, id, action, dotenv string, recreate bool) (arcane.Deployment, error) {
 	// Without Build, Arcane downloads a public image of the same name for a service that has to be built.
-	run, err := t.arcane.Deploy(ctx, env, id, action, types.ProjectDeployOptions{Build: true})
+	run, err := t.arcane.Deploy(ctx, env, id, action, types.ProjectDeployOptions{Build: true, ForceRecreate: recreate})
 	hide := t.hiding(ctx, env, dotenv)
 	for i, line := range run.Log {
 		run.Log[i] = said(hide(line), 300)
