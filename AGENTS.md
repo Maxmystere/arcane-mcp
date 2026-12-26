@@ -65,6 +65,10 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   back, such as `extra_hosts` as a list. `lean` in `client.go` skips it; do not use these fields.
 - **Global variables** also replace references inside `.env`, where they win over a variable of the file. The value of
   one marked as secret is never returned. Files with several YAML documents start.
+- **Files of a project**: in the project's main folder, `workspace/file` refuses `.env` and every usual name of a compose or
+  override file with 403, on every host and also when there is no such file. `/projects/{id}/compose` returns the ones in
+  use. Of several compose files Arcane uses one (`composeFileName`), `compose.yaml` first, unless `COMPOSE_FILE` or a Git
+  sync says otherwise; the others cannot be read.
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.
 - **Deleting** without `removeFiles` moves the files to `.arcane-trash-…` beside the project folder.
 - **Lists** of events and activities have `total: -1` without `includeTotal=true`.

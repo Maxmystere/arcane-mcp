@@ -72,6 +72,16 @@ func (c *Client) do(ctx context.Context, method string, path []string, query url
 	return nil, refusal(resp)
 }
 
+// StatusError is an answer of Arcane that is no success. Callers can tell by the HTTP status what went wrong.
+type StatusError struct {
+	Status int
+	Reason string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("Arcane refused (HTTP %d): %s", e.Status, e.Reason)
+}
+
 // refusal is Arcane's own reason for saying no.
 func refusal(resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -90,7 +100,7 @@ func refusal(resp *http.Response) error {
 			reason += "; " + field.Location + ": " + field.Message
 		}
 	}
-	return fmt.Errorf("Arcane refused (HTTP %d): %s", resp.StatusCode, reason)
+	return &StatusError{resp.StatusCode, reason}
 }
 
 // lean leaves out the parsed compose file in Arcane's answers. Nothing here uses it, and compose-go cannot read all of

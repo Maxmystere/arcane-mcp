@@ -239,6 +239,12 @@ func (l *live) scenarios(host string) {
 	if files := l.ok("get_project_file", map[string]any{"project": name}); files["compose"] != app {
 		l.Errorf("compose file changed on the way: %v", files)
 	}
+	for _, path := range []string{"compose.yaml", "docker-compose.yml", ".env", "/opt/docker/" + name + "/compose.yaml"} {
+		l.wantError("get_project_file", map[string]any{"project": name, "path": path}, "without path")
+	}
+	if _, text, failed := l.call("get_project_file", map[string]any{"project": name, "path": "missing.txt"}); !failed || text != "Arcane refused (HTTP 404): project workspace file not found" {
+		l.Errorf("missing file: %s", text)
+	}
 	if file := l.ok("get_project_file", map[string]any{"project": name, "path": "conf/note.txt"}); file["content"] != "note-live\n" {
 		l.Errorf("file: %v", file)
 	}

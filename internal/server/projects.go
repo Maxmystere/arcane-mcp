@@ -129,6 +129,9 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 	}
 	if in.Path != "" {
 		file, err := arcane.Data[types.WorkspaceFileContent](ctx, t.arcane, url.Values{"relativePath": {in.Path}}, "agents", in.id(), "projects", found.ID, "workspace", "file")
+		if answer, ok := errors.AsType[*arcane.StatusError](err); ok && answer.Status == http.StatusForbidden {
+			return nil, fmt.Errorf("%w. To read the compose file and .env, on any host, call get_project_file without path", err)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -88,6 +88,10 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	project := map[string]any{"id": "p1", "name": "demo", "status": "stopped", "path": "/x", "serviceCount": 1, "runningCount": f.running,
 		"services": json.RawMessage("[" + service + "]"), "volumes": map[string]any{"v": map[string]any{"name": "demo_v"}}, "networks": map[string]any{"n": nil}}
 	data := func(value any) { _ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": value}) }
+	refuse := func(status int, reason string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"detail": reason})
+	}
 	if r.Method != http.MethodGet {
 		raw, _ := io.ReadAll(r.Body)
 		f.changes, f.body = append(f.changes, r.Method+" "+strings.TrimPrefix(r.URL.RequestURI(), "/api/")), string(raw)
@@ -97,8 +101,11 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f.refuse != "" && r.Method != http.MethodGet && strings.HasPrefix(path, "agents/0/projects") {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"detail": f.refuse})
+		refuse(http.StatusInternalServerError, f.refuse)
+		return
+	}
+	if no, ok := unreadable[r.URL.Query().Get("relativePath")]; ok {
+		refuse(no.status, no.reason)
 		return
 	}
 	switch r.Method + " " + path {
@@ -131,8 +138,7 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		answer, known := f.answers[path]
 		if !known || r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"detail": "no: password=" + planted})
+			refuse(http.StatusForbidden, "no: password="+planted)
 			return
 		}
 		if bare, isBare := strings.CutPrefix(answer, "!"); isBare {
@@ -421,6 +427,27 @@ func TestShowMore(t *testing.T) {
 	}
 	if c.picked(answer("save"), false) != nil || c.picked(answer("nonsense"), true) != nil || c.picked(answer([]any{"save"}), true) != nil || c.picked(answer("save"), true) == nil {
 		t.Error("an answer that was not offered counts")
+	}
+}
+
+// unreadable is what Arcane says about paths it does not read, on every host.
+var unreadable = map[string]struct {
+	status int
+	reason string
+}{
+	"compose.yaml":          {403, "project configuration is not part of the workspace"},
+	".env":                  {403, "project configuration is not part of the workspace"},
+	"/opt/demo/compose.yml": {403, "invalid project workspace path: absolute paths are not allowed"},
+	"missing.conf":          {404, "project workspace file not found"},
+}
+
+func TestUnreadablePath(t *testing.T) {
+	u := connect(t, true)
+	for path, no := range unreadable {
+		text, failed := u.call("get_project_file", map[string]any{"project": "demo", "path": path})
+		if !failed || !strings.Contains(text, no.reason) || strings.Contains(text, "without path") != (no.status == 403) {
+			t.Errorf("%s: %s", path, text)
+		}
 	}
 }
 
