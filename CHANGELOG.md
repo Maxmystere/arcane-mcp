@@ -3,6 +3,14 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.3.0] — 2026-12-26
+
+### Added
+
+- **`start_project` can replace all containers of a project** (`recreate`), also unchanged ones, after one question. It
+  repairs projects that use the network of another project's container (`network_mode: container:name`) after that one
+  was replaced. Until now that took `stop_project` and `start_project`, and two questions.
+
 ## [3.2.1] — 2026-12-25
 
 ### Fixed
