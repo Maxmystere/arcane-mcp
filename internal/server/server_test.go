@@ -114,6 +114,13 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET agents/0/projects/p1/compose":
 		project["composeContent"], project["overrideContent"], project["envContent"], project["composeHash"] = f.compose, f.extra, f.env, "hash"
 		data(project)
+	case "GET agents/0/projects/p1/workspace":
+		folder := r.URL.Query().Get("path")
+		if no, ok := unlisted[folder]; ok {
+			refuse(no.status, no.reason)
+			return
+		}
+		data(map[string]any{"files": json.RawMessage(folders[folder]), "fileTreeRevision": "", "fileTreeTruncated": false})
 	case "GET agents/0/containers/web-1/logs/download":
 		fmt.Fprintf(w, "1 start\n2 %s\n3 \x1b[31mERROR\x1b[0m broken\n4 end\n", leak)
 	case "POST agents/0/projects":
@@ -471,6 +478,56 @@ func TestFileWithoutContent(t *testing.T) {
 	}
 }
 
+// folders is what Arcane answers for a project's folders, in its order.
+var folders = map[string]string{
+	"": `[{"name":"config","relativePath":"config","path":"/config","isDirectory":true,"size":0},
+		{"name":"app.conf","relativePath":"app.conf","path":"/app.conf","size":812},{"name":"empty","relativePath":"empty","path":"/empty","size":0},
+		{"name":"link","relativePath":"link","path":"/link","isSymlink":true,"linkTarget":"/etc/shadow","size":11},
+		{"name":"password=` + planted + `","relativePath":"x","path":"/x","size":1}]`,
+	"config":        `[{"name":"nested","relativePath":"config/nested","path":"/config/nested","isDirectory":true,"size":0},{"name":"app.yml","relativePath":"config/app.yml","path":"/config/app.yml","size":5}]`,
+	"config/nested": `[]`,
+}
+
+// unlisted is what Arcane says about folders it does not list.
+var unlisted = map[string]struct {
+	status int
+	reason string
+}{
+	"/etc":          {403, "invalid project workspace path: absolute paths are not allowed"},
+	"../other":      {403, "invalid project workspace path: path traversal is not allowed"},
+	"link":          {403, "symlink workspace paths are not supported"},
+	"missing":       {404, "project workspace file not found"},
+	"app.conf":      {400, "workspace path is not a folder"},
+	"no-permission": {403, "permission denied: projects:read"},
+}
+
+func TestListProjectFiles(t *testing.T) {
+	u := connect(t, true)
+	for args, want := range map[string]string{
+		`{}`:                       `{"total":5,"items":[{"name":"config","type":"directory"},{"name":"app.conf","type":"file","size_bytes":812},{"name":"empty","type":"file","size_bytes":0},{"name":"link","type":"symlink"},{"name":"password=[hidden]","type":"file","size_bytes":1}],"has_more":false}`,
+		`{"path":"config"}`:        `{"total":2,"items":[{"name":"nested","type":"directory"},{"name":"app.yml","type":"file","size_bytes":5}],"has_more":false}`,
+		`{"path":"config/nested"}`: `{"total":0,"items":[],"has_more":false}`,
+		`{"limit":1}`:              `{"total":5,"items":[{"name":"config","type":"directory"}],"has_more":true}`,
+		`{"limit":2,"start":2}`:    `{"total":5,"items":[{"name":"empty","type":"file","size_bytes":0},{"name":"link","type":"symlink"}],"has_more":true}`,
+		`{"limit":1,"start":4}`:    `{"total":5,"items":[{"name":"password=[hidden]","type":"file","size_bytes":1}],"has_more":false}`,
+		`{"start":9}`:              `{"total":5,"items":[],"has_more":false}`,
+	} {
+		in := map[string]any{"project": "demo"}
+		_ = json.Unmarshal([]byte(args), &in)
+		if text, failed := u.call("list_project_files", in); failed || text != want {
+			t.Errorf("%s: %s", args, text)
+		}
+	}
+	for path, no := range unlisted {
+		if text, failed := u.call("list_project_files", map[string]any{"project": "demo", "path": path}); !failed || !strings.Contains(text, no.reason) {
+			t.Errorf("%s: %s", path, text)
+		}
+	}
+	if text, failed := u.call("list_project_files", map[string]any{"project": "nope"}); !failed || !strings.Contains(text, "no project named") {
+		t.Error(text)
+	}
+}
+
 func TestSecrets(t *testing.T) {
 	u := connect(t, true)
 	u.answer = "yes"
@@ -559,7 +616,7 @@ func TestHTTPNeedsTheToken(t *testing.T) {
 
 func TestEveryToolTakesAHost(t *testing.T) {
 	listed, err := connect(t, true).session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 26 {
+	if err != nil || len(listed.Tools) != 27 {
 		t.Fatal(err, len(listed.Tools))
 	}
 	for _, tool := range listed.Tools {
@@ -571,7 +628,7 @@ func TestEveryToolTakesAHost(t *testing.T) {
 
 // every tool, with arguments that work.
 var calls = map[string]map[string]any{
-	"list_environments": nil, "list_projects": nil, "get_project": {"project": "demo"}, "get_project_file": {"project": "demo"}, "create_project": simple,
+	"list_environments": nil, "list_projects": nil, "get_project": {"project": "demo"}, "get_project_file": {"project": "demo"}, "list_project_files": {"project": "demo"}, "create_project": simple,
 	"update_project": {"project": "demo", "env": map[string]any{"DOMAIN": "x"}}, "start_project": {"project": "demo"}, "stop_project": {"project": "demo"},
 	"restart_project": {"project": "demo", "service": "a"}, "update_project_images": {"project": "demo"}, "remove_project": {"project": "demo"},
 	"list_containers": {"status": "running"}, "inspect_container": {"container": "web-1"}, "get_container_logs": {"container": "web-1"},

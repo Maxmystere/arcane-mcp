@@ -249,6 +249,46 @@ func (l *live) scenarios(host string) {
 		l.Errorf("file: %v", file)
 	}
 
+	// Look around in its folder. The container leaves behind what an agent must not follow or take for empty.
+	odd := l.project("files")
+	l.answer = "start"
+	l.ok("create_project", map[string]any{"name": odd, "env": map[string]any{"TZ": "Europe/Paris"}, "compose": `services:
+  a:
+    image: busybox:1.36
+    init: true
+    command: ["sh", "-c", "cd /conf; mkdir -p sub/deep; echo hi > sub/b.txt; echo hello > sub/a.txt; ln -s /etc out; ln -s ../../.. up; ln -s sub in; ln -s sub/a.txt note; head -c 9 /dev/zero > bin; : > empty; chmod -R 777 sub; mkdir -m 700 locked; sleep 3600"]
+    volumes: ["./conf:/conf"]
+`})
+	time.Sleep(time.Second)
+	for args, want := range map[string]string{
+		`{}`:                                    `{"total":1,"items":[{"name":"conf","type":"directory"}],"has_more":false}`,
+		`{"path":"conf"}`:                       `{"total":8,"items":[{"name":"locked","type":"directory"},{"name":"sub","type":"directory"},{"name":"bin","type":"file","size_bytes":9},{"name":"empty","type":"file","size_bytes":0},{"name":"in","type":"symlink"},{"name":"note","type":"symlink"},{"name":"out","type":"symlink"},{"name":"up","type":"symlink"}],"has_more":false}`,
+		`{"path":"conf/sub/"}`:                  `{"total":3,"items":[{"name":"deep","type":"directory"},{"name":"a.txt","type":"file","size_bytes":6},{"name":"b.txt","type":"file","size_bytes":3}],"has_more":false}`,
+		`{"path":"conf/../conf/sub","limit":1}`: `{"total":3,"items":[{"name":"deep","type":"directory"}],"has_more":true}`,
+		`{"path":"conf/sub","start":2}`:         `{"total":3,"items":[{"name":"b.txt","type":"file","size_bytes":3}],"has_more":false}`,
+		`{"path":"conf/locked"}`:                `{"total":0,"items":[],"has_more":false}`, // Arcane may not read it and does not say so
+		`{"path":"conf/sub/deep"}`:              `{"total":0,"items":[],"has_more":false}`,
+	} {
+		in := map[string]any{"project": odd}
+		_ = json.Unmarshal([]byte(args), &in)
+		if _, text, failed := l.call("list_project_files", in); failed || text != want {
+			l.Errorf("files %s: %s", args, text)
+		}
+	}
+	for path, want := range map[string]string{
+		"..": "HTTP 403", "../" + name: "HTTP 403", "conf/../../" + name: "HTTP 403", "/etc": "HTTP 403", `..\` + name: "HTTP 403", ".": "HTTP 403",
+		"conf/out": "HTTP 403", "conf/up": "HTTP 403", "conf/up/" + name: "HTTP 403", "conf/in": "HTTP 403", "conf/in/deep": "HTTP 403",
+		"missing": "HTTP 404", "conf/bin": "not a folder",
+	} {
+		l.wantError("list_project_files", map[string]any{"project": odd, "path": path}, want)
+	}
+	l.wantError("list_project_files", map[string]any{"project": odd + "-not"}, "no project named")
+	l.wantError("get_project_file", map[string]any{"project": odd, "path": "conf/bin"}, "(binary)")
+	l.wantError("get_project_file", map[string]any{"project": odd, "path": "conf/note"}, "(symlink)")
+	if file := l.ok("get_project_file", map[string]any{"project": odd, "path": "conf/empty"}); file["content"] != "" {
+		l.Errorf("empty file: %v", file)
+	}
+
 	// Look at it, restart, stop, change, start.
 	if p := l.ok("get_project", map[string]any{"project": name}); p["status"] != "running" || p["services"].([]any)[0].(map[string]any)["container"] != name+"-app-1" {
 		l.Errorf("project: %v", p)

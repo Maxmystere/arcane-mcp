@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Go MCP server that lets an AI agent manage Docker Compose projects through the Arcane API (v3, tested with 3.5.0).
-26 tools, one binary, HTTP or stdio. `README.md` is for the people who run it.
+27 tools, one binary, HTTP or stdio. `README.md` is for the people who run it.
 
 ## Rules
 
@@ -69,6 +69,10 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   override file with 403, on every host and also when there is no such file. `/projects/{id}/compose` returns the ones in
   use. Of several compose files Arcane uses one (`composeFileName`), `compose.yaml` first, unless `COMPOSE_FILE` or a Git
   sync says otherwise; the others cannot be read.
+- **Listing a folder**: `workspace` returns one whole folder and checks the path like `workspace/file`, but refuses every
+  symlink. A folder with more than 2000 entries (by default) is cut off; only `fileTreeTruncated` tells, and the tool does
+  not pass it on. Without saying so it leaves out the files above, `.git` and the folders in the setting
+  `projectScanSkipDirs`, and answers with an empty list for a subfolder it may not read.
 - **Files without content**: `workspace/file` answers 200 with no `content` for binary, large and special files and
   symlinks; only `readOnlyReason` tells, and for a file managed by Git not even that: it says `gitops_managed`.
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.

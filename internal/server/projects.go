@@ -172,6 +172,42 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 	return out, nil
 }
 
+type listProjectFilesIn struct {
+	host
+	project
+	page
+	Path string `json:"path,omitempty" jsonschema:"A folder inside the project's folder, such as config. Leave out for the project's folder itself."`
+}
+
+type fileItem struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Size *int64 `json:"size_bytes,omitempty"`
+}
+
+// listProjectFiles leaves all checks of the path to Arcane, the only one that sees the disk.
+func (t *tools) listProjectFiles(ctx context.Context, _ *mcp.CallToolRequest, in listProjectFilesIn) (any, error) {
+	found, err := t.arcane.Project(ctx, in.id(), in.Project)
+	if err != nil {
+		return nil, err
+	}
+	folder, err := arcane.Data[types.Workspace](ctx, t.arcane, url.Values{"path": {in.Path}}, "agents", in.id(), "projects", found.ID, "workspace")
+	asked, all := in.with(nil), len(folder.Files)
+	from := min(asked.Start, all)
+	to := min(from+asked.Limit, all)
+	shown := types.Paginated[types.WorkspaceFileEntry]{Data: folder.Files[from:to], Pagination: types.PaginationResponse{TotalItems: int64(all), HasNextPage: to < all}}
+	return listed(shown, err, func(f types.WorkspaceFileEntry) fileItem {
+		switch name := said(f.Name, 0); {
+		case f.IsSymlink:
+			return fileItem{name, "symlink", nil}
+		case f.IsDirectory:
+			return fileItem{name, "directory", nil}
+		default:
+			return fileItem{name, "file", &f.Size}
+		}
+	})
+}
+
 // files returns the project with its compose, override and .env content.
 func (t *tools) files(ctx context.Context, env, id string) (types.Project, error) {
 	return arcane.Data[types.Project](ctx, t.arcane, nil, "agents", env, "projects", id, "compose")

@@ -127,7 +127,7 @@ Tools take an `env_id` for the host; without it they use the one Arcane runs on.
 | | Tools |
 |---|---|
 | Hosts | `list_environments` `get_host_info` |
-| Projects | `list_projects` `get_project` `get_project_file` |
+| Projects | `list_projects` `get_project` `get_project_file` `list_project_files` |
 | Projects, *asks* | `create_project` `update_project` `start_project` `stop_project` `restart_project` `update_project_images` `remove_project` |
 | Containers | `list_containers` `inspect_container` `get_container_logs` |
 | Upkeep | `check_image_updates` `list_volumes` `list_networks`, and `prune_system` (*asks*) |
