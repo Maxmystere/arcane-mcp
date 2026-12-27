@@ -128,19 +128,15 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 		return nil, err
 	}
 	if in.Path != "" {
-		file, err := arcane.Data[types.WorkspaceFileContent](ctx, t.arcane, url.Values{"relativePath": {in.Path}}, "agents", in.id(), "projects", found.ID, "workspace", "file")
-		if answer, ok := errors.AsType[*arcane.StatusError](err); ok && answer.Status == http.StatusForbidden {
+		file, err := t.file(ctx, in.id(), found.ID, in.Path)
+		if status(err, http.StatusForbidden) {
 			return nil, fmt.Errorf("%w. To read the compose file and .env, on any host, call get_project_file without path", err)
 		}
 		if err != nil {
 			return nil, err
 		}
-		// Arcane answers as if such a file were empty.
-		if why := file.ReadOnlyReason; file.Content == "" && why != "" && (file.Size > 0 || why != types.FileReadOnlyGitOpsManaged) {
-			if why == types.FileReadOnlyGitOpsManaged { // which hides the real reason: files managed by Git can be read
-				why = "binary, too large or a symlink"
-			}
-			return nil, fmt.Errorf("Arcane does not show the content of this file (%s)", why)
+		if err := notShown(file); err != nil {
+			return nil, err
 		}
 		return map[string]string{"path": in.Path, "content": cut(compose.HideInFile(in.Path, file.Content))}, nil
 	}
@@ -170,6 +166,22 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 	}
 	out.Env = compose.HideInEnv(env)
 	return out, nil
+}
+
+func (t *tools) file(ctx context.Context, env, id, path string) (types.WorkspaceFileContent, error) {
+	return arcane.Data[types.WorkspaceFileContent](ctx, t.arcane, url.Values{"relativePath": {path}}, "agents", env, "projects", id, "workspace", "file")
+}
+
+// notShown is why Arcane left out the content of a file. It answers as if such a file were empty.
+func notShown(file types.WorkspaceFileContent) error {
+	why := file.ReadOnlyReason
+	if file.Content != "" || why == "" || file.Size == 0 && why == types.FileReadOnlyGitOpsManaged {
+		return nil
+	}
+	if why == types.FileReadOnlyGitOpsManaged { // which hides the real reason: files managed by Git can be read
+		why = "binary, too large or a symlink"
+	}
+	return fmt.Errorf("Arcane does not show the content of this file (%s)", why)
 }
 
 type listProjectFilesIn struct {

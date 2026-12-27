@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"getarcane.dev/types/v3"
+	"github.com/Maxmystere/arcane-mcp/internal/arcane"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -24,6 +27,7 @@ type live struct {
 	env       string
 	answer    any
 	questions []string
+	before    func() // runs while the next question is on screen
 }
 
 type bearer string
@@ -152,6 +156,10 @@ func dial(t *testing.T, env, protocol string) *live {
 	client := mcp.NewClient(&mcp.Implementation{Name: "live"}, &mcp.ClientOptions{
 		ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 			l.questions = append(l.questions, r.Params.Message)
+			if before := l.before; before != nil {
+				l.before = nil
+				before()
+			}
 			return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": l.answer}}, nil
 		},
 	})
@@ -209,6 +217,104 @@ func TestLiveRecreate(t *testing.T) {
 			}
 			online("1")
 		})
+	}
+}
+
+// changeFiles edits, moves and deletes files of a project. The user puts some there with Arcane first.
+func (l *live) changeFiles() {
+	name := l.project("edit")
+	l.answer = "create"
+	l.ok("create_project", map[string]any{"name": name, "compose": app})
+	id, user := l.id(name), arcane.New(os.Getenv("ARCANE_LIVE_URL"), os.Getenv("ARCANE_LIVE_API_KEY"))
+	put := func(path, content string) {
+		l.Helper()
+		zero := 0
+		if _, err := user.ChangeFiles(l.Context(), l.env, id, []string{content}, types.WorkspaceFileChange{Operation: types.FileOpCreateFile, RelativePath: path, UploadIndex: &zero}); err != nil {
+			l.Fatal(path, err)
+		}
+	}
+	replace := func(path, content string) {
+		l.Helper()
+		zero := 0
+		if _, err := user.ChangeFiles(l.Context(), l.env, id, []string{content}, types.WorkspaceFileChange{Operation: types.FileOpUpdateFile, RelativePath: path, UploadIndex: &zero}); err != nil {
+			l.Fatal(path, err)
+		}
+	}
+	has := func(path, want string) {
+		l.Helper()
+		file, err := arcane.Data[types.WorkspaceFileContent](l.Context(), user, url.Values{"relativePath": {path}}, "agents", l.env, "projects", id, "workspace", "file")
+		if err != nil || file.Content != want {
+			l.Errorf("%s holds %q %v", path, file.Content, err)
+		}
+	}
+	args := func(path string, more ...any) map[string]any {
+		in := map[string]any{"project": name, "path": path}
+		for i := 0; i < len(more); i += 2 {
+			in[more[i].(string)] = more[i+1]
+		}
+		return in
+	}
+	conf, yml := "port = 80\npassword = "+planted+"\nhost = web\n", "# mine\ndb:\n  password: "+planted+"\n\n  port: 5432   # keep\n"
+	put("conf/app.conf", conf)
+	put("conf/app.yml", yml)
+	put("secrets/db.txt", planted)
+	put("conf/bin", "\x00\x01\x02")
+
+	port := args("conf/app.conf", "edits", edits("port = 80", "port = 81"))
+	l.answer = "no"
+	l.ok("edit_project_file", port)
+	has("conf/app.conf", conf)
+	l.answer = "yes"
+	if out := l.ok("edit_project_file", port); out["done"] != "file saved" || !strings.HasSuffix(l.questions[len(l.questions)-1], "\n- port = 80\n+ port = 81") {
+		l.Errorf("edit: %v %s", out, l.questions[len(l.questions)-1])
+	}
+	has("conf/app.conf", strings.Replace(conf, "80", "81", 1))
+	l.ok("edit_project_file", args("conf/app.yml", "edits", edits("port: 5432", "port: 5433")))
+	has("conf/app.yml", strings.Replace(yml, "5432", "5433", 1))
+
+	asked := len(l.questions)
+	for want, in := range map[string]map[string]any{
+		"occurs 0 times": args("conf/app.conf", "edits", edits("planted-s", "x")), "hidden value": args("conf/app.conf", "edits", edits("password =", "note =")),
+		"exists already": args("conf/app.conf", "content", "x"), "with update_project": args("compose.yaml", "edits", edits("a", "b")), "completely": args("secrets/db.txt", "edits", edits("a", "b")),
+		"HTTP 403": args("../x", "content", "x"), "HTTP 404": args("missing", "edits", edits("a", "b")), "is a directory": args("conf", "content", "x"), "(binary)": args("conf/bin", "edits", edits("a", "b")),
+	} {
+		l.wantError("edit_project_file", in, want)
+	}
+	l.wantError("edit_project_file", args(".env", "content", "A=1"), "with update_project")
+	l.wantError("move_project_file", args("secrets/db.txt", "new_path", "notes.txt"), "would be shown")
+	l.wantError("delete_project_file", args("conf"), "not empty")
+	if len(l.questions) != asked {
+		l.Errorf("asked for nothing: %q", l.questions[asked:])
+	}
+
+	// Someone else is faster: the user is asked about the new file.
+	l.before = func() { replace("conf/app.conf", "port = 81\nhost = other\n") }
+	l.ok("edit_project_file", args("conf/app.conf", "edits", edits("port = 81", "port = 82")))
+	if has("conf/app.conf", "port = 82\nhost = other\n"); len(l.questions) != asked+2 {
+		l.Errorf("%d questions about a changed file", len(l.questions)-asked)
+	}
+
+	l.ok("edit_project_file", args("new/deep/a.txt", "content", "one\n"))
+	has("new/deep/a.txt", "one\n")
+	l.ok("move_project_file", args("new/deep/a.txt", "new_path", "new/deep/b.txt"))
+	l.ok("move_project_file", args("new/deep/b.txt", "new_path", "conf/c.txt"))
+	l.ok("move_project_file", args("conf/c.txt", "new_path", "c.txt"))
+	has("c.txt", "one\n")
+	l.ok("move_project_file", args("conf/bin", "new_path", "new/bin"))
+	l.wantError("move_project_file", args("c.txt", "new_path", "conf/app.conf"), "already exists")
+	l.wantError("move_project_file", args("c.txt", "new_path", "nowhere/c.txt"), "destination folder not found")
+	l.wantError("move_project_file", args("c.txt", "new_path", "compose.yaml"), "HTTP 403")
+	l.wantError("move_project_file", args("c.txt", "new_path", "../c.txt"), "Arcane refused")
+	has("c.txt", "one\n")
+	l.ok("delete_project_file", args("c.txt"))
+	l.ok("delete_project_file", args("new/bin"))
+	l.wantError("delete_project_file", args("new"), "not empty")
+	l.ok("delete_project_file", args("new/deep"))
+	if out := l.ok("delete_project_file", args("new")); out["done"] != "folder deleted" {
+		l.Error(out)
+	}
+	if _, text, _ := l.call("list_project_files", args("")); !strings.Contains(text, `"total":2,`) {
+		l.Errorf("left over: %s", text)
 	}
 }
 
@@ -288,6 +394,12 @@ func (l *live) scenarios(host string) {
 	if file := l.ok("get_project_file", map[string]any{"project": odd, "path": "conf/empty"}); file["content"] != "" {
 		l.Errorf("empty file: %v", file)
 	}
+
+	l.changeFiles()
+	l.answer = "yes"
+	l.wantError("delete_project_file", map[string]any{"project": odd, "path": "conf/note"}, "symlink")
+	l.wantError("move_project_file", map[string]any{"project": odd, "path": "conf/in/a.txt", "new_path": "a.txt"}, "HTTP 403")
+	l.wantError("delete_project_file", map[string]any{"project": odd, "path": "conf/locked"}, "Arcane refused") // looks empty
 
 	// Look at it, restart, stop, change, start.
 	if p := l.ok("get_project", map[string]any{"project": name}); p["status"] != "running" || p["services"].([]any)[0].(map[string]any)["container"] != name+"-app-1" {

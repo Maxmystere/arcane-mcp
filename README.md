@@ -128,12 +128,14 @@ Tools take an `env_id` for the host; without it they use the one Arcane runs on.
 |---|---|
 | Hosts | `list_environments` `get_host_info` |
 | Projects | `list_projects` `get_project` `get_project_file` `list_project_files` |
-| Projects, *asks* | `create_project` `update_project` `start_project` `stop_project` `restart_project` `update_project_images` `remove_project` |
+| Projects, *asks* | `create_project` `update_project` `edit_project_file` `move_project_file` `delete_project_file` `start_project` `stop_project` `restart_project` `update_project_images` `remove_project` |
 | Containers | `list_containers` `inspect_container` `get_container_logs` |
 | Upkeep | `check_image_updates` `list_volumes` `list_networks`, and `prune_system` (*asks*) |
 | Monitoring | `list_activities` `get_activity` `list_events` `get_vulnerability_summary` `list_vulnerabilities` |
 | Arcane itself | `check_arcane_upgrade`, and `upgrade_arcane` (*asks*) |
 
+`edit_project_file` changes or creates text files such as `config/app.yml`; a line with a hidden secret, and a file that is
+hidden completely, only you can change in Arcane. `delete_project_file` deletes one file or empty folder for good.
 `remove_project` asks whether the volumes and files go too. `prune_system` lists what is unused and lets you pick.
 
 ## Good to know

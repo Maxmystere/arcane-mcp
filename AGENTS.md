@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Go MCP server that lets an AI agent manage Docker Compose projects through the Arcane API (v3, tested with 3.5.0).
-27 tools, one binary, HTTP or stdio. `README.md` is for the people who run it.
+30 tools, one binary, HTTP or stdio. `README.md` is for the people who run it.
 
 ## Rules
 
@@ -22,11 +22,11 @@ Go MCP server that lets an AI agent manage Docker Compose projects through the A
 |---|---|
 | `main.go` | settings, stdio or HTTP, `health` for the image's health check |
 | `internal/arcane` | the HTTP client: `Data`, `List`, `All`, `Send`, `Project`, `Create`, `Deploy`, `Logs` |
-| `internal/compose` | no network: `check.go` (warnings), `secrets.go` (hiding), `env.go` (`.env` edits), `diff.go` |
+| `internal/compose` | no network: `check.go` (warnings), `secrets.go` (hiding), `env.go` (`.env` edits), `edit.go` (edits of other files), `diff.go` |
 | `internal/server/server.go` | the list of tools, the bearer token |
 | `internal/server/approve.go` | the question to the user, for both protocol versions |
 | `internal/server/common.go` | what the tools share: hosts, pages, `said()`, and `hiding()` for what quotes a project's variables |
-| `internal/server/{projects,hosts,maintenance,monitoring}.go` | the tools |
+| `internal/server/{projects,files,hosts,maintenance,monitoring}.go` | the tools |
 
 A tool is a method `func(ctx, req, in) (any, error)` and one `add` line in `server.go`. Descriptions are sent to the
 model with every request: one or two sentences. Rules an agent must know belong there; Hermes does not pass on the
@@ -75,6 +75,12 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   `projectScanSkipDirs`, and answers with an empty list for a subfolder it may not read.
 - **Files without content**: `workspace/file` answers 200 with no `content` for binary, large and special files and
   symlinks; only `readOnlyReason` tells, and for a file managed by Git not even that: it says `gitops_managed`.
+- **Changing files**: `PATCH …/workspace` is multipart: a `manifest` value (JSON) and file parts named `files`, which the
+  changes refer to by index. All changes are made or none. With a baseline, `update_file` answers 409 when the file is another
+  by now; move and delete have no such check. `rename` keeps the folder and `move` the name, so both take two changes.
+- **Edits and secrets**: an agent edits the text it sees, which is not the real one: secrets are hidden, YAML with a secret
+  has other spaces, `.env` files are sorted. `compose.Replace` finds the same place in the real text. Its errors must not
+  depend on a hidden value, or an agent could guess it piece by piece.
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.
 - **Deleting** without `removeFiles` moves the files to `.arcane-trash-…` beside the project folder.
 - **Lists** of events and activities have `total: -1` without `includeTotal=true`.

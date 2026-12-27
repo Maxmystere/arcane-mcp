@@ -544,6 +544,11 @@ func hideInDocuments(text string) (string, error) {
 	return strings.Join(all, "---\n"), nil
 }
 
+// isEnv tells whether a file is shown as a list of variables, without its comments.
+func isEnv(name string) bool {
+	return path.Ext(name) == ".env" || strings.HasPrefix(path.Base(strings.ReplaceAll(name, `\`, "/")), ".env")
+}
+
 // HideInFile hides secrets in a file of a project directory; what cannot be parsed is treated as plain text.
 func HideInFile(name, text string) string {
 	for _, part := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
@@ -552,7 +557,7 @@ func HideInFile(name, text string) string {
 		}
 	}
 	switch ext := path.Ext(name); {
-	case ext == ".env" || strings.HasPrefix(path.Base(strings.ReplaceAll(name, `\`, "/")), ".env"):
+	case isEnv(name):
 		env, ok := Env(text, nil)
 		if !ok {
 			return Hidden

@@ -234,6 +234,26 @@ func (c *Client) Create(ctx context.Context, env string, project types.CreatePro
 	return created.Data, err
 }
 
+// ChangeFiles changes files in a project's folder, all or none. The changes refer to the uploads by their index.
+func (c *Client) ChangeFiles(ctx context.Context, env, id string, uploads []string, changes ...types.WorkspaceFileChange) (types.MessageResponse, error) {
+	var done types.ApiResponse[types.MessageResponse]
+	manifest, err := json.Marshal(types.ProjectWorkspaceUpdateManifest{FileChanges: changes})
+	if err != nil {
+		return done.Data, err
+	}
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	_ = form.WriteField("manifest", string(manifest))
+	for _, content := range uploads {
+		file, _ := form.CreateFormFile("files", "file")
+		_, _ = io.WriteString(file, content)
+	}
+	_ = form.Close()
+	done, err = read[types.ApiResponse[types.MessageResponse]](
+		c.do(ctx, http.MethodPatch, []string{"agents", env, "projects", id, "workspace"}, nil, form.FormDataContentType(), &body))
+	return done.Data, err
+}
+
 // Deployment is how a deploy action ended.
 type Deployment struct {
 	ActivityID string

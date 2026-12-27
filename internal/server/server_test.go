@@ -95,6 +95,7 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		raw, _ := io.ReadAll(r.Body)
 		f.changes, f.body = append(f.changes, r.Method+" "+strings.TrimPrefix(r.URL.RequestURI(), "/api/")), string(raw)
+		r.Body = io.NopCloser(strings.NewReader(f.body))
 	}
 	if path == f.failing {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -132,6 +133,18 @@ func (f *fakeArcane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"activityId":"a1"}`+"\n"+`{"log":"%s"}`+"\n"+`{"done":true}`+"\n", cmp.Or(f.log, leak))
 	case "POST agents/0/projects/p1", "DELETE agents/0/projects/p1", "POST agents/0/system/prune", "POST agents/0/system/upgrade/jobs":
 		data(map[string]any{"activityId": "a1", "message": leak, "status": "queued", "success": true})
+	case "PATCH agents/0/projects/p1/workspace":
+		if err := r.ParseMultipartForm(1 << 20); err != nil || len(r.MultipartForm.Value["manifest"]) != 1 {
+			f.t.Errorf("not what Arcane takes: %v", err)
+			return
+		}
+		f.body = r.FormValue("manifest")
+		for _, header := range r.MultipartForm.File["files"] {
+			file, _ := header.Open()
+			raw, _ := io.ReadAll(file)
+			f.body += "|" + string(raw)
+		}
+		data(map[string]any{"activityId": "a1", "message": leak})
 	case "PATCH agents/0/projects/p1":
 		data(project)
 	case "POST agents/0/images/updates/check":
@@ -446,6 +459,10 @@ var unreadable = map[string]struct {
 	".env":                  {403, "project configuration is not part of the workspace"},
 	"/opt/demo/compose.yml": {403, "invalid project workspace path: absolute paths are not allowed"},
 	"missing.conf":          {404, "project workspace file not found"},
+	"new/app.conf":          {404, "project workspace file not found"},
+	"secrets/new.txt":       {404, "project workspace file not found"},
+	"config":                {400, "workspace path is a directory"},
+	"config/nested":         {400, "workspace path is a directory"},
 }
 
 func TestUnreadablePath(t *testing.T) {
@@ -616,7 +633,7 @@ func TestHTTPNeedsTheToken(t *testing.T) {
 
 func TestEveryToolTakesAHost(t *testing.T) {
 	listed, err := connect(t, true).session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 27 {
+	if err != nil || len(listed.Tools) != 30 {
 		t.Fatal(err, len(listed.Tools))
 	}
 	for _, tool := range listed.Tools {
@@ -630,6 +647,7 @@ func TestEveryToolTakesAHost(t *testing.T) {
 var calls = map[string]map[string]any{
 	"list_environments": nil, "list_projects": nil, "get_project": {"project": "demo"}, "get_project_file": {"project": "demo"}, "list_project_files": {"project": "demo"}, "create_project": simple,
 	"update_project": {"project": "demo", "env": map[string]any{"DOMAIN": "x"}}, "start_project": {"project": "demo"}, "stop_project": {"project": "demo"},
+	"edit_project_file": {"project": "demo", "path": "app.conf", "edits": []any{map[string]any{"old_text": "user = a", "new_text": "user = b"}}}, "move_project_file": {"project": "demo", "path": "app.conf", "new_path": "old.conf"}, "delete_project_file": {"project": "demo", "path": "app.conf"},
 	"restart_project": {"project": "demo", "service": "a"}, "update_project_images": {"project": "demo"}, "remove_project": {"project": "demo"},
 	"list_containers": {"status": "running"}, "inspect_container": {"container": "web-1"}, "get_container_logs": {"container": "web-1"},
 	"check_image_updates": nil, "prune_system": nil, "list_volumes": {"sizes": true, "unused": true}, "list_networks": {"unused": true}, "get_host_info": nil,
@@ -1239,11 +1257,14 @@ func TestRefusalsHideSecrets(t *testing.T) {
 		"parse env: Invalid template: \"" + planted + "${x\"":                                                     "",
 		"invalid interpolation format for a.b.\nYou may need to escape any $ with another $.\n" + planted + "${x": "",
 	} {
-		for tool, answer := range map[string]string{"restart_project": "yes", "stop_project": "yes", "remove_project": "keep", "start_project": "yes", "update_project_images": "yes", "update_project": "save"} {
+		for tool, answer := range map[string]string{"restart_project": "yes", "stop_project": "yes", "remove_project": "keep", "start_project": "yes", "update_project_images": "yes", "update_project": "save", "edit_project_file": "yes", "move_project_file": "yes", "delete_project_file": "yes"} {
 			u := connect(t, true)
 			u.answer, u.fake.refuse, u.fake.env = answer, reason, env+"\n"
 			u.fake.answers["variables"] = `[{"key":"BASE","value":"` + planted + `","allEnvironments":true}]`
 			args := map[string]any{"project": "demo"}
+			if strings.HasSuffix(tool, "_file") {
+				args = calls[tool]
+			}
 			if tool == "update_project" {
 				args["env"] = map[string]any{"A": "b"}
 			}
