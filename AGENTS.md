@@ -69,6 +69,8 @@ ARCANE_LIVE_MCP_URL=http://127.0.0.1:8000/mcp ARCANE_LIVE_MCP_TOKEN=… go test 
   override file with 403, on every host and also when there is no such file. `/projects/{id}/compose` returns the ones in
   use. Of several compose files Arcane uses one (`composeFileName`), `compose.yaml` first, unless `COMPOSE_FILE` or a Git
   sync says otherwise; the others cannot be read.
+- **Files without content**: `workspace/file` answers 200 with no `content` for binary, large and special files and
+  symlinks; only `readOnlyReason` tells, and for a file managed by Git not even that: it says `gitops_managed`.
 - **Concurrency**: send `expectedComposeHash` (from `/projects/{id}/compose`) when saving; 409 means someone was faster.
 - **Deleting** without `removeFiles` moves the files to `.arcane-trash-…` beside the project folder.
 - **Lists** of events and activities have `total: -1` without `includeTotal=true`.

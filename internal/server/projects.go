@@ -135,6 +135,13 @@ func (t *tools) getProjectFile(ctx context.Context, _ *mcp.CallToolRequest, in g
 		if err != nil {
 			return nil, err
 		}
+		// Arcane answers as if such a file were empty.
+		if why := file.ReadOnlyReason; file.Content == "" && why != "" && (file.Size > 0 || why != types.FileReadOnlyGitOpsManaged) {
+			if why == types.FileReadOnlyGitOpsManaged { // which hides the real reason: files managed by Git can be read
+				why = "binary, too large or a symlink"
+			}
+			return nil, fmt.Errorf("Arcane does not show the content of this file (%s)", why)
+		}
 		return map[string]string{"path": in.Path, "content": cut(compose.HideInFile(in.Path, file.Content))}, nil
 	}
 	files, err := t.files(ctx, in.id(), found.ID)

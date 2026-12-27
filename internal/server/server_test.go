@@ -451,6 +451,26 @@ func TestUnreadablePath(t *testing.T) {
 	}
 }
 
+// A file without a reason is empty. One that Arcane does not show looks the same but for the reason.
+func TestFileWithoutContent(t *testing.T) {
+	u := connect(t, true)
+	for answer, reason := range map[string]string{
+		`{"size":0,"editable":true}`:                                          "",
+		`{"size":0,"readOnlyReason":"gitops_managed"}`:                        "",
+		`{"size":2,"readOnlyReason":"gitops_managed","content":"hi"}`:         "",
+		`{"size":9,"readOnlyReason":"gitops_managed","mimeType":"image/png"}`: "(binary, too large or a symlink)",
+		`{"size":9,"readOnlyReason":"binary","mimeType":"application/zip"}`:   "(binary)",
+		`{"size":99999999,"readOnlyReason":"too_large"}`:                      "too_large",
+		`{"size":9,"readOnlyReason":"symlink"}`:                               "symlink",
+		`{"size":0,"readOnlyReason":"special"}`:                               "special",
+	} {
+		u.fake.answers["agents/0/projects/p1/workspace/file"] = answer
+		if text, failed := u.call("get_project_file", map[string]any{"project": "demo", "path": "x"}); failed != (reason != "") || !strings.Contains(text, reason) {
+			t.Errorf("%s: %s", answer, text)
+		}
+	}
+}
+
 func TestSecrets(t *testing.T) {
 	u := connect(t, true)
 	u.answer = "yes"
