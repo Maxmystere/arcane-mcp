@@ -3,6 +3,18 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.5.0] — 2026-12-27
+
+### Added
+
+- **Three tools change the other files of a project**, such as `config/app.yml`, and ask you first like every change. They
+  need no new permission.
+  - `edit_project_file` replaces exact pieces of a text file, or creates a new one. You see the lines that change.
+  - `move_project_file` moves or renames one file, never over another one.
+  - `delete_project_file` deletes one file or one empty folder, for good.
+- An agent can neither write a secret this way nor uncover a hidden one, and only you can change the line it stands in. The
+  compose file and `.env` are still changed with `update_project`.
+
 ## [3.4.0] — 2026-12-27
 
 ### Added
