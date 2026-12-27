@@ -3,6 +3,19 @@
 Entries start at 0.4.0. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [3.4.0] — 2026-12-27
+
+### Added
+
+- **`list_project_files`** lists one folder of a project's files with name, type and size, on any host. It needs no new
+  permission. Arcane leaves out compose files and `.env` in the main folder, which `get_project_file` reads without
+  `path`, and folders such as `.git` or `build`.
+
+### Fixed
+
+- **A file whose content Arcane does not show is no longer passed off as empty**: `get_project_file` now says that it is
+  binary, too large, a symlink or a special file.
+
 ## [3.3.3] — 2026-12-26
 
 ### Fixed
